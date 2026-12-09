@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0). Defaults to current ref name."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Release (Windows x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "${{ github.ref_name }}"
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "Could not determine release tag."
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release tag: $tag"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release -p lovely-png-app
+
+      - name: Install UPX
+        continue-on-error: true
+        run: |
+          if (-not (Get-Command upx -ErrorAction SilentlyContinue)) {
+            choco install upx -y --no-progress
+          }
+
+      - name: Package & UPX-compress release binary
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $src = "target/release/lovely-png-app.exe"
+          if (-not (Test-Path $src)) {
+            throw "Built executable not found at $src"
+          }
+
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $outName = "LovelyPNG-$($env:RELEASE_TAG)-windows-x64.exe"
+          $outPath = Join-Path "dist" $outName
+          $rawBackup = Join-Path "dist" "raw-backup.exe"
+
+          Copy-Item $src $outPath -Force
+          Copy-Item $src $rawBackup -Force
+
+          $rawSize = (Get-Item $outPath).Length
+          Write-Host ("Raw release binary size: {0:N2} MB ({1} bytes)" -f ($rawSize / 1MB), $rawSize)
+
+          $upxCmd = Get-Command upx -ErrorAction SilentlyContinue
+          if (-not $upxCmd -and (Test-Path "C:\ProgramData\chocolatey\bin\upx.exe")) {
+            $upxExe = "C:\ProgramData\chocolatey\bin\upx.exe"
+          } elseif ($upxCmd) {
+            $upxExe = $upxCmd.Source
+          } else {
+            $upxExe = $null
+          }
+
+          if ($upxExe) {
+            Write-Host "Attempting UPX compression (--best --lzma)..."
+            & $upxExe --best --lzma $outPath
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "UPX --best --lzma failed (exit $LASTEXITCODE); retrying with --best..."
+              Copy-Item $rawBackup $outPath -Force
+              & $upxExe --best $outPath
+              if ($LASTEXITCODE -ne 0) {
+                Write-Warning "UPX --best failed (exit $LASTEXITCODE); falling back to uncompressed binary."
+                Copy-Item $rawBackup $outPath -Force
+              }
+            }
+          } else {
+            Write-Warning "UPX not found on runner; shipping uncompressed release binary."
+          }
+
+          Remove-Item $rawBackup -Force -ErrorAction SilentlyContinue
+
+          if (-not (Test-Path $outPath) -or (Get-Item $outPath).Length -le 0) {
+            throw "Final release binary is missing or empty: $outPath"
+          }
+
+          $finalSize = (Get-Item $outPath).Length
+          Write-Host ("Final release binary size: {0:N2} MB ({1} bytes)" -f ($finalSize / 1MB), $finalSize)
+
+          $hash = (Get-FileHash -Path $outPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = "$outPath.sha256"
+          "$hash  $outName" | Out-File -FilePath $shaPath -Encoding ascii
+          Write-Host "SHA-256: $hash  $outName"
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: LovelyPNG ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/LovelyPNG-${{ steps.meta.outputs.tag }}-windows-x64.exe
+            dist/LovelyPNG-${{ steps.meta.outputs.tag }}-windows-x64.exe.sha256

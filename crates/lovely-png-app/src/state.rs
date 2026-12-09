@@ -1,0 +1,2602 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{RenderImage, Window};
+use lovely_png_core::{
+    CandidateSource, ChannelView, ChunkCategory, ChunkId, ChunkType, ColorType, CoreError,
+    DecodeOutput, DeepSearchFinding, DeepSearchTarget, DimensionCandidate, EditSafetyMode,
+    IhdrInfo, PixelInspectorSample, PngChunk, PngDocument, PresetBlockKind, PreviewOptions,
+    RgbaImageBuffer, StegoOverlayVisualMode, apply_dimension_candidate, apply_preset_block_to_doc,
+    decode_document, diagnose_png_repair, generate_sample_png, list_preset_blocks,
+    list_sample_presets, render_diff_heatmap, scanline_stride_bytes, transfer_chunk_to_doc,
+};
+
+use crate::components::thumbnail::rgba_to_render_image;
+use crate::components::toast::{ToastLevel, ToastMessage};
+use crate::i18n::{Lang, tr};
+use crate::theme::{ThemeColors, ThemeMode};
+use crate::updater::{
+    PersistedSettings, ReleaseInfo, load_persisted_settings, save_persisted_settings,
+};
+
+/// Top-level studio mode: beginner-friendly Easy Studio vs. deep Expert Lab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkspaceMode {
+    Easy,
+    Expert,
+}
+
+impl WorkspaceMode {
+    pub const fn is_expert(self) -> bool {
+        matches!(self, Self::Expert)
+    }
+}
+
+/// Active tool panel selected in the V2 far-left Icon Rail.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolRailTab {
+    Blocks,
+    Palette,
+    Repair,
+    Optimize,
+    Privacy,
+    Forensics,
+}
+
+impl ToolRailTab {
+    #[allow(dead_code)]
+    pub const ALL: &'static [ToolRailTab] = &[
+        ToolRailTab::Blocks,
+        ToolRailTab::Palette,
+        ToolRailTab::Repair,
+        ToolRailTab::Optimize,
+        ToolRailTab::Privacy,
+        ToolRailTab::Forensics,
+    ];
+
+    /// Maps an `ExpertInspectorTab` focus target to its matching V2 Icon Rail panel.
+    pub const fn from_expert_inspector_tab(tab: ExpertInspectorTab) -> Self {
+        match tab {
+            ExpertInspectorTab::Repair => Self::Repair,
+            ExpertInspectorTab::Forensics | ExpertInspectorTab::Diagnostics => Self::Forensics,
+            ExpertInspectorTab::Structured | ExpertInspectorTab::Hex => Self::Blocks,
+        }
+    }
+}
+
+/// Interactive before/after comparison mode on the main image canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompareMode {
+    /// Draggable vertical wipe divider (Before on left, After on right).
+    Split,
+    /// Side-by-side synchronized Before and After frames.
+    SideBySide,
+    /// Amplified pixel-difference heatmap highlighting changed regions.
+    DiffHeatmap,
+    /// Full canvas showing the current modified document.
+    SingleModified,
+    /// Shows the unmodified original while holding Space or toggle.
+    HoldOriginal,
+}
+
+/// Visual inspection overlay applied to the live image canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CanvasOverlayMode {
+    Normal,
+    Channel(ChannelView),
+    FilterHeatmap,
+    BitPlane { channel: u8, bit: u8 },
+    LsbHighlight,
+    /// Amplified near-dominant / semi-transparent pixel highlighter (`forensics::render_subtle_diff_overlay`).
+    SubtleDiff,
+    /// 2D scatter plot of APNG `fcTL (x_offset, y_offset)` coordinates (`apng::render_apng_offset_plot`).
+    ApngOffsetPlot,
+}
+
+/// Semantic visual tone for live drag-and-drop insertion, deletion, or preset injection previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DragInsertionTone {
+    Valid,
+    Snapped,
+    Violation,
+    Delete,
+    Inject,
+}
+
+/// Ephemeral live preview state computed while dragging a PNG chunk or preset block over a drop slot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveDragPreview {
+    pub label_zh: String,
+    pub label_en: String,
+    pub tone: DragInsertionTone,
+    pub preview_doc: PngDocument,
+    /// Additional chunks temporarily muted during this live drag preview
+    /// (merged with `DocumentTab::muted_chunk_ids` when decoding).
+    pub extra_disabled: Vec<ChunkId>,
+    /// Deduplication key identifying the dragged source item.
+    pub source_key: u64,
+    /// Deduplication key identifying the hovered drop slot to avoid redundant re-decodes.
+    pub slot_key: u64,
+}
+
+/// Ephemeral hover-preview effect triggered when hovering Easy/Expert cards, swatches, or drag targets.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HoverPreviewEffect {
+    None,
+    OverrideGamma(f32),
+    OverrideBkgd([u8; 3]),
+    DisableTrns,
+    HighlightPalette(u8),
+    HighlightTransparent,
+    TempOverlay(CanvasOverlayMode),
+    TempDocument(PngDocument),
+    DragSimulation(Box<LiveDragPreview>),
+}
+
+impl HoverPreviewEffect {
+    pub const fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Computes effective `PreviewOptions` when this hover preview is active.
+    pub fn apply_to_preview_options(&self, base: &PreviewOptions) -> PreviewOptions {
+        let mut opts = base.clone();
+        match self {
+            Self::None | Self::TempOverlay(_) | Self::TempDocument(_) => {}
+            Self::DragSimulation(sim) => {
+                for &id in &sim.extra_disabled {
+                    if !opts.disabled_chunk_ids.contains(&id) {
+                        opts.disabled_chunk_ids.push(id);
+                    }
+                }
+            }
+            Self::OverrideGamma(g) => {
+                opts.apply_gamma = true;
+                opts.override_gamma = Some(*g);
+            }
+            Self::OverrideBkgd(rgb) => {
+                opts.apply_bkgd = true;
+                opts.override_bkgd = Some(*rgb);
+            }
+            Self::DisableTrns => {
+                opts.apply_trns = false;
+            }
+            Self::HighlightPalette(idx) => {
+                opts.highlight_palette_index = Some(*idx);
+            }
+            Self::HighlightTransparent => {
+                opts.highlight_transparent = true;
+            }
+        }
+        opts
+    }
+
+    /// Computes effective `CanvasOverlayMode` when this hover preview is active.
+    pub fn effective_overlay(&self, base: CanvasOverlayMode) -> CanvasOverlayMode {
+        match self {
+            Self::TempOverlay(overlay) => *overlay,
+            _ => base,
+        }
+    }
+}
+
+/// Sub-tab selected in the Expert Mode right-hand inspector Bento card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExpertInspectorTab {
+    Structured,
+    Hex,
+    Forensics,
+    Diagnostics,
+    Repair,
+}
+
+/// Drag-and-drop payload when reordering PNG chunks in the Chunk Pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraggedChunk {
+    pub chunk_id: ChunkId,
+    pub from_index: usize,
+    pub label: String,
+    pub category: ChunkCategory,
+}
+
+/// Drag-and-drop payload when dragging a built-in preset PNG chunk block into the pipeline, canvas, or tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraggedPresetBlock {
+    pub kind: PresetBlockKind,
+    pub chunk_type: ChunkType,
+    pub accent_hex: u32,
+}
+
+/// Drag-and-drop payload when dragging/swapping palette swatches in PLTE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraggedPaletteEntry {
+    pub index: u8,
+    pub rgb: [u8; 3],
+}
+
+/// Drag-and-drop payload when reordering APNG animation frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraggedApngFrame {
+    pub frame_index: usize,
+}
+
+/// Maximum width/height accepted by live alignment scrubbing and manual IHDR overrides.
+#[allow(dead_code)]
+pub const LIVE_ALIGN_MAX_DIM: u32 = 16_384;
+
+fn parse_ihdr_ci(doc: &PngDocument) -> Option<IhdrInfo> {
+    doc.parse_ihdr().or_else(|| {
+        doc.chunks
+            .iter()
+            .find(|c| c.chunk_type.0.eq_ignore_ascii_case(b"IHDR"))
+            .and_then(|c| IhdrInfo::from_bytes(&c.data).ok())
+    })
+}
+
+fn parse_ihdr_color_format(doc: &PngDocument) -> (ColorType, u8) {
+    parse_ihdr_ci(doc)
+        .map(|ih| {
+            let bd = if ih.color_type.is_valid_bit_depth(ih.bit_depth) {
+                ih.bit_depth
+            } else {
+                8
+            };
+            (ih.color_type, bd)
+        })
+        .unwrap_or((ColorType::Rgba, 8))
+}
+
+/// Shared live width/height alignment state synchronized bidirectionally between the Repair
+/// drawer ("拖动对齐画布宽高") and the main display canvas (`CanvasView`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveDimensionAlign {
+    pub width: u32,
+    pub height: u32,
+    pub color_type: ColorType,
+    pub bit_depth: u8,
+    pub stride_bytes: usize,
+    pub expected_idat_bytes: usize,
+    pub actual_idat_bytes: Option<usize>,
+}
+
+#[allow(dead_code)]
+impl LiveDimensionAlign {
+    /// Computes a `LiveDimensionAlign` snapshot for `doc` at `(width, height)`, clamping both
+    /// axes to `1..=16_384`, reading `(color_type, bit_depth)` safely from `IHDR` (with
+    /// case-insensitive `ihdr` fallback), and computing scanline stride and expected IDAT bytes.
+    pub fn for_document(
+        doc: &PngDocument,
+        width: u32,
+        height: u32,
+        actual_idat_bytes: Option<usize>,
+    ) -> Self {
+        let clamped_w = width.clamp(1, LIVE_ALIGN_MAX_DIM);
+        let clamped_h = height.clamp(1, LIVE_ALIGN_MAX_DIM);
+        let (color_type, bit_depth) = parse_ihdr_color_format(doc);
+        let stride_bytes = scanline_stride_bytes(color_type, bit_depth, clamped_w);
+        let expected_idat_bytes = (clamped_h as usize).saturating_mul(stride_bytes);
+        Self {
+            width: clamped_w,
+            height: clamped_h,
+            color_type,
+            bit_depth,
+            stride_bytes,
+            expected_idat_bytes,
+            actual_idat_bytes,
+        }
+    }
+
+    /// Returns `true` when `expected_idat_bytes` exactly equals `actual_idat_bytes`.
+    pub fn exact_fit(&self) -> bool {
+        self.actual_idat_bytes == Some(self.expected_idat_bytes)
+    }
+
+    /// Signed byte difference `expected_idat_bytes - actual_idat_bytes`:
+    /// - `0`: exact IDAT fit (`exact_fit() == true`)
+    /// - `> 0`: target dimensions expect MORE bytes than present in IDAT (trailing rows transparent)
+    /// - `< 0`: target dimensions use FEWER bytes than present in IDAT (unread trailing stream bytes)
+    pub fn byte_delta(&self) -> Option<isize> {
+        let actual = self.actual_idat_bytes?;
+        if self.expected_idat_bytes >= actual {
+            let diff = self.expected_idat_bytes - actual;
+            Some(diff.min(isize::MAX as usize) as isize)
+        } else {
+            let diff = actual - self.expected_idat_bytes;
+            Some(-(diff.min(isize::MAX as usize) as isize))
+        }
+    }
+
+    /// Returns the whole-row height `actual_idat_bytes / stride_bytes` clamped to `1..=16_384`
+    /// when `actual_idat_bytes` is known (useful for "Auto H" / 按宽算高).
+    pub fn auto_fit_height(&self) -> Option<u32> {
+        let actual = self.actual_idat_bytes?;
+        if self.stride_bytes == 0 {
+            return None;
+        }
+        Some((actual / self.stride_bytes).clamp(1, LIVE_ALIGN_MAX_DIM as usize) as u32)
+    }
+}
+
+/// Shared Deep Search (深度搜索) spotlight state synchronized between the Forensics drawer
+/// and the live display canvas (`CanvasView`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveStegoSpotlight {
+    pub finding_id: u64,
+    pub headline_zh: String,
+    pub headline_en: String,
+    pub where_zh: String,
+    pub where_en: String,
+    pub method_zh: String,
+    pub method_en: String,
+    /// Visual overlay mode used when `target` is [`DeepSearchTarget::PixelRegion`].
+    pub visual_mode: StegoOverlayVisualMode,
+    /// When `target` carries `preview_png_bytes` (`ChunkStructure` / `PixelBufferCarved`),
+    /// toggles rendering the carved hidden PNG directly on canvas.
+    pub show_carved_preview: bool,
+    pub target: DeepSearchTarget,
+}
+
+#[allow(dead_code)]
+impl ActiveStegoSpotlight {
+    /// Builds an [`ActiveStegoSpotlight`] from a [`DeepSearchFinding`], defaulting to
+    /// [`StegoOverlayVisualMode::RegionSpotlight`] and auto-enabling carved PNG preview
+    /// for chunk-level hidden images (which have no cover-image pixel bounding box).
+    pub fn from_finding(finding: &DeepSearchFinding) -> Self {
+        let show_carved_preview = matches!(
+            &finding.target,
+            DeepSearchTarget::ChunkStructure {
+                preview_png_bytes: Some(_),
+                ..
+            }
+        );
+        Self {
+            finding_id: finding.id,
+            headline_zh: finding.headline_zh.clone(),
+            headline_en: finding.headline_en.clone(),
+            where_zh: finding.where_zh.clone(),
+            where_en: finding.where_en.clone(),
+            method_zh: finding.method_zh.clone(),
+            method_en: finding.method_en.clone(),
+            visual_mode: StegoOverlayVisualMode::RegionSpotlight,
+            show_carved_preview,
+            target: finding.target.clone(),
+        }
+    }
+}
+
+/// Complete document, undo history, viewport, and GPU texture cache state for one open PNG tab.
+#[derive(Clone)]
+pub struct DocumentTab {
+    pub id: u64,
+    pub title: String,
+    pub file_path: Option<PathBuf>,
+    pub is_sample: bool,
+    pub dirty: bool,
+
+    pub original_doc: PngDocument,
+    pub doc: PngDocument,
+    /// Exact original source bytes loaded from disk, drag-drop, or extraction,
+    /// preserved for raw byte-level PNG repair (FTP CRLF repair, chunk length resync, etc.).
+    pub raw_source_bytes: Option<Vec<u8>>,
+    pub undo_stack: Vec<(String, PngDocument)>,
+    pub redo_stack: Vec<(String, PngDocument)>,
+
+    pub selected_chunk_id: Option<ChunkId>,
+    pub safety_mode: EditSafetyMode,
+    /// Non-destructively muted chunk IDs skipped during preview decoding (kept synced with `preview_options.disabled_chunk_ids`).
+    pub muted_chunk_ids: Vec<ChunkId>,
+
+    pub preview_options: PreviewOptions,
+    pub compare_mode: CompareMode,
+    pub overlay_mode: CanvasOverlayMode,
+    pub hover_preview: HoverPreviewEffect,
+    /// Shared live width/height alignment override rendered directly in `CanvasView` while active.
+    pub live_align: Option<LiveDimensionAlign>,
+    /// Active Deep Search (深度搜索) steganography spotlight rendered directly on `CanvasView`.
+    pub stego_spotlight: Option<ActiveStegoSpotlight>,
+
+    pub split_ratio: f32,
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub fit_to_view: bool,
+    pub hold_original: bool,
+    pub pixel_sample: Option<PixelInspectorSample>,
+
+    /// Optional external PNG loaded for side-by-side / split / diff comparison.
+    pub compare_external: Option<(String, RgbaImageBuffer, Arc<RenderImage>)>,
+
+    pub apng_playing: bool,
+    pub apng_frame_index: usize,
+
+    // Decoded CPU buffers + cached GPU textures
+    pub orig_decode: Option<DecodeOutput>,
+    pub mod_decode: Option<DecodeOutput>,
+    pub orig_img: Option<Arc<RenderImage>>,
+    pub mod_img: Option<Arc<RenderImage>>,
+    pub diff_img: Option<Arc<RenderImage>>,
+    pub overlay_img: Option<Arc<RenderImage>>,
+    pub hover_img: Option<Arc<RenderImage>>,
+
+    /// Old GPU textures queued for safe disposal via `window.drop_image(...)`.
+    pub stale_images: Vec<Arc<RenderImage>>,
+
+    /// Monotonic revision bumped whenever document, preview options, or overlay change.
+    pub render_revision: u64,
+    /// Monotonic revision bumped whenever `hover_preview` changes.
+    pub hover_revision: u64,
+    /// Last `render_revision` decoded & uploaded to GPU textures.
+    pub cached_render_revision: u64,
+    /// Last `hover_revision` decoded & uploaded to `hover_img`.
+    pub cached_hover_revision: u64,
+    /// Maximum undo entries retained per tab.
+    pub max_undo_steps: usize,
+}
+
+impl DocumentTab {
+    /// Creates a new document tab initialized from a parsed or generated `PngDocument`.
+    pub fn new(
+        id: u64,
+        title: impl Into<String>,
+        file_path: Option<PathBuf>,
+        is_sample: bool,
+        doc: PngDocument,
+    ) -> Self {
+        let initial_chunk = doc.chunks.first().map(|c| c.id);
+        Self {
+            id,
+            title: title.into(),
+            file_path,
+            is_sample,
+            dirty: false,
+
+            original_doc: doc.clone(),
+            doc,
+            raw_source_bytes: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+
+            selected_chunk_id: initial_chunk,
+            safety_mode: EditSafetyMode::Guided,
+            muted_chunk_ids: Vec::new(),
+
+            preview_options: PreviewOptions::default(),
+            compare_mode: CompareMode::SingleModified,
+            overlay_mode: CanvasOverlayMode::Normal,
+            hover_preview: HoverPreviewEffect::None,
+            live_align: None,
+            stego_spotlight: None,
+
+            split_ratio: 0.5,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            fit_to_view: true,
+            hold_original: false,
+            pixel_sample: None,
+
+            compare_external: None,
+
+            apng_playing: false,
+            apng_frame_index: 0,
+
+            orig_decode: None,
+            mod_decode: None,
+            orig_img: None,
+            mod_img: None,
+            diff_img: None,
+            overlay_img: None,
+            hover_img: None,
+            stale_images: Vec::new(),
+
+            render_revision: 1,
+            hover_revision: 0,
+            cached_render_revision: 0,
+            cached_hover_revision: 0,
+            max_undo_steps: 64,
+        }
+    }
+
+    /// Commits a document mutation, pushing the previous state onto the undo stack.
+    pub fn push_edit(&mut self, label: impl Into<String>, new_doc: PngDocument) {
+        self.live_align = None;
+        self.clear_stego_spotlight();
+        if self.doc == new_doc {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.doc, new_doc);
+        self.undo_stack.push((label.into(), prev));
+        if self.undo_stack.len() > self.max_undo_steps {
+            let overflow = self.undo_stack.len() - self.max_undo_steps;
+            self.undo_stack.drain(0..overflow);
+        }
+        self.redo_stack.clear();
+        self.dirty = self.doc != self.original_doc;
+
+        // Keep selection valid if the selected chunk was removed.
+        if let Some(sel) = self.selected_chunk_id {
+            if self.doc.chunk_by_id(sel).is_none() {
+                self.selected_chunk_id = self.doc.chunks.first().map(|c| c.id);
+            }
+        }
+        self.prune_muted_chunks();
+        self.mark_dirty_render();
+    }
+
+    /// Replaces the current document without creating a new undo step (e.g. live scrubbing preview).
+    pub fn apply_live_doc(&mut self, new_doc: PngDocument) {
+        if self.doc == new_doc {
+            return;
+        }
+        self.live_align = None;
+        self.clear_stego_spotlight();
+        self.doc = new_doc;
+        self.dirty = self.doc != self.original_doc;
+        self.prune_muted_chunks();
+        self.mark_dirty_render();
+    }
+
+    /// Reverts the most recent edit, returning its label if an undo step existed.
+    pub fn undo(&mut self) -> Option<String> {
+        let (label, prev_doc) = self.undo_stack.pop()?;
+        self.live_align = None;
+        self.clear_stego_spotlight();
+        let current = std::mem::replace(&mut self.doc, prev_doc);
+        self.redo_stack.push((label.clone(), current));
+        self.dirty = self.doc != self.original_doc;
+        if let Some(sel) = self.selected_chunk_id {
+            if self.doc.chunk_by_id(sel).is_none() {
+                self.selected_chunk_id = self.doc.chunks.first().map(|c| c.id);
+            }
+        }
+        self.prune_muted_chunks();
+        self.mark_dirty_render();
+        Some(label)
+    }
+
+    /// Re-applies the most recently undone edit, returning its label if available.
+    pub fn redo(&mut self) -> Option<String> {
+        let (label, next_doc) = self.redo_stack.pop()?;
+        self.live_align = None;
+        self.clear_stego_spotlight();
+        let current = std::mem::replace(&mut self.doc, next_doc);
+        self.undo_stack.push((label.clone(), current));
+        self.dirty = self.doc != self.original_doc;
+        if let Some(sel) = self.selected_chunk_id {
+            if self.doc.chunk_by_id(sel).is_none() {
+                self.selected_chunk_id = self.doc.chunks.first().map(|c| c.id);
+            }
+        }
+        self.prune_muted_chunks();
+        self.mark_dirty_render();
+        Some(label)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Marks the tab cleanly saved on disk without losing the original Before/After baseline.
+    pub fn mark_saved(&mut self, saved_path: Option<PathBuf>) {
+        if let Some(path) = saved_path {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                self.title = name.to_string();
+            }
+            self.file_path = Some(path);
+            self.is_sample = false;
+        }
+        self.dirty = false;
+    }
+
+    /// Bumps `render_revision` so the canvas pipeline knows to re-decode and re-upload GPU textures.
+    pub fn mark_dirty_render(&mut self) {
+        self.render_revision = self.render_revision.saturating_add(1);
+    }
+
+    /// Returns true if GPU textures are out of sync with `render_revision`.
+    pub fn needs_render_refresh(&self) -> bool {
+        self.cached_render_revision != self.render_revision
+    }
+
+    /// Returns true if the hover preview texture needs rebuilding.
+    pub fn needs_hover_refresh(&self) -> bool {
+        self.cached_hover_revision != self.hover_revision
+    }
+
+    /// Updates `hover_preview` and queues old hover texture disposal only when changed.
+    pub fn set_hover_preview(&mut self, effect: HoverPreviewEffect) {
+        if self.hover_preview == effect {
+            return;
+        }
+        self.hover_preview = effect;
+        if !self.hover_preview.is_active() {
+            self.replace_hover_img(None);
+        }
+        self.hover_revision = self.hover_revision.saturating_add(1);
+    }
+
+    /// Clears any active hover preview effect.
+    pub fn clear_hover_preview(&mut self) {
+        self.set_hover_preview(HoverPreviewEffect::None);
+    }
+
+    /// Updates `live_align` for this tab, clamping `(width, height)` to `1..=16_384` and
+    /// preserving any previously known `actual_idat_bytes` when `None` is passed.
+    #[allow(dead_code)]
+    pub fn set_live_align(&mut self, width: u32, height: u32, actual_idat_bytes: Option<usize>) {
+        self.clear_stego_spotlight();
+        let resolved_actual =
+            actual_idat_bytes.or_else(|| self.live_align.and_then(|align| align.actual_idat_bytes));
+        self.live_align = Some(LiveDimensionAlign::for_document(
+            &self.doc,
+            width,
+            height,
+            resolved_actual,
+        ));
+    }
+
+    /// Exits live dimension alignment mode for this tab.
+    #[allow(dead_code)]
+    pub fn clear_live_align(&mut self) {
+        self.live_align = None;
+    }
+
+    /// Activates a Deep Search steganography spotlight on this tab, clearing any conflicting
+    /// `live_align` state and synchronizing APNG offset-plot / flash-frame controls.
+    #[allow(dead_code)]
+    pub fn set_stego_spotlight(&mut self, spotlight: ActiveStegoSpotlight) {
+        self.live_align = None;
+        match &spotlight.target {
+            DeepSearchTarget::ApngOffsetPlot { .. } => {
+                if self.overlay_mode != CanvasOverlayMode::ApngOffsetPlot {
+                    self.overlay_mode = CanvasOverlayMode::ApngOffsetPlot;
+                    self.mark_dirty_render();
+                }
+            }
+            DeepSearchTarget::ApngFlashFrames { frame_indices, .. } => {
+                if self.overlay_mode == CanvasOverlayMode::ApngOffsetPlot {
+                    self.overlay_mode = CanvasOverlayMode::Normal;
+                    self.mark_dirty_render();
+                }
+                if let Some(&first_frame) = frame_indices.first() {
+                    self.apng_frame_index = first_frame;
+                }
+                self.apng_playing = false;
+            }
+            _ => {
+                if self.overlay_mode == CanvasOverlayMode::ApngOffsetPlot {
+                    self.overlay_mode = CanvasOverlayMode::Normal;
+                    self.mark_dirty_render();
+                }
+            }
+        }
+        self.stego_spotlight = Some(spotlight);
+    }
+
+    /// Updates the visual rendering mode of the active stego spotlight in place.
+    #[allow(dead_code)]
+    pub fn set_stego_spotlight_mode(&mut self, mode: StegoOverlayVisualMode) {
+        if let Some(spotlight) = self.stego_spotlight.as_mut() {
+            spotlight.visual_mode = mode;
+        }
+    }
+
+    /// Flips `show_carved_preview` on the active stego spotlight in place.
+    #[allow(dead_code)]
+    pub fn toggle_stego_carved_preview(&mut self) {
+        if let Some(spotlight) = self.stego_spotlight.as_mut() {
+            spotlight.show_carved_preview = !spotlight.show_carved_preview;
+        }
+    }
+
+    /// Clears the active Deep Search spotlight, restoring `CanvasOverlayMode::Normal` if
+    /// `ApngOffsetPlot` was active.
+    #[allow(dead_code)]
+    pub fn clear_stego_spotlight(&mut self) {
+        self.stego_spotlight = None;
+        if self.overlay_mode == CanvasOverlayMode::ApngOffsetPlot {
+            self.overlay_mode = CanvasOverlayMode::Normal;
+            self.mark_dirty_render();
+        }
+    }
+
+    /// Synchronizes `preview_options.disabled_chunk_ids` from `muted_chunk_ids`.
+    fn sync_muted_preview_options(&mut self) {
+        self.preview_options.disabled_chunk_ids = self.muted_chunk_ids.clone();
+    }
+
+    /// Returns true if `chunk_id` is currently muted in live preview.
+    #[allow(dead_code)]
+    pub fn is_chunk_muted(&self, chunk_id: ChunkId) -> bool {
+        self.muted_chunk_ids.contains(&chunk_id)
+    }
+
+    /// Toggles non-destructive mute state for `chunk_id`, keeping `preview_options.disabled_chunk_ids`
+    /// in sync and marking the tab dirty for re-render. Returns `true` if now muted.
+    pub fn toggle_chunk_mute(&mut self, chunk_id: ChunkId) -> bool {
+        let now_muted = if let Some(pos) = self.muted_chunk_ids.iter().position(|&id| id == chunk_id)
+        {
+            self.muted_chunk_ids.remove(pos);
+            false
+        } else {
+            self.muted_chunk_ids.push(chunk_id);
+            true
+        };
+        self.sync_muted_preview_options();
+        self.mark_dirty_render();
+        now_muted
+    }
+
+    /// Unmutes all chunks, syncing `preview_options.disabled_chunk_ids` and marking dirty if changed.
+    pub fn clear_muted_chunks(&mut self) {
+        let changed = !self.muted_chunk_ids.is_empty()
+            || !self.preview_options.disabled_chunk_ids.is_empty();
+        self.muted_chunk_ids.clear();
+        self.sync_muted_preview_options();
+        if changed {
+            self.mark_dirty_render();
+        }
+    }
+
+    /// Removes muted chunk IDs no longer present in `self.doc`, keeping `preview_options.disabled_chunk_ids`
+    /// in sync and marking dirty if anything changed.
+    pub fn prune_muted_chunks(&mut self) {
+        let before_len = self.muted_chunk_ids.len();
+        self.muted_chunk_ids
+            .retain(|id| self.doc.chunk_by_id(*id).is_some());
+        let changed = self.muted_chunk_ids.len() != before_len
+            || self.preview_options.disabled_chunk_ids != self.muted_chunk_ids;
+        self.sync_muted_preview_options();
+        if changed {
+            self.mark_dirty_render();
+        }
+    }
+
+    /// Sets a live drag-simulation preview, deduplicating repeated hovers on the same
+    /// `(source_key, slot_key, tone)` so pointer movement inside one drop slot does not re-decode.
+    pub fn set_drag_simulation(&mut self, sim: LiveDragPreview) {
+        if matches!(
+            &self.hover_preview,
+            HoverPreviewEffect::DragSimulation(cur)
+                if cur.source_key == sim.source_key
+                    && cur.slot_key == sim.slot_key
+                    && cur.tone == sim.tone
+        ) {
+            return;
+        }
+        self.hover_preview = HoverPreviewEffect::DragSimulation(Box::new(sim));
+        self.hover_revision = self.hover_revision.saturating_add(1);
+    }
+
+    /// Clears `hover_preview` only when it is currently an active `DragSimulation`.
+    pub fn clear_drag_simulation(&mut self) {
+        if matches!(self.hover_preview, HoverPreviewEffect::DragSimulation(_)) {
+            self.set_hover_preview(HoverPreviewEffect::None);
+        }
+    }
+
+    /// Queues an `Arc<RenderImage>` for safe VRAM cleanup via `drain_stale_images(window)`.
+    pub fn queue_stale_image(&mut self, img: Option<Arc<RenderImage>>) {
+        if let Some(handle) = img {
+            self.stale_images.push(handle);
+        }
+    }
+
+    pub fn replace_orig_img(&mut self, img: Option<Arc<RenderImage>>) {
+        let old = std::mem::replace(&mut self.orig_img, img);
+        self.queue_stale_image(old);
+    }
+
+    pub fn replace_mod_img(&mut self, img: Option<Arc<RenderImage>>) {
+        let old = std::mem::replace(&mut self.mod_img, img);
+        self.queue_stale_image(old);
+    }
+
+    pub fn replace_diff_img(&mut self, img: Option<Arc<RenderImage>>) {
+        let old = std::mem::replace(&mut self.diff_img, img);
+        self.queue_stale_image(old);
+    }
+
+    pub fn replace_overlay_img(&mut self, img: Option<Arc<RenderImage>>) {
+        let old = std::mem::replace(&mut self.overlay_img, img);
+        self.queue_stale_image(old);
+    }
+
+    pub fn replace_hover_img(&mut self, img: Option<Arc<RenderImage>>) {
+        let old = std::mem::replace(&mut self.hover_img, img);
+        self.queue_stale_image(old);
+    }
+
+    pub fn set_compare_external(
+        &mut self,
+        external: Option<(String, RgbaImageBuffer, Arc<RenderImage>)>,
+    ) {
+        if let Some((_, _, old_img)) = std::mem::replace(&mut self.compare_external, external) {
+            self.stale_images.push(old_img);
+        }
+        self.mark_dirty_render();
+    }
+
+    /// Moves every cached `Arc<RenderImage>` into `stale_images` (call before closing a tab).
+    pub fn clear_all_cached_images(&mut self) {
+        self.replace_orig_img(None);
+        self.replace_mod_img(None);
+        self.replace_diff_img(None);
+        self.replace_overlay_img(None);
+        self.replace_hover_img(None);
+        if let Some((_, _, old_ext)) = self.compare_external.take() {
+            self.stale_images.push(old_ext);
+        }
+    }
+
+    /// Frees all queued stale GPU textures on the active window (`window.drop_image`).
+    ///
+    /// IMPORTANT: Always call this outside of `paint` (e.g. in render or event handlers).
+    pub fn drain_stale_images(&mut self, window: &mut Window) {
+        for stale in self.stale_images.drain(..) {
+            let _ = window.drop_image(stale);
+        }
+    }
+
+    /// Resets canvas zoom and pan back to fit-to-viewport mode.
+    pub fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.fit_to_view = true;
+    }
+
+    /// Sets explicit zoom factor (clamped to `0.1x..=32.0x`) and exits fit-to-view mode.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom.clamp(0.1, 32.0);
+        self.fit_to_view = false;
+    }
+
+    /// Sets the split-compare divider ratio (clamped to `0.02..=0.98`).
+    pub fn set_split_ratio(&mut self, ratio: f32) {
+        self.split_ratio = ratio.clamp(0.02, 0.98);
+    }
+
+    /// Returns the currently selected `PngChunk`, if any.
+    pub fn selected_chunk(&self) -> Option<&PngChunk> {
+        self.selected_chunk_id
+            .and_then(|id| self.doc.chunk_by_id(id))
+    }
+
+    /// Estimated serialized disk size in bytes of the current `doc`.
+    pub fn estimated_disk_size(&self) -> usize {
+        8 + self
+            .doc
+            .chunks
+            .iter()
+            .map(PngChunk::total_disk_len)
+            .sum::<usize>()
+            + self.doc.trailing_data.len()
+    }
+
+    /// Estimated serialized disk size in bytes of `original_doc`.
+    pub fn original_disk_size(&self) -> usize {
+        8 + self
+            .original_doc
+            .chunks
+            .iter()
+            .map(PngChunk::total_disk_len)
+            .sum::<usize>()
+            + self.original_doc.trailing_data.len()
+    }
+}
+
+/// Live GitHub update check, download, and self-update lifecycle state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        current: String,
+        release: ReleaseInfo,
+    },
+    NoReleasesYet {
+        current: String,
+    },
+    Available {
+        current: String,
+        release: ReleaseInfo,
+    },
+    Downloading {
+        release: ReleaseInfo,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    ReadyToInstall {
+        release: ReleaseInfo,
+        downloaded_path: PathBuf,
+    },
+    Error(String),
+}
+
+impl UpdateState {
+    /// Returns `true` when an update is available to download or ready to install.
+    pub const fn has_actionable_update(&self) -> bool {
+        matches!(self, Self::Available { .. } | Self::ReadyToInstall { .. })
+    }
+
+    /// Returns `true` while an asynchronous check or download is currently in flight.
+    pub const fn is_busy(&self) -> bool {
+        matches!(self, Self::Checking | Self::Downloading { .. })
+    }
+}
+
+/// Global UI preferences shared across all open document tabs.
+#[derive(Debug, Clone)]
+pub struct GlobalUiPrefs {
+    pub theme_mode: ThemeMode,
+    /// Smoothly animated theme interpolation value (`0.0` = Light, `1.0` = Dark).
+    pub theme_progress: f32,
+    pub lang: Lang,
+    pub workspace_mode: WorkspaceMode,
+    pub expert_inspector_tab: ExpertInspectorTab,
+    /// Active V2 far-left Icon Rail tool tab.
+    pub active_rail_tab: ToolRailTab,
+    /// Whether the V2 single-focus side drawer is currently expanded.
+    pub drawer_open: bool,
+    /// Whether progressive Expert Details (hex dump, byte offsets, CRC details, free experiment) are revealed.
+    pub expert_details_open: bool,
+    /// Whether the native V2 Settings modal is currently open.
+    pub settings_open: bool,
+    /// Whether to silently check GitHub Releases shortly after app startup.
+    pub auto_check_updates: bool,
+    /// Whether GitHub pre-release versions are included when checking for updates.
+    pub check_prereleases: bool,
+    /// Default edit safety mode assigned to newly opened document tabs.
+    pub default_safety_mode: EditSafetyMode,
+    /// Current GitHub update check / download / install state.
+    pub update_state: UpdateState,
+    pub toast: Option<ToastMessage>,
+    pub next_toast_id: u64,
+}
+
+impl Default for GlobalUiPrefs {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::Light,
+            theme_progress: 0.0,
+            lang: Lang::Zh,
+            workspace_mode: WorkspaceMode::Easy,
+            expert_inspector_tab: ExpertInspectorTab::Structured,
+            active_rail_tab: ToolRailTab::Blocks,
+            drawer_open: true,
+            expert_details_open: false,
+            settings_open: false,
+            auto_check_updates: true,
+            check_prereleases: false,
+            default_safety_mode: EditSafetyMode::Guided,
+            update_state: UpdateState::Idle,
+            toast: None,
+            next_toast_id: 1,
+        }
+    }
+}
+
+impl GlobalUiPrefs {
+    /// Returns the current interpolated `ThemeColors` for rendering.
+    pub fn theme_colors(&self) -> ThemeColors {
+        let light = ThemeColors::light();
+        let dark = ThemeColors::dark();
+        ThemeColors::lerp(&light, &dark, self.theme_progress)
+    }
+
+    /// Switches theme mode and snaps or begins transition target.
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, immediate: bool) {
+        self.theme_mode = mode;
+        if immediate {
+            self.theme_progress = mode.target_progress();
+        }
+    }
+
+    /// Toggles between Light and Dark theme mode (leaves `theme_progress` ready to animate or snap).
+    pub fn toggle_theme(&mut self, immediate: bool) {
+        let next = self.theme_mode.toggle();
+        self.set_theme_mode(next, immediate);
+    }
+
+    /// Advances `theme_progress` smoothly toward `theme_mode.target_progress()`.
+    /// Returns `true` if animation is still in progress.
+    pub fn step_theme_transition(&mut self, step: f32) -> bool {
+        let target = self.theme_mode.target_progress();
+        let diff = target - self.theme_progress;
+        if diff.abs() <= step {
+            self.theme_progress = target;
+            false
+        } else {
+            self.theme_progress += diff.signum() * step;
+            true
+        }
+    }
+
+    /// Toggles Chinese / English UI language.
+    pub fn toggle_lang(&mut self) {
+        self.lang = self.lang.toggle();
+    }
+
+    /// Hydrates UI preferences from a `PersistedSettings` snapshot, snapping `theme_progress`
+    /// cleanly to `0.0` (Light) or `1.0` (Dark).
+    pub fn apply_persisted_settings(&mut self, persisted: &PersistedSettings) {
+        let mode = match persisted.theme.trim().to_ascii_lowercase().as_str() {
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::Light,
+        };
+        self.set_theme_mode(mode, true);
+
+        self.lang = match persisted.lang.trim().to_ascii_lowercase().as_str() {
+            "en" | "en-us" | "english" => Lang::En,
+            _ => Lang::Zh,
+        };
+
+        self.default_safety_mode =
+            match persisted.safety_mode.trim().to_ascii_lowercase().as_str() {
+                "free" | "free_experiment" | "freeexperiment" => EditSafetyMode::FreeExperiment,
+                "expert" | "expert_warn" | "expertwarn" => EditSafetyMode::ExpertWarn,
+                _ => EditSafetyMode::Guided,
+            };
+
+        self.auto_check_updates = persisted.auto_check_updates;
+        self.check_prereleases = persisted.check_prereleases;
+    }
+
+    /// Exports current persistable UI preferences into a `PersistedSettings` struct for JSON storage.
+    pub fn to_persisted_settings(&self) -> PersistedSettings {
+        PersistedSettings {
+            theme: match self.theme_mode {
+                ThemeMode::Light => "light".to_string(),
+                ThemeMode::Dark => "dark".to_string(),
+            },
+            lang: match self.lang {
+                Lang::Zh => "zh".to_string(),
+                Lang::En => "en".to_string(),
+            },
+            safety_mode: match self.default_safety_mode {
+                EditSafetyMode::Guided => "guided".to_string(),
+                EditSafetyMode::ExpertWarn => "expert_warn".to_string(),
+                EditSafetyMode::FreeExperiment => "free".to_string(),
+            },
+            auto_check_updates: self.auto_check_updates,
+            check_prereleases: self.check_prereleases,
+        }
+    }
+
+    /// Displays a new floating Bento toast and returns its unique ID.
+    pub fn show_toast(&mut self, level: ToastLevel, text: impl Into<String>) -> u64 {
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+        self.toast = Some(ToastMessage::new(id, level, text));
+        id
+    }
+
+    /// Dismisses the active toast only if its ID matches `id`.
+    pub fn dismiss_toast(&mut self, id: u64) {
+        if self.toast.as_ref().is_some_and(|t| t.id == id) {
+            self.toast = None;
+        }
+    }
+}
+
+/// Shared application store held as `Entity<AppStore>` and observed by all views
+/// (`ui-canvas`, `ui-easy-mode`, `ui-expert-mode`, and `ui-shell`).
+pub struct AppStore {
+    pub tabs: Vec<DocumentTab>,
+    pub active_tab: Option<usize>,
+    pub next_tab_id: u64,
+    pub prefs: GlobalUiPrefs,
+    /// Shows the Built-in Sample Gallery / Welcome overlay when no tabs are open or when toggled.
+    pub show_welcome_overlay: bool,
+    /// True while a smooth Light <-> Dark theme interpolation timer is running.
+    pub theme_animating: bool,
+    /// Monotonic sequence bumped when switching Easy <-> Expert so the shell can animate panels.
+    pub mode_transition_seq: u64,
+}
+
+impl Default for AppStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AppStore {
+    pub fn new() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active_tab: None,
+            next_tab_id: 1,
+            prefs: GlobalUiPrefs::default(),
+            show_welcome_overlay: true,
+            theme_animating: false,
+            mode_transition_seq: 0,
+        }
+    }
+
+    /// Hydrates global UI preferences from `%APPDATA%\LovelyPNG\settings.json`.
+    /// Called during interactive app startup so unit tests calling `AppStore::new()` stay deterministic.
+    pub fn load_persisted_prefs(&mut self) {
+        let persisted = load_persisted_settings();
+        self.prefs.apply_persisted_settings(&persisted);
+    }
+
+    /// Persists user-configurable preferences to disk, ignoring I/O errors softly on the UI thread.
+    pub fn persist_prefs(&self) {
+        let persisted = self.prefs.to_persisted_settings();
+        let _ = save_persisted_settings(&persisted);
+    }
+
+    pub fn active_tab(&self) -> Option<&DocumentTab> {
+        self.active_tab.and_then(|idx| self.tabs.get(idx))
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut DocumentTab> {
+        self.active_tab.and_then(|idx| self.tabs.get_mut(idx))
+    }
+
+    /// Opens an already-parsed `PngDocument` in a new tab, activates it, and closes the welcome overlay.
+    pub fn open_document(
+        &mut self,
+        title: impl Into<String>,
+        path: Option<PathBuf>,
+        is_sample: bool,
+        doc: PngDocument,
+    ) -> usize {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let mut tab = DocumentTab::new(id, title, path, is_sample, doc);
+        tab.safety_mode = self.prefs.default_safety_mode;
+        let idx = self.tabs.len();
+        if let Some(prev_tab) = self.active_tab_mut() {
+            prev_tab.clear_live_align();
+            prev_tab.clear_stego_spotlight();
+        }
+        self.tabs.push(tab);
+        self.active_tab = Some(idx);
+        self.show_welcome_overlay = false;
+        idx
+    }
+
+    /// Parses raw PNG bytes via `PngDocument::from_bytes` and opens them in a new tab,
+    /// retaining exact `raw_source_bytes` for byte-level PNG repair engines.
+    pub fn open_bytes(
+        &mut self,
+        title: impl Into<String>,
+        path: Option<PathBuf>,
+        bytes: &[u8],
+    ) -> Result<usize, CoreError> {
+        let doc = PngDocument::from_bytes(bytes)?;
+        let idx = self.open_document(title, path, false, doc);
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.raw_source_bytes = Some(bytes.to_vec());
+        }
+        Ok(idx)
+    }
+
+    /// Opens an extracted embedded PNG byte slice in a new document tab.
+    pub fn open_extracted_png(
+        &mut self,
+        title: impl Into<String>,
+        bytes: &[u8],
+    ) -> Result<usize, CoreError> {
+        self.open_bytes(title, None, bytes)
+    }
+
+    /// Generates one of the built-in interactive sample PNGs and opens it in a new tab.
+    pub fn open_sample(&mut self, sample_id: &str) -> Result<usize, CoreError> {
+        let doc = generate_sample_png(sample_id)?;
+        let title = list_sample_presets()
+            .into_iter()
+            .find(|p| p.id == sample_id)
+            .map(|p| tr(self.prefs.lang, p.title_zh, p.title_en).to_string())
+            .unwrap_or_else(|| format!("{sample_id}.png"));
+        Ok(self.open_document(title, None, true, doc))
+    }
+
+    /// Closes tab `idx` and immediately frees all of its GPU textures via `window.drop_image(...)`.
+    pub fn close_tab(&mut self, idx: usize, window: &mut Window) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let mut removed = self.tabs.remove(idx);
+        removed.drain_stale_images(window);
+        removed.clear_all_cached_images();
+        removed.drain_stale_images(window);
+
+        if self.tabs.is_empty() {
+            self.active_tab = None;
+            self.show_welcome_overlay = true;
+            return;
+        }
+
+        if let Some(active) = self.active_tab {
+            if active == idx {
+                self.active_tab = Some(idx.min(self.tabs.len() - 1));
+            } else if active > idx {
+                self.active_tab = Some(active - 1);
+            }
+        }
+    }
+
+    /// Clears `live_align` on the active tab whenever the Repair drawer is not open and active.
+    fn clear_active_live_align_if_not_repair(&mut self) {
+        if !self.prefs.drawer_open || self.prefs.active_rail_tab != ToolRailTab::Repair {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.clear_live_align();
+            }
+        }
+    }
+
+    /// Clears `live_align` on the active tab unconditionally.
+    #[allow(dead_code)]
+    pub fn clear_active_live_align(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.clear_live_align();
+        }
+    }
+
+    /// Clears `stego_spotlight` on the active tab whenever the Forensics drawer is not open and active.
+    fn clear_active_stego_spotlight_if_not_forensics(&mut self) {
+        if !self.prefs.drawer_open || self.prefs.active_rail_tab != ToolRailTab::Forensics {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.clear_stego_spotlight();
+            }
+        }
+    }
+
+    /// Clears `stego_spotlight` on the active tab unconditionally.
+    #[allow(dead_code)]
+    pub fn clear_active_stego_spotlight(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.clear_stego_spotlight();
+        }
+    }
+
+    /// Activates tab `idx` if valid and hides the welcome overlay.
+    pub fn select_tab(&mut self, idx: usize) {
+        if idx < self.tabs.len() {
+            if self.active_tab != Some(idx) {
+                if let Some(prev_tab) = self.active_tab_mut() {
+                    prev_tab.clear_live_align();
+                    prev_tab.clear_stego_spotlight();
+                }
+                self.tabs[idx].clear_live_align();
+                self.tabs[idx].clear_stego_spotlight();
+            }
+            self.active_tab = Some(idx);
+            self.show_welcome_overlay = false;
+        }
+    }
+
+    /// Selects a V2 Icon Rail tab; re-clicking the active open tab collapses the drawer for a ~96% canvas stage.
+    #[allow(dead_code)]
+    pub fn select_rail_tab(&mut self, tab: ToolRailTab) {
+        if self.prefs.drawer_open
+            && self.prefs.active_rail_tab == tab
+            && !self.show_welcome_overlay
+        {
+            self.prefs.drawer_open = false;
+        } else {
+            self.prefs.active_rail_tab = tab;
+            self.prefs.drawer_open = true;
+            self.show_welcome_overlay = false;
+            self.mode_transition_seq = self.mode_transition_seq.saturating_add(1);
+        }
+        self.clear_active_live_align_if_not_repair();
+        self.clear_active_stego_spotlight_if_not_forensics();
+    }
+
+    /// Opens a V2 Icon Rail tab and ensures the drawer stays open (never toggles closed on repeat click).
+    #[allow(dead_code)]
+    pub fn open_rail_tab(&mut self, tab: ToolRailTab) {
+        let changed = self.prefs.active_rail_tab != tab
+            || !self.prefs.drawer_open
+            || self.show_welcome_overlay;
+        self.prefs.active_rail_tab = tab;
+        self.prefs.drawer_open = true;
+        self.show_welcome_overlay = false;
+        if changed {
+            self.mode_transition_seq = self.mode_transition_seq.saturating_add(1);
+        }
+        self.clear_active_live_align_if_not_repair();
+        self.clear_active_stego_spotlight_if_not_forensics();
+    }
+
+    /// Explicitly expands or collapses the V2 single-focus side drawer.
+    #[allow(dead_code)]
+    pub fn set_drawer_open(&mut self, open: bool) {
+        let changed = self.prefs.drawer_open != open;
+        self.prefs.drawer_open = open;
+        if changed && open {
+            self.mode_transition_seq = self.mode_transition_seq.saturating_add(1);
+        }
+        self.clear_active_live_align_if_not_repair();
+        self.clear_active_stego_spotlight_if_not_forensics();
+    }
+
+    /// Writes `(width, height)` into the active tab's `IHDR` chunk using
+    /// `CandidateSource::ManualOverride`, refreshes the `IHDR` CRC-32, pushes an undo step,
+    /// clears `live_align`, resets view & comparison mode when dimensions change, and displays
+    /// a localized toast. Returns `true` on success.
+    #[allow(dead_code)]
+    pub fn commit_manual_dimensions(&mut self, width: u32, height: u32) -> bool {
+        let lang = self.prefs.lang;
+        let clamped_w = width.clamp(1, LIVE_ALIGN_MAX_DIM);
+        let clamped_h = height.clamp(1, LIVE_ALIGN_MAX_DIM);
+
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+
+        let old_dims = parse_ihdr_ci(&tab.doc).map(|ih| (ih.width, ih.height));
+        let (color_type, bit_depth) = parse_ihdr_color_format(&tab.doc);
+        let cand = DimensionCandidate {
+            width: clamped_w,
+            height: clamped_h,
+            color_type,
+            bit_depth,
+            confidence: 100.0,
+            source: CandidateSource::ManualOverride,
+            valid_filter_rows: clamped_h as usize,
+            total_rows: clamped_h as usize,
+            coherence_score: 0.0,
+            preview_thumb: None,
+        };
+
+        match apply_dimension_candidate(&tab.doc, &cand) {
+            Ok(new_doc) => {
+                tab.clear_hover_preview();
+                tab.clear_live_align();
+                let undo_label = match lang {
+                    Lang::Zh => format!("写入 IHDR 尺寸 {clamped_w}×{clamped_h}"),
+                    Lang::En => format!("Write IHDR dims {clamped_w}×{clamped_h}"),
+                };
+                let dims_changed = old_dims != Some((clamped_w, clamped_h));
+                tab.push_edit(undo_label, new_doc);
+                tab.reset_view();
+                if dims_changed {
+                    tab.compare_mode = CompareMode::SingleModified;
+                    tab.hold_original = false;
+                }
+                let toast = match lang {
+                    Lang::Zh => {
+                        format!("已写入 IHDR 尺寸 {clamped_w}×{clamped_h} 并重算 CRC-32")
+                    }
+                    Lang::En => {
+                        format!("Wrote {clamped_w}×{clamped_h} to IHDR and refreshed CRC-32")
+                    }
+                };
+                self.prefs.show_toast(ToastLevel::Success, toast);
+                true
+            }
+            Err(err) => {
+                let toast = match lang {
+                    Lang::Zh => format!("写入 IHDR 失败：{err}"),
+                    Lang::En => format!("Failed to write IHDR: {err}"),
+                };
+                self.prefs.show_toast(ToastLevel::Error, toast);
+                false
+            }
+        }
+    }
+
+    /// Commits the active tab's current `live_align` `(width, height)` into `IHDR` with fresh
+    /// CRC-32 via [`Self::commit_manual_dimensions`]. Returns `false` if no active tab or no
+    /// active `live_align` exists, or if writing `IHDR` fails.
+    #[allow(dead_code)]
+    pub fn commit_live_align_to_ihdr(&mut self) -> bool {
+        let Some((width, height)) = self
+            .active_tab()
+            .and_then(|tab| tab.live_align)
+            .map(|align| (align.width, align.height))
+        else {
+            return false;
+        };
+        self.commit_manual_dimensions(width, height)
+    }
+
+    /// Enables or disables progressive Expert Details, syncing `workspace_mode` and the active tab's
+    /// safety mode (preserving `FreeExperiment`) and bumping `mode_transition_seq`.
+    #[allow(dead_code)]
+    pub fn set_expert_details_open(&mut self, open: bool) {
+        let mode = if open {
+            WorkspaceMode::Expert
+        } else {
+            WorkspaceMode::Easy
+        };
+        let changed =
+            self.prefs.expert_details_open != open || self.prefs.workspace_mode != mode;
+        self.prefs.expert_details_open = open;
+        self.prefs.workspace_mode = mode;
+
+        if let Some(tab) = self.active_tab_mut() {
+            if tab.safety_mode != EditSafetyMode::FreeExperiment {
+                tab.safety_mode = match mode {
+                    WorkspaceMode::Easy => EditSafetyMode::Guided,
+                    WorkspaceMode::Expert => EditSafetyMode::ExpertWarn,
+                };
+            }
+        }
+
+        if changed {
+            self.mode_transition_seq = self.mode_transition_seq.saturating_add(1);
+        }
+    }
+
+    /// Toggles progressive Expert Details on or off.
+    #[allow(dead_code)]
+    pub fn toggle_expert_details(&mut self) {
+        let next = !self.prefs.expert_details_open;
+        self.set_expert_details_open(next);
+    }
+
+    /// Returns true if the active tab's PNG document is damaged (invalid signature, bad CRCs, or repair issues).
+    #[allow(dead_code)]
+    pub fn is_active_tab_damaged(&self) -> bool {
+        self.active_tab().is_some_and(|tab| {
+            !tab.doc.signature_valid
+                || tab.doc.chunks.iter().any(|c| !c.crc_valid)
+                || diagnose_png_repair(None, &tab.doc).is_damaged
+        })
+    }
+
+    /// Switches the V2 Icon Rail to `ToolRailTab::Repair` and opens the drawer if the active tab is damaged.
+    #[allow(dead_code)]
+    pub fn auto_select_rail_for_active_tab(&mut self) {
+        if self.is_active_tab_damaged() {
+            let changed =
+                self.prefs.active_rail_tab != ToolRailTab::Repair || !self.prefs.drawer_open;
+            self.prefs.active_rail_tab = ToolRailTab::Repair;
+            self.prefs.drawer_open = true;
+            if changed {
+                self.mode_transition_seq = self.mode_transition_seq.saturating_add(1);
+            }
+            self.clear_active_stego_spotlight_if_not_forensics();
+        }
+    }
+
+    /// Switches between Easy Studio and Expert Lab, syncing `expert_details_open` and the active tab's
+    /// safety mode (unless it is already in `FreeExperiment`) and bumping `mode_transition_seq`.
+    #[allow(dead_code)]
+    pub fn set_workspace_mode(&mut self, mode: WorkspaceMode) {
+        self.set_expert_details_open(mode.is_expert());
+    }
+
+    /// Reveals Expert Details, selects the first chunk matching `chunk_type` in the active tab,
+    /// focuses `tab_focus` and its matching V2 Icon Rail drawer, and displays a helpful bilingual toast.
+    #[allow(dead_code)]
+    pub fn jump_to_chunk_in_expert(
+        &mut self,
+        chunk_type: ChunkType,
+        tab_focus: ExpertInspectorTab,
+    ) {
+        let was_expert = self.prefs.expert_details_open && self.prefs.workspace_mode.is_expert();
+        self.set_expert_details_open(true);
+        if was_expert {
+            self.mode_transition_seq = self.mode_transition_seq.saturating_add(1);
+        }
+        self.prefs.expert_inspector_tab = tab_focus;
+        self.prefs.active_rail_tab = ToolRailTab::from_expert_inspector_tab(tab_focus);
+        self.prefs.drawer_open = true;
+        self.show_welcome_overlay = false;
+        self.clear_active_live_align_if_not_repair();
+        self.clear_active_stego_spotlight_if_not_forensics();
+
+        let found_id = self
+            .active_tab()
+            .and_then(|tab| tab.doc.first_chunk(chunk_type))
+            .map(|c| c.id);
+
+        if let Some(id) = found_id {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.selected_chunk_id = Some(id);
+            }
+            let tag = chunk_type.display_string();
+            let msg = match self.prefs.lang {
+                Lang::Zh => format!("已切换至专家视图并定位到 {tag} 数据块"),
+                Lang::En => format!("Jumped to {tag} chunk in Expert Lab"),
+            };
+            self.prefs.show_toast(ToastLevel::Info, msg);
+        } else {
+            let tag = chunk_type.display_string();
+            let msg = match self.prefs.lang {
+                Lang::Zh => format!("已切换至专家视图（当前文件不含 {tag} 数据块）"),
+                Lang::En => format!("Switched to Expert Lab (no {tag} chunk in current file)"),
+            };
+            self.prefs.show_toast(ToastLevel::Info, msg);
+        }
+    }
+
+    /// Reveals Expert Details, selects the exact `chunk_id` in the active tab, and focuses `tab_focus`
+    /// along with its matching V2 Icon Rail drawer.
+    #[allow(dead_code)]
+    pub fn jump_to_chunk_id_in_expert(
+        &mut self,
+        chunk_id: ChunkId,
+        tab_focus: ExpertInspectorTab,
+    ) {
+        let was_expert = self.prefs.expert_details_open && self.prefs.workspace_mode.is_expert();
+        self.set_expert_details_open(true);
+        if was_expert {
+            self.mode_transition_seq = self.mode_transition_seq.saturating_add(1);
+        }
+        self.prefs.expert_inspector_tab = tab_focus;
+        self.prefs.active_rail_tab = ToolRailTab::from_expert_inspector_tab(tab_focus);
+        self.prefs.drawer_open = true;
+        self.show_welcome_overlay = false;
+        self.clear_active_live_align_if_not_repair();
+        self.clear_active_stego_spotlight_if_not_forensics();
+
+        let chunk_tag = self
+            .active_tab()
+            .and_then(|tab| tab.doc.chunk_by_id(chunk_id))
+            .map(|c| c.chunk_type.display_string());
+
+        if let Some(tag) = chunk_tag {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.selected_chunk_id = Some(chunk_id);
+            }
+            let msg = match self.prefs.lang {
+                Lang::Zh => format!("已定位到专家视图的 {tag} ({chunk_id})"),
+                Lang::En => format!("Selected {tag} ({chunk_id}) in Expert Lab"),
+            };
+            self.prefs.show_toast(ToastLevel::Info, msg);
+        }
+    }
+
+    /// Opens the V2 Repair tool drawer and focuses the PNG Repair Studio inspector tab.
+    pub fn jump_to_repair_studio(&mut self) {
+        self.prefs.active_rail_tab = ToolRailTab::Repair;
+        self.prefs.drawer_open = true;
+        self.show_welcome_overlay = false;
+        self.prefs.expert_inspector_tab = ExpertInspectorTab::Repair;
+        self.mode_transition_seq = self.mode_transition_seq.saturating_add(1);
+        self.clear_active_stego_spotlight_if_not_forensics();
+        let msg = match self.prefs.lang {
+            Lang::Zh => "已打开「PNG 修复工坊」",
+            Lang::En => "Opened PNG Repair Studio",
+        };
+        self.prefs.show_toast(ToastLevel::Info, msg);
+    }
+
+    /// Clears any active `HoverPreviewEffect::DragSimulation` across all open tabs.
+    pub fn clear_all_drag_simulations(&mut self) {
+        for tab in &mut self.tabs {
+            tab.clear_drag_simulation();
+        }
+    }
+
+    /// Copies a chunk from the currently active tab into `target_tab_idx` at its spec-legal slot,
+    /// pushes an Undo entry on the target tab, activates the target tab, enables relevant preview
+    /// switches (e.g. `apply_bkgd` for `bKGD`), clears active drag previews, shows a bilingual
+    /// Success toast, and returns the toast message.
+    pub fn transfer_chunk_to_tab(
+        &mut self,
+        source_chunk_id: ChunkId,
+        target_tab_idx: usize,
+    ) -> Result<String, CoreError> {
+        if target_tab_idx >= self.tabs.len() {
+            self.clear_all_drag_simulations();
+            return Err(CoreError::IndexOutOfBounds {
+                index: target_tab_idx,
+                len: self.tabs.len(),
+            });
+        }
+
+        let source_chunk = match self
+            .active_tab()
+            .and_then(|tab| tab.doc.chunk_by_id(source_chunk_id))
+            .cloned()
+        {
+            Some(chunk) => chunk,
+            None => {
+                self.clear_all_drag_simulations();
+                return Err(CoreError::ChunkNotFound(source_chunk_id));
+            }
+        };
+
+        self.clear_all_drag_simulations();
+
+        let expected_new_id = ChunkId(self.tabs[target_tab_idx].doc.next_chunk_id);
+        let (new_doc, _detail_zh, _detail_en) =
+            transfer_chunk_to_doc(&source_chunk, &self.tabs[target_tab_idx].doc)?;
+
+        let ct = source_chunk.chunk_type;
+        let code = ct.display_string();
+        let lang = self.prefs.lang;
+        let target_title = self.tabs[target_tab_idx].title.clone();
+        let undo_label = match lang {
+            Lang::Zh => format!("跨标签套用 [{code}]"),
+            Lang::En => format!("Transfer [{code}] across tabs"),
+        };
+
+        let target_tab = &mut self.tabs[target_tab_idx];
+        target_tab.push_edit(undo_label, new_doc);
+        if ct == ChunkType::BKGD {
+            target_tab.preview_options.apply_bkgd = true;
+            target_tab.preview_options.override_bkgd = None;
+            target_tab.mark_dirty_render();
+        } else if ct == ChunkType::GAMA {
+            target_tab.preview_options.apply_gamma = true;
+            target_tab.preview_options.override_gamma = None;
+            target_tab.mark_dirty_render();
+        } else if ct == ChunkType::TRNS {
+            target_tab.preview_options.apply_trns = true;
+            target_tab.mark_dirty_render();
+        }
+        if target_tab.doc.chunk_by_id(expected_new_id).is_some() {
+            target_tab.selected_chunk_id = Some(expected_new_id);
+        }
+
+        if self.active_tab != Some(target_tab_idx) {
+            if let Some(prev_tab) = self.active_tab_mut() {
+                prev_tab.clear_live_align();
+                prev_tab.clear_stego_spotlight();
+            }
+        }
+        self.active_tab = Some(target_tab_idx);
+        self.show_welcome_overlay = false;
+
+        let msg = match lang {
+            Lang::Zh => format!("已将 [{code}] 跨标签套用到 {target_title}"),
+            Lang::En => format!("Applied [{code}] across tabs to {target_title}"),
+        };
+        self.prefs.show_toast(ToastLevel::Success, msg.clone());
+        Ok(msg)
+    }
+
+    /// Applies a built-in preset PNG chunk block to `tab_idx` (optionally at `insert_index`),
+    /// pushes an Undo entry, auto-enables `apply_bkgd` / `apply_gamma` when relevant so the
+    /// visual change is immediately visible, selects the newly inserted chunk, switches to
+    /// `tab_idx`, shows a bilingual Success toast, and returns the message.
+    pub fn apply_preset_block_to_tab(
+        &mut self,
+        tab_idx: usize,
+        kind: PresetBlockKind,
+        insert_index: Option<usize>,
+    ) -> Result<String, CoreError> {
+        if tab_idx >= self.tabs.len() {
+            self.clear_all_drag_simulations();
+            return Err(CoreError::IndexOutOfBounds {
+                index: tab_idx,
+                len: self.tabs.len(),
+            });
+        }
+
+        self.clear_all_drag_simulations();
+
+        let lang = self.prefs.lang;
+        let (preset_title, chunk_code) = list_preset_blocks()
+            .into_iter()
+            .find(|s| s.kind == kind)
+            .map(|s| {
+                (
+                    tr(lang, s.title_zh, s.title_en).to_string(),
+                    s.chunk_type.display_string(),
+                )
+            })
+            .unwrap_or_else(|| (format!("{kind:?}"), "????".to_string()));
+
+        let expected_new_id = ChunkId(self.tabs[tab_idx].doc.next_chunk_id);
+        let new_doc = apply_preset_block_to_doc(&self.tabs[tab_idx].doc, kind, insert_index);
+
+        let undo_label = match lang {
+            Lang::Zh => format!("插入预设块：{preset_title}"),
+            Lang::En => format!("Apply preset: {preset_title}"),
+        };
+        let target_title = self.tabs[tab_idx].title.clone();
+        let switched_tab = self.active_tab != Some(tab_idx);
+
+        let tab = &mut self.tabs[tab_idx];
+        tab.push_edit(undo_label, new_doc);
+        match kind {
+            PresetBlockKind::CreamBkgd | PresetBlockKind::CharcoalBkgd => {
+                tab.preview_options.apply_bkgd = true;
+                tab.preview_options.override_bkgd = None;
+                tab.mark_dirty_render();
+            }
+            PresetBlockKind::BrighterGamma | PresetBlockKind::DeeperGamma => {
+                tab.preview_options.apply_gamma = true;
+                tab.preview_options.override_gamma = None;
+                tab.mark_dirty_render();
+            }
+            _ => {}
+        }
+        if tab.doc.chunk_by_id(expected_new_id).is_some() {
+            tab.selected_chunk_id = Some(expected_new_id);
+        }
+
+        if switched_tab {
+            if let Some(prev_tab) = self.active_tab_mut() {
+                prev_tab.clear_live_align();
+                prev_tab.clear_stego_spotlight();
+            }
+        }
+        self.active_tab = Some(tab_idx);
+        self.show_welcome_overlay = false;
+
+        let msg = if switched_tab {
+            match lang {
+                Lang::Zh => format!("已将 [{chunk_code}] {preset_title} 套用到 {target_title}"),
+                Lang::En => format!("Applied [{chunk_code}] {preset_title} to {target_title}"),
+            }
+        } else {
+            match lang {
+                Lang::Zh => format!("已插入预设块 [{chunk_code}] {preset_title}"),
+                Lang::En => format!("Applied preset [{chunk_code}] {preset_title}"),
+            }
+        };
+        self.prefs.show_toast(ToastLevel::Success, msg.clone());
+        Ok(msg)
+    }
+
+    /// Convenience wrapper applying a built-in preset PNG chunk block to the active tab.
+    pub fn apply_preset_block_to_active(
+        &mut self,
+        kind: PresetBlockKind,
+        insert_index: Option<usize>,
+    ) -> Result<String, CoreError> {
+        let idx = self.active_tab.ok_or(CoreError::IndexOutOfBounds {
+            index: 0,
+            len: self.tabs.len(),
+        })?;
+        self.apply_preset_block_to_tab(idx, kind, insert_index)
+    }
+
+    /// Flushes queued stale GPU images across all open tabs on the active `window`.
+    pub fn drain_all_stale_images(&mut self, window: &mut Window) {
+        for tab in &mut self.tabs {
+            tab.drain_stale_images(window);
+        }
+    }
+
+    /// Ensures the active tab's decoded CPU buffers and base GPU textures (`orig_img`, `mod_img`,
+    /// `diff_img`) are up to date with `render_revision`.
+    pub fn ensure_active_base_textures(&mut self) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if !tab.needs_render_refresh() {
+            return;
+        }
+
+        if tab.orig_decode.is_none() {
+            if let Ok(orig_dec) = decode_document(&tab.original_doc, &PreviewOptions::default()) {
+                let orig_handle = rgba_to_render_image(&orig_dec.image);
+                tab.replace_orig_img(Some(orig_handle));
+                tab.orig_decode = Some(orig_dec);
+            }
+        }
+
+        match decode_document(&tab.doc, &tab.preview_options) {
+            Ok(mod_dec) => {
+                let mod_handle = rgba_to_render_image(&mod_dec.image);
+                tab.replace_mod_img(Some(mod_handle));
+
+                let baseline_img = tab
+                    .compare_external
+                    .as_ref()
+                    .map(|(_, buf, _)| buf)
+                    .or_else(|| tab.orig_decode.as_ref().map(|d| &d.image));
+
+                if let Some(base_buf) = baseline_img {
+                    let diff_buf = render_diff_heatmap(base_buf, &mod_dec.image);
+                    let diff_handle = rgba_to_render_image(&diff_buf);
+                    tab.replace_diff_img(Some(diff_handle));
+                } else {
+                    tab.replace_diff_img(None);
+                }
+
+                tab.mod_decode = Some(mod_dec);
+            }
+            Err(_) => {
+                tab.mod_decode = None;
+                tab.replace_mod_img(None);
+                tab.replace_diff_img(None);
+            }
+        }
+
+        tab.cached_render_revision = tab.render_revision;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_doc(id: &str) -> PngDocument {
+        generate_sample_png(id).expect("built-in sample should generate")
+    }
+
+    #[test]
+    fn drag_simulation_preview_options_merges_and_dedups_disabled_chunks() {
+        let doc = sample_doc("studio_demo");
+        let base = PreviewOptions {
+            disabled_chunk_ids: vec![ChunkId(2), ChunkId(5)],
+            ..PreviewOptions::default()
+        };
+        let sim = LiveDragPreview {
+            label_zh: "预览移除".into(),
+            label_en: "Preview remove".into(),
+            tone: DragInsertionTone::Delete,
+            preview_doc: doc,
+            extra_disabled: vec![ChunkId(5), ChunkId(9), ChunkId(9)],
+            source_key: 1,
+            slot_key: 2,
+        };
+        let eff = HoverPreviewEffect::DragSimulation(Box::new(sim));
+        assert!(eff.is_active());
+        let merged = eff.apply_to_preview_options(&base);
+        assert_eq!(
+            merged.disabled_chunk_ids,
+            vec![ChunkId(2), ChunkId(5), ChunkId(9)]
+        );
+    }
+
+    #[test]
+    fn document_tab_mute_toggle_clear_and_prune_keep_preview_options_synced() {
+        let doc = sample_doc("studio_demo");
+        let text_id = doc.first_chunk(ChunkType::TEXT).unwrap().id;
+        let gama_id = doc.first_chunk(ChunkType::GAMA).unwrap().id;
+
+        let mut tab = DocumentTab::new(1, "studio.png", None, true, doc.clone());
+        let rev0 = tab.render_revision;
+
+        // Toggle mute ON
+        assert!(tab.toggle_chunk_mute(text_id));
+        assert!(tab.is_chunk_muted(text_id));
+        assert_eq!(tab.preview_options.disabled_chunk_ids, vec![text_id]);
+        assert!(tab.render_revision > rev0);
+
+        // Mute second chunk, then remove it via push_edit -> stale ID must be pruned
+        assert!(tab.toggle_chunk_mute(gama_id));
+        assert_eq!(tab.muted_chunk_ids, vec![text_id, gama_id]);
+        let mut without_gama = tab.doc.clone();
+        without_gama.remove_chunk(gama_id).unwrap();
+        tab.push_edit("Remove gAMA", without_gama);
+        assert!(!tab.is_chunk_muted(gama_id));
+        assert!(tab.is_chunk_muted(text_id));
+        assert_eq!(tab.preview_options.disabled_chunk_ids, vec![text_id]);
+
+        // Undo restores gAMA (unmuted), text stays muted
+        assert!(tab.undo().is_some());
+        assert!(tab.is_chunk_muted(text_id));
+        assert!(!tab.is_chunk_muted(gama_id));
+
+        // Clear all mutes
+        let rev_before_clear = tab.render_revision;
+        tab.clear_muted_chunks();
+        assert!(tab.muted_chunk_ids.is_empty());
+        assert!(tab.preview_options.disabled_chunk_ids.is_empty());
+        assert!(tab.render_revision > rev_before_clear);
+
+        // Toggle OFF when already unmuted -> adds then removes cleanly
+        assert!(tab.toggle_chunk_mute(text_id));
+        assert!(!tab.toggle_chunk_mute(text_id));
+        assert!(tab.muted_chunk_ids.is_empty());
+        assert!(tab.preview_options.disabled_chunk_ids.is_empty());
+    }
+
+    #[test]
+    fn drag_simulation_deduplicates_identical_slot_and_clears_selectively() {
+        let doc = sample_doc("studio_demo");
+        let mut tab = DocumentTab::new(1, "studio.png", None, true, doc.clone());
+
+        let sim_a = LiveDragPreview {
+            label_zh: "合法插入".into(),
+            label_en: "Valid insert".into(),
+            tone: DragInsertionTone::Valid,
+            preview_doc: doc.clone(),
+            extra_disabled: vec![],
+            source_key: 10,
+            slot_key: 3,
+        };
+        tab.set_drag_simulation(sim_a.clone());
+        let rev1 = tab.hover_revision;
+        assert!(matches!(
+            tab.hover_preview,
+            HoverPreviewEffect::DragSimulation(_)
+        ));
+
+        // Same (source_key, slot_key, tone) must NOT bump hover_revision
+        tab.set_drag_simulation(sim_a);
+        assert_eq!(tab.hover_revision, rev1);
+
+        // Different slot_key MUST bump hover_revision
+        tab.set_drag_simulation(LiveDragPreview {
+            label_zh: "吸附插入".into(),
+            label_en: "Snapped insert".into(),
+            tone: DragInsertionTone::Snapped,
+            preview_doc: doc,
+            extra_disabled: vec![],
+            source_key: 10,
+            slot_key: 4,
+        });
+        assert!(tab.hover_revision > rev1);
+
+        // clear_drag_simulation clears DragSimulation
+        tab.clear_drag_simulation();
+        assert_eq!(tab.hover_preview, HoverPreviewEffect::None);
+
+        // clear_drag_simulation must NOT clobber non-DragSimulation hover effects
+        tab.set_hover_preview(HoverPreviewEffect::OverrideGamma(0.65));
+        let rev_gamma = tab.hover_revision;
+        tab.clear_drag_simulation();
+        assert_eq!(tab.hover_preview, HoverPreviewEffect::OverrideGamma(0.65));
+        assert_eq!(tab.hover_revision, rev_gamma);
+    }
+
+    #[test]
+    fn app_store_cross_tab_transfer_and_preset_block_apply() {
+        let mut store = AppStore::new();
+        let tab0_idx = store.open_sample("pixel_palette").unwrap();
+        let tab1_idx = store.open_sample("studio_demo").unwrap();
+        store.select_tab(tab0_idx);
+
+        // Activate a drag simulation on tab 0 to verify transfer clears it
+        let tab0_doc = store.tabs[tab0_idx].doc.clone();
+        store.tabs[tab0_idx].set_drag_simulation(LiveDragPreview {
+            label_zh: "跨标签".into(),
+            label_en: "Cross-tab".into(),
+            tone: DragInsertionTone::Valid,
+            preview_doc: tab0_doc,
+            extra_disabled: vec![],
+            source_key: 1,
+            slot_key: 1,
+        });
+
+        let bkgd_id = store.tabs[tab0_idx]
+            .doc
+            .first_chunk(ChunkType::BKGD)
+            .unwrap()
+            .id;
+        let msg = store.transfer_chunk_to_tab(bkgd_id, tab1_idx).unwrap();
+        assert!(msg.contains("[bKGD]"));
+        assert_eq!(store.active_tab, Some(tab1_idx));
+        assert_eq!(store.tabs[tab0_idx].hover_preview, HoverPreviewEffect::None);
+        assert!(store.tabs[tab1_idx].preview_options.apply_bkgd);
+        assert!(store.tabs[tab1_idx].can_undo());
+        assert_eq!(
+            store.tabs[tab1_idx].selected_chunk().unwrap().chunk_type,
+            ChunkType::BKGD
+        );
+
+        // Rejects IHDR transfer cleanly
+        let ihdr_id = store.tabs[tab1_idx]
+            .doc
+            .first_chunk(ChunkType::IHDR)
+            .unwrap()
+            .id;
+        assert!(store.transfer_chunk_to_tab(ihdr_id, tab0_idx).is_err());
+
+        // Apply CreamBkgd preset to tab 0 (switches active tab + enables apply_bkgd)
+        store.tabs[tab0_idx].preview_options.apply_bkgd = false;
+        let preset_msg = store
+            .apply_preset_block_to_tab(tab0_idx, PresetBlockKind::CreamBkgd, None)
+            .unwrap();
+        assert!(preset_msg.contains("[bKGD]"));
+        assert_eq!(store.active_tab, Some(tab0_idx));
+        assert!(store.tabs[tab0_idx].preview_options.apply_bkgd);
+        assert_eq!(
+            store.tabs[tab0_idx].selected_chunk().unwrap().chunk_type,
+            ChunkType::BKGD
+        );
+
+        // Apply DeeperGamma preset to active tab at explicit index
+        store.tabs[tab0_idx].preview_options.apply_gamma = false;
+        let gamma_msg = store
+            .apply_preset_block_to_active(PresetBlockKind::DeeperGamma, Some(1))
+            .unwrap();
+        assert!(gamma_msg.contains("[gAMA]"));
+        assert!(store.tabs[tab0_idx].preview_options.apply_gamma);
+        assert_eq!(
+            store.tabs[tab0_idx].selected_chunk().unwrap().chunk_type,
+            ChunkType::GAMA
+        );
+    }
+
+    #[test]
+    fn v2_rail_drawer_and_expert_details_transitions_stay_synced() {
+        let mut store = AppStore::new();
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Blocks);
+        assert!(store.prefs.drawer_open);
+        assert!(!store.prefs.expert_details_open);
+        assert_eq!(store.prefs.workspace_mode, WorkspaceMode::Easy);
+
+        store.open_sample("studio_demo").unwrap();
+        assert!(!store.show_welcome_overlay);
+
+        // Re-clicking active open tab collapses drawer
+        let seq0 = store.mode_transition_seq;
+        store.select_rail_tab(ToolRailTab::Blocks);
+        assert!(!store.prefs.drawer_open);
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Blocks);
+
+        // Clicking same tab while collapsed re-opens drawer and bumps transition seq
+        store.select_rail_tab(ToolRailTab::Blocks);
+        assert!(store.prefs.drawer_open);
+        assert!(store.mode_transition_seq > seq0);
+
+        // Clicking a different tab switches panel, keeps drawer open, hides welcome overlay
+        store.show_welcome_overlay = true;
+        let seq1 = store.mode_transition_seq;
+        store.select_rail_tab(ToolRailTab::Palette);
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Palette);
+        assert!(store.prefs.drawer_open);
+        assert!(!store.show_welcome_overlay);
+        assert!(store.mode_transition_seq > seq1);
+
+        // Clicking active tab while welcome overlay is visible hides welcome instead of collapsing
+        store.show_welcome_overlay = true;
+        store.select_rail_tab(ToolRailTab::Palette);
+        assert!(store.prefs.drawer_open);
+        assert!(!store.show_welcome_overlay);
+
+        // open_rail_tab never toggles closed on repeat call
+        store.open_rail_tab(ToolRailTab::Palette);
+        assert!(store.prefs.drawer_open);
+        store.set_drawer_open(false);
+        assert!(!store.prefs.drawer_open);
+        store.open_rail_tab(ToolRailTab::Privacy);
+        assert!(store.prefs.drawer_open);
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Privacy);
+
+        // Expert details syncs workspace_mode + safety_mode and preserves FreeExperiment
+        store.toggle_expert_details();
+        assert!(store.prefs.expert_details_open);
+        assert_eq!(store.prefs.workspace_mode, WorkspaceMode::Expert);
+        assert_eq!(
+            store.active_tab().unwrap().safety_mode,
+            EditSafetyMode::ExpertWarn
+        );
+
+        store.active_tab_mut().unwrap().safety_mode = EditSafetyMode::FreeExperiment;
+        store.set_workspace_mode(WorkspaceMode::Easy);
+        assert!(!store.prefs.expert_details_open);
+        assert_eq!(store.prefs.workspace_mode, WorkspaceMode::Easy);
+        assert_eq!(
+            store.active_tab().unwrap().safety_mode,
+            EditSafetyMode::FreeExperiment
+        );
+
+        // jump_to_repair_studio opens Repair drawer without clobbering expert_details_open
+        store.set_drawer_open(false);
+        store.show_welcome_overlay = true;
+        let seq_repair = store.mode_transition_seq;
+        store.jump_to_repair_studio();
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Repair);
+        assert!(store.prefs.drawer_open);
+        assert!(!store.show_welcome_overlay);
+        assert_eq!(store.prefs.expert_inspector_tab, ExpertInspectorTab::Repair);
+        assert!(!store.prefs.expert_details_open);
+        assert!(store.mode_transition_seq > seq_repair);
+
+        // jump_to_chunk_in_expert & jump_to_chunk_id_in_expert reveal expert details and map rail tabs
+        store.set_drawer_open(false);
+        store.jump_to_chunk_in_expert(ChunkType::GAMA, ExpertInspectorTab::Forensics);
+        assert!(store.prefs.expert_details_open);
+        assert_eq!(store.prefs.workspace_mode, WorkspaceMode::Expert);
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Forensics);
+        assert!(store.prefs.drawer_open);
+        assert_eq!(
+            store.active_tab().unwrap().selected_chunk().unwrap().chunk_type,
+            ChunkType::GAMA
+        );
+
+        let ihdr_id = store
+            .active_tab()
+            .unwrap()
+            .doc
+            .first_chunk(ChunkType::IHDR)
+            .unwrap()
+            .id;
+        store.set_drawer_open(false);
+        store.jump_to_chunk_id_in_expert(ihdr_id, ExpertInspectorTab::Hex);
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Blocks);
+        assert!(store.prefs.drawer_open);
+        assert_eq!(store.active_tab().unwrap().selected_chunk_id, Some(ihdr_id));
+
+        store.jump_to_chunk_id_in_expert(ihdr_id, ExpertInspectorTab::Diagnostics);
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Forensics);
+
+        store.jump_to_chunk_id_in_expert(ihdr_id, ExpertInspectorTab::Repair);
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Repair);
+    }
+
+    #[test]
+    fn auto_select_rail_detects_damaged_documents_and_ignores_healthy_ones() {
+        let mut store = AppStore::new();
+        store.open_sample("studio_demo").unwrap();
+        store.open_rail_tab(ToolRailTab::Palette);
+        store.auto_select_rail_for_active_tab();
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Palette);
+        assert!(!store.is_active_tab_damaged());
+
+        // Corrupt a chunk CRC -> auto_select_rail_for_active_tab switches to Repair and opens drawer
+        let mut broken_doc = sample_doc("studio_demo");
+        let text_id = broken_doc.first_chunk(ChunkType::TEXT).unwrap().id;
+        let orig_b = broken_doc.chunk_by_id(text_id).unwrap().data[0];
+        broken_doc
+            .patch_chunk_byte(text_id, 0, orig_b ^ 0xFF, false)
+            .unwrap();
+        store.open_document("corrupt_crc.png", None, false, broken_doc);
+        store.open_rail_tab(ToolRailTab::Blocks);
+        store.set_drawer_open(false);
+        assert!(store.is_active_tab_damaged());
+
+        store.auto_select_rail_for_active_tab();
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Repair);
+        assert!(store.prefs.drawer_open);
+    }
+
+    #[test]
+    fn live_dimension_align_calculations_clamping_and_lowercase_ihdr() {
+        // Indexed 8-bit PNG (pixel_palette) -> stride = 1 + width
+        let mut pal_doc = sample_doc("pixel_palette");
+        let ihdr_id = pal_doc.first_chunk(ChunkType::IHDR).unwrap().id;
+        pal_doc.chunk_by_id_mut(ihdr_id).unwrap().chunk_type = ChunkType(*b"ihdr");
+
+        let exact = LiveDimensionAlign::for_document(&pal_doc, 128, 64, Some(64 * 129));
+        assert_eq!(exact.width, 128);
+        assert_eq!(exact.height, 64);
+        assert_eq!(exact.color_type, ColorType::Indexed);
+        assert_eq!(exact.bit_depth, 8);
+        assert_eq!(exact.stride_bytes, 129);
+        assert_eq!(exact.expected_idat_bytes, 64 * 129);
+        assert!(exact.exact_fit());
+        assert_eq!(exact.byte_delta(), Some(0));
+        assert_eq!(exact.auto_fit_height(), Some(64));
+
+        // Expected > actual -> positive byte_delta (oversized canvas)
+        let taller = LiveDimensionAlign::for_document(&pal_doc, 128, 70, Some(64 * 129));
+        assert!(!taller.exact_fit());
+        assert_eq!(taller.byte_delta(), Some(6 * 129));
+        assert_eq!(taller.auto_fit_height(), Some(64));
+
+        // Expected < actual -> negative byte_delta (leftover bytes in stream)
+        let shorter = LiveDimensionAlign::for_document(&pal_doc, 128, 60, Some(64 * 129));
+        assert!(!shorter.exact_fit());
+        assert_eq!(shorter.byte_delta(), Some(-(4 * 129)));
+
+        // Unknown actual IDAT size
+        let unknown = LiveDimensionAlign::for_document(&pal_doc, 0, 99_999, None);
+        assert_eq!(unknown.width, 1);
+        assert_eq!(unknown.height, LIVE_ALIGN_MAX_DIM);
+        assert!(!unknown.exact_fit());
+        assert_eq!(unknown.byte_delta(), None);
+        assert_eq!(unknown.auto_fit_height(), None);
+    }
+
+    #[test]
+    fn document_tab_live_align_preserves_actual_idat_and_clears_on_edits_undo_redo() {
+        let doc = sample_doc("studio_demo");
+        let mut tab = DocumentTab::new(1, "studio.png", None, true, doc);
+        assert!(tab.live_align.is_none());
+
+        // Set initial live_align with known actual_idat_bytes
+        let actual_bytes = 256 * (256 * 4 + 1);
+        tab.set_live_align(200, 180, Some(actual_bytes));
+        let a1 = tab.live_align.expect("live_align should be active");
+        assert_eq!((a1.width, a1.height), (200, 180));
+        assert_eq!(a1.actual_idat_bytes, Some(actual_bytes));
+
+        // Updating dimensions with `None` preserves existing actual_idat_bytes
+        tab.set_live_align(256, 256, None);
+        let a2 = tab.live_align.expect("live_align should stay active");
+        assert_eq!((a2.width, a2.height), (256, 256));
+        assert_eq!(a2.actual_idat_bytes, Some(actual_bytes));
+        assert!(a2.exact_fit());
+
+        // Explicit clear
+        tab.clear_live_align();
+        assert!(tab.live_align.is_none());
+
+        // push_edit clears live_align automatically
+        tab.set_live_align(120, 120, Some(actual_bytes));
+        let mut edited = tab.doc.clone();
+        let text_id = edited.first_chunk(ChunkType::TEXT).unwrap().id;
+        edited.remove_chunk(text_id).unwrap();
+        tab.push_edit("Remove tEXt", edited);
+        assert!(tab.live_align.is_none());
+
+        // undo clears live_align automatically
+        tab.set_live_align(140, 140, Some(actual_bytes));
+        assert!(tab.undo().is_some());
+        assert!(tab.live_align.is_none());
+
+        // redo clears live_align automatically
+        tab.set_live_align(150, 150, Some(actual_bytes));
+        assert!(tab.redo().is_some());
+        assert!(tab.live_align.is_none());
+    }
+
+    #[test]
+    fn app_store_live_align_auto_clears_on_rail_drawer_and_tab_switches() {
+        let mut store = AppStore::new();
+        let tab0 = store.open_sample("studio_demo").unwrap();
+        let tab1 = store.open_sample("pixel_palette").unwrap();
+        store.select_tab(tab0);
+        store.open_rail_tab(ToolRailTab::Repair);
+
+        // Staying on open Repair tab keeps live_align intact
+        store.active_tab_mut().unwrap().set_live_align(256, 256, Some(1000));
+        store.open_rail_tab(ToolRailTab::Repair);
+        assert!(store.active_tab().unwrap().live_align.is_some());
+
+        // Switching away via open_rail_tab clears live_align
+        store.open_rail_tab(ToolRailTab::Blocks);
+        assert!(store.active_tab().unwrap().live_align.is_none());
+
+        // Collapsing Repair drawer via select_rail_tab (toggle) clears live_align
+        store.open_rail_tab(ToolRailTab::Repair);
+        store.active_tab_mut().unwrap().set_live_align(200, 150, Some(1000));
+        store.select_rail_tab(ToolRailTab::Repair);
+        assert!(!store.prefs.drawer_open);
+        assert!(store.active_tab().unwrap().live_align.is_none());
+
+        // Collapsing drawer via set_drawer_open(false) clears live_align
+        store.open_rail_tab(ToolRailTab::Repair);
+        store.active_tab_mut().unwrap().set_live_align(200, 150, Some(1000));
+        store.set_drawer_open(false);
+        assert!(store.active_tab().unwrap().live_align.is_none());
+
+        // Switching tabs via select_tab clears previous tab's live_align
+        store.open_rail_tab(ToolRailTab::Repair);
+        store.active_tab_mut().unwrap().set_live_align(200, 150, Some(1000));
+        store.select_tab(tab1);
+        assert!(store.tabs[tab0].live_align.is_none());
+        assert!(store.tabs[tab1].live_align.is_none());
+
+        // Opening a new document clears previous tab's live_align
+        store.active_tab_mut().unwrap().set_live_align(64, 64, Some(500));
+        let _tab2 = store.open_sample("corrupted_demo").unwrap();
+        assert!(store.tabs[tab1].live_align.is_none());
+    }
+
+    #[test]
+    fn app_store_commit_live_align_to_ihdr_updates_dims_crc_undo_and_clears_state() {
+        let mut store = AppStore::new();
+        store.open_sample("corrupted_demo").unwrap();
+        store.open_rail_tab(ToolRailTab::Repair);
+
+        // Returns false when live_align is inactive
+        assert!(!store.commit_live_align_to_ihdr());
+
+        // corrupted_demo has tampered 144x256 with zeroed IHDR CRC; align to true 256x256
+        let diag = diagnose_png_repair(None, &store.active_tab().unwrap().doc);
+        store
+            .active_tab_mut()
+            .unwrap()
+            .set_live_align(256, 256, diag.actual_idat_bytes);
+        assert!(store.active_tab().unwrap().live_align.unwrap().exact_fit());
+
+        assert!(store.commit_live_align_to_ihdr());
+
+        let tab = store.active_tab().unwrap();
+        assert!(tab.live_align.is_none());
+        assert!(tab.can_undo());
+        assert_eq!(tab.compare_mode, CompareMode::SingleModified);
+        assert!(!tab.hold_original);
+        let ihdr_chunk = tab.doc.first_chunk(ChunkType::IHDR).expect("canonical IHDR");
+        assert!(ihdr_chunk.crc_valid);
+        assert_ne!(ihdr_chunk.crc, 0);
+        let ihdr = tab.doc.parse_ihdr().unwrap();
+        assert_eq!((ihdr.width, ihdr.height), (256, 256));
+        assert!(store
+            .prefs
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.level == ToastLevel::Success && t.text.contains("256×256")));
+
+        // Direct commit_manual_dimensions also works without active live_align
+        assert!(store.commit_manual_dimensions(320, 180));
+        let ihdr2 = store.active_tab().unwrap().doc.parse_ihdr().unwrap();
+        assert_eq!((ihdr2.width, ihdr2.height), (320, 180));
+        assert_eq!(store.active_tab().unwrap().undo_stack.len(), 2);
+    }
+
+    fn make_pixel_spotlight(id: u64) -> ActiveStegoSpotlight {
+        ActiveStegoSpotlight {
+            finding_id: id,
+            headline_zh: "像素低位藏匿 Flag 文本".into(),
+            headline_en: "Pixel Bits Hide Flag Text".into(),
+            where_zh: "左上角第 1 行 (0,0) → (111,0)".into(),
+            where_en: "Top-left row 1 (0,0) → (111,0)".into(),
+            method_zh: "RGB 最低位 · 从左到右逐行读取".into(),
+            method_en: "RGB LSB · row-major".into(),
+            visual_mode: StegoOverlayVisualMode::RegionSpotlight,
+            show_carved_preview: false,
+            target: DeepSearchTarget::PixelRegion(lovely_png_core::PixelStegoLocation {
+                image_width: 256,
+                image_height: 256,
+                scan_order: lovely_png_core::forensics::ZstegScanOrder::Xy,
+                channel_masks: [1, 1, 1, 0],
+                channel_order: [0, 1, 2, 3],
+                channel_count: 3,
+                msb_first: true,
+                start_pixel: (0, 0),
+                end_pixel: (111, 0),
+                bbox: (0, 0, 111, 0),
+                start_bit_index: 0,
+                bit_count: 336,
+                pixel_count: 112,
+                total_pixels: 256 * 256,
+                payload_byte_len: 42,
+                payload_byte_offset: 0,
+            }),
+        }
+    }
+
+    #[test]
+    fn document_tab_stego_spotlight_lifecycle_apng_sync_and_auto_clear() {
+        let doc = sample_doc("studio_demo");
+        let mut tab = DocumentTab::new(1, "studio.png", None, true, doc);
+        assert!(tab.stego_spotlight.is_none());
+
+        // Setting spotlight clears conflicting live_align
+        tab.set_live_align(200, 200, Some(1000));
+        assert!(tab.live_align.is_some());
+        tab.set_stego_spotlight(make_pixel_spotlight(1));
+        assert!(tab.live_align.is_none());
+        assert!(tab.stego_spotlight.is_some());
+
+        // Mode switch & carved preview toggle work in place
+        tab.set_stego_spotlight_mode(StegoOverlayVisualMode::BitPlaneXray);
+        assert_eq!(
+            tab.stego_spotlight.as_ref().unwrap().visual_mode,
+            StegoOverlayVisualMode::BitPlaneXray
+        );
+        assert!(!tab.stego_spotlight.as_ref().unwrap().show_carved_preview);
+        tab.toggle_stego_carved_preview();
+        assert!(tab.stego_spotlight.as_ref().unwrap().show_carved_preview);
+
+        // ApngOffsetPlot spotlight switches overlay_mode -> ApngOffsetPlot; clearing restores Normal & marks dirty
+        let rev_before_plot = tab.render_revision;
+        tab.set_stego_spotlight(ActiveStegoSpotlight {
+            finding_id: 2,
+            headline_zh: "APNG 帧偏移".into(),
+            headline_en: "APNG Offsets".into(),
+            where_zh: "563 帧".into(),
+            where_en: "563 frames".into(),
+            method_zh: "fcTL (x,y)".into(),
+            method_en: "fcTL (x,y)".into(),
+            visual_mode: StegoOverlayVisualMode::RegionSpotlight,
+            show_carved_preview: false,
+            target: DeepSearchTarget::ApngOffsetPlot {
+                frame_count: 563,
+                min_x: 0,
+                min_y: 0,
+                max_x: 342,
+                max_y: 52,
+            },
+        });
+        assert_eq!(tab.overlay_mode, CanvasOverlayMode::ApngOffsetPlot);
+        assert!(tab.render_revision > rev_before_plot);
+
+        let rev_before_clear = tab.render_revision;
+        tab.clear_stego_spotlight();
+        assert!(tab.stego_spotlight.is_none());
+        assert_eq!(tab.overlay_mode, CanvasOverlayMode::Normal);
+        assert!(tab.render_revision > rev_before_clear);
+
+        // ApngFlashFrames jumps apng_frame_index to first outlier & pauses playback
+        tab.apng_playing = true;
+        tab.apng_frame_index = 0;
+        tab.set_stego_spotlight(ActiveStegoSpotlight {
+            finding_id: 3,
+            headline_zh: "闪现帧".into(),
+            headline_en: "Flash Frames".into(),
+            where_zh: "#9, #17".into(),
+            where_en: "#9, #17".into(),
+            method_zh: "1ms".into(),
+            method_en: "1ms".into(),
+            visual_mode: StegoOverlayVisualMode::RegionSpotlight,
+            show_carved_preview: false,
+            target: DeepSearchTarget::ApngFlashFrames {
+                frame_indices: vec![8, 16, 35, 39],
+                normal_delay_ms: 20,
+                outlier_delay_ms: vec![(8, 1), (16, 1), (35, 1), (39, 1)],
+            },
+        });
+        assert_eq!(tab.apng_frame_index, 8);
+        assert!(!tab.apng_playing);
+
+        // push_edit, undo, redo, apply_live_doc all auto-clear stego_spotlight
+        let mut edited = tab.doc.clone();
+        let text_id = edited.first_chunk(ChunkType::TEXT).unwrap().id;
+        edited.remove_chunk(text_id).unwrap();
+        tab.push_edit("Remove tEXt", edited.clone());
+        assert!(tab.stego_spotlight.is_none());
+
+        tab.set_stego_spotlight(make_pixel_spotlight(4));
+        assert!(tab.undo().is_some());
+        assert!(tab.stego_spotlight.is_none());
+
+        tab.set_stego_spotlight(make_pixel_spotlight(5));
+        assert!(tab.redo().is_some());
+        assert!(tab.stego_spotlight.is_none());
+
+        tab.set_stego_spotlight(make_pixel_spotlight(6));
+        tab.apply_live_doc(tab.original_doc.clone());
+        assert!(tab.stego_spotlight.is_none());
+    }
+
+    #[test]
+    fn app_store_stego_spotlight_auto_clears_on_rail_drawer_and_tab_switches() {
+        let mut store = AppStore::new();
+        let tab0 = store.open_sample("forensics_lab").unwrap();
+        let tab1 = store.open_sample("studio_demo").unwrap();
+        store.select_tab(tab0);
+        store.open_rail_tab(ToolRailTab::Forensics);
+
+        // Staying inside Forensics keeps stego_spotlight intact
+        store
+            .active_tab_mut()
+            .unwrap()
+            .set_stego_spotlight(make_pixel_spotlight(1));
+        store.open_rail_tab(ToolRailTab::Forensics);
+        assert!(store.active_tab().unwrap().stego_spotlight.is_some());
+
+        // Switching away to another rail tab clears stego_spotlight
+        store.open_rail_tab(ToolRailTab::Blocks);
+        assert!(store.active_tab().unwrap().stego_spotlight.is_none());
+
+        // Re-clicking active Forensics tab collapses drawer & clears stego_spotlight
+        store.open_rail_tab(ToolRailTab::Forensics);
+        store
+            .active_tab_mut()
+            .unwrap()
+            .set_stego_spotlight(make_pixel_spotlight(2));
+        store.select_rail_tab(ToolRailTab::Forensics);
+        assert!(!store.prefs.drawer_open);
+        assert!(store.active_tab().unwrap().stego_spotlight.is_none());
+
+        // Collapsing drawer via set_drawer_open(false) clears stego_spotlight
+        store.open_rail_tab(ToolRailTab::Forensics);
+        store
+            .active_tab_mut()
+            .unwrap()
+            .set_stego_spotlight(make_pixel_spotlight(3));
+        store.set_drawer_open(false);
+        assert!(store.active_tab().unwrap().stego_spotlight.is_none());
+
+        // Switching tabs clears previous tab's stego_spotlight
+        store.open_rail_tab(ToolRailTab::Forensics);
+        store
+            .active_tab_mut()
+            .unwrap()
+            .set_stego_spotlight(make_pixel_spotlight(4));
+        store.select_tab(tab1);
+        assert!(store.tabs[tab0].stego_spotlight.is_none());
+        assert!(store.tabs[tab1].stego_spotlight.is_none());
+
+        // Opening a new document clears previous tab's stego_spotlight
+        store
+            .active_tab_mut()
+            .unwrap()
+            .set_stego_spotlight(make_pixel_spotlight(5));
+        let _tab2 = store.open_sample("pixel_palette").unwrap();
+        assert!(store.tabs[tab1].stego_spotlight.is_none());
+    }
+
+    #[test]
+    fn persisted_prefs_hydration_roundtrip_and_new_tab_safety_mode() {
+        let mut store = AppStore::new();
+        assert!(!store.prefs.settings_open);
+        assert!(store.prefs.auto_check_updates);
+        assert!(!store.prefs.check_prereleases);
+        assert_eq!(store.prefs.default_safety_mode, EditSafetyMode::Guided);
+        assert_eq!(store.prefs.update_state, UpdateState::Idle);
+
+        let persisted = PersistedSettings {
+            theme: "dark".to_string(),
+            lang: "en".to_string(),
+            safety_mode: "free".to_string(),
+            auto_check_updates: false,
+            check_prereleases: true,
+        };
+        store.prefs.apply_persisted_settings(&persisted);
+
+        assert_eq!(store.prefs.theme_mode, ThemeMode::Dark);
+        assert!((store.prefs.theme_progress - 1.0).abs() < f32::EPSILON);
+        assert_eq!(store.prefs.lang, Lang::En);
+        assert_eq!(
+            store.prefs.default_safety_mode,
+            EditSafetyMode::FreeExperiment
+        );
+        assert!(!store.prefs.auto_check_updates);
+        assert!(store.prefs.check_prereleases);
+        assert_eq!(store.prefs.to_persisted_settings(), persisted);
+
+        // Newly opened tabs inherit `prefs.default_safety_mode`.
+        let tab_idx = store.open_sample("studio_demo").unwrap();
+        assert_eq!(
+            store.tabs[tab_idx].safety_mode,
+            EditSafetyMode::FreeExperiment
+        );
+
+        // Switching back to Light + Zh + Guided snaps `theme_progress` to 0.0.
+        let light_persisted = PersistedSettings {
+            theme: "light".to_string(),
+            lang: "zh".to_string(),
+            safety_mode: "guided".to_string(),
+            auto_check_updates: true,
+            check_prereleases: false,
+        };
+        store.prefs.apply_persisted_settings(&light_persisted);
+        assert_eq!(store.prefs.theme_mode, ThemeMode::Light);
+        assert!(store.prefs.theme_progress.abs() < f32::EPSILON);
+        assert_eq!(store.prefs.lang, Lang::Zh);
+        assert_eq!(store.prefs.default_safety_mode, EditSafetyMode::Guided);
+
+        let tab_idx2 = store.open_sample("pixel_palette").unwrap();
+        assert_eq!(store.tabs[tab_idx2].safety_mode, EditSafetyMode::Guided);
+    }
+
+    #[test]
+    fn update_state_actionable_and_busy_helpers() {
+        let sample_release = ReleaseInfo {
+            tag_name: "v0.0.2".to_string(),
+            version: "0.0.2".to_string(),
+            name: "LovelyPNG 0.0.2".to_string(),
+            body: "Release notes".to_string(),
+            html_url: "https://github.com/Tokeii0/LovelyPNG/releases/tag/v0.0.2".to_string(),
+            published_at: "2026-12-09T00:00:00Z".to_string(),
+            prerelease: false,
+            windows_asset: None,
+        };
+
+        assert!(!UpdateState::Idle.has_actionable_update());
+        assert!(!UpdateState::Idle.is_busy());
+
+        assert!(UpdateState::Checking.is_busy());
+        assert!(!UpdateState::Checking.has_actionable_update());
+
+        let up_to_date = UpdateState::UpToDate {
+            current: "0.0.1".to_string(),
+            release: sample_release.clone(),
+        };
+        assert!(!up_to_date.has_actionable_update());
+        assert!(!up_to_date.is_busy());
+
+        let no_rel = UpdateState::NoReleasesYet {
+            current: "0.0.1".to_string(),
+        };
+        assert!(!no_rel.has_actionable_update());
+
+        let avail = UpdateState::Available {
+            current: "0.0.1".to_string(),
+            release: sample_release.clone(),
+        };
+        assert!(avail.has_actionable_update());
+        assert!(!avail.is_busy());
+
+        let downloading = UpdateState::Downloading {
+            release: sample_release.clone(),
+            downloaded_bytes: 512,
+            total_bytes: Some(1024),
+        };
+        assert!(downloading.is_busy());
+        assert!(!downloading.has_actionable_update());
+
+        let ready = UpdateState::ReadyToInstall {
+            release: sample_release,
+            downloaded_path: PathBuf::from("LovelyPNG.exe"),
+        };
+        assert!(ready.has_actionable_update());
+        assert!(!ready.is_busy());
+
+        let err = UpdateState::Error("network error".to_string());
+        assert!(!err.has_actionable_update());
+        assert!(!err.is_busy());
+    }
+}

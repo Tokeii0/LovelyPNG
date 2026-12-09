@@ -1,0 +1,17 @@
+# Rust / Cargo build outputs (keep Cargo.lock tracked for reproducible binary builds)
+/target/
+**/*.rs.bk
+
+# Local research / challenge fixtures & UI exploration drafts
+/ctf_challenges/
+/ui_proposals/
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

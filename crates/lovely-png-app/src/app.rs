@@ -1,0 +1,2260 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::prelude::*;
+use gpui::{
+    Animation, AnimationExt as _, AnyView, App, Context, DragMoveEvent, ElementId, Entity,
+    ExternalPaths, FocusHandle, Hsla, KeyDownEvent, Render, RenderImage, ScrollHandle,
+    SharedString, Task, Window, div, ease_out_quint, px,
+};
+use lovely_png_core::metadata::scan_privacy_report;
+use lovely_png_core::{
+    CoreError, EditSafetyMode, PNG_SIGNATURE, PreviewOptions, RgbaImageBuffer, ValidationSeverity,
+    auto_repair_png, decode_document, diagnose_png_repair, generate_sample_png,
+    list_sample_presets, repair_raw_file_bytes, validate_document,
+};
+
+use crate::components::{
+    IconName, ToastLevel, icon, is_any_text_input_focused, make_preview_thumbnail, render_toast,
+    rgba_to_render_image,
+};
+use crate::i18n::{Lang, format_bytes, tr};
+use crate::state::{
+    AppStore, CanvasOverlayMode, CompareMode, ExpertInspectorTab, ToolRailTab, UpdateState,
+    WorkspaceMode,
+};
+use crate::theme::{
+    RADIUS_CARD, RADIUS_PILL, ThemeColors, ThemeMode, mono_font, ui_font, ui_font_medium,
+    ui_font_semibold,
+};
+use crate::updater::{self, SelfUpdateAction, UpdateCheckOutcome};
+use crate::views::canvas::CanvasView;
+use crate::views::easy_mode::EasyModeView;
+use crate::views::expert_mode::ExpertInspectorView;
+use crate::views::settings_modal::render_settings_modal;
+use crate::views::topbar::render_topbar;
+use crate::views::welcome::render_welcome_view;
+
+/// Localized native window title matching the active UI language.
+pub fn localized_window_title(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Zh => "LovelyPNG — 现代可视化 PNG 工坊",
+        Lang::En => "LovelyPNG — Modern Visual PNG Studio",
+    }
+}
+
+/// Startup configuration parsed from CLI flags and positional file arguments.
+#[derive(Debug, Default, Clone)]
+pub struct StartupOptions {
+    pub files: Vec<PathBuf>,
+    pub samples: Vec<String>,
+    pub mode: Option<WorkspaceMode>,
+    pub theme: Option<ThemeMode>,
+    pub lang: Option<Lang>,
+    pub inspector_tab: Option<ExpertInspectorTab>,
+    pub compare_mode: Option<CompareMode>,
+    pub overlay_mode: Option<CanvasOverlayMode>,
+    pub auto_repair: bool,
+}
+
+/// Lightweight cached health & privacy indicators for an open PNG tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TabHealthStatus {
+    pub is_damaged: bool,
+    pub has_privacy: bool,
+}
+
+/// Calm floating tooltip rendered via GPUI's native overlay layer for icon rail & titlebar buttons.
+struct StudioTooltip {
+    text: SharedString,
+    shortcut: Option<SharedString>,
+    bg: Hsla,
+    fg: Hsla,
+    border: Hsla,
+    shadow_color: Hsla,
+}
+
+impl Render for StudioTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let shadow = vec![gpui::BoxShadow {
+            color: self.shadow_color,
+            offset: gpui::point(px(0.0), px(4.0)),
+            blur_radius: px(12.0),
+            spread_radius: px(-2.0),
+        }];
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(9.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow(shadow)
+            .text_color(self.fg)
+            .font(ui_font_medium())
+            .text_size(px(11.5))
+            .line_height(px(15.0))
+            .whitespace_nowrap()
+            .child(self.text.clone())
+            .when_some(self.shortcut.clone(), |el, sc| {
+                el.child(
+                    div()
+                        .font(mono_font())
+                        .text_size(px(10.5))
+                        .opacity(0.72)
+                        .child(sc),
+                )
+            })
+    }
+}
+
+/// Builds a crisp native GPUI tooltip matching the active studio theme.
+pub(crate) fn build_studio_tooltip(
+    text: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    theme: &ThemeColors,
+    cx: &mut App,
+) -> AnyView {
+    let text = text.into();
+    let shortcut = shortcut.map(SharedString::from);
+    let bg = theme.tooltip_bg;
+    let fg = theme.tooltip_fg;
+    let border = if theme.is_dark {
+        theme.border_strong.opacity(0.35)
+    } else {
+        theme.tooltip_bg
+    };
+    let shadow_color = theme.floating_shadow_color;
+    cx.new(move |_| StudioTooltip {
+        text,
+        shortcut,
+        bg,
+        fg,
+        border,
+        shadow_color,
+    })
+    .into()
+}
+
+/// Root GPUI desktop shell for LovelyPNG's V2 Icon Rail Workbench:
+/// owns `Entity<AppStore>`, single-focus drawers (`EasyModeView` & `ExpertInspectorView`),
+/// massive calm `CanvasView`, sample thumbnails, OS drag-and-drop handling, keyboard shortcuts,
+/// and smooth theme/toast timers.
+pub struct LovelyPngApp {
+    pub store: Entity<AppStore>,
+    pub canvas: Entity<CanvasView>,
+    pub easy_mode: Entity<EasyModeView>,
+    pub expert_inspector: Entity<ExpertInspectorView>,
+    pub focus_handle: FocusHandle,
+    pub(crate) logo_img: Arc<RenderImage>,
+    pub sample_thumbs: Vec<(String, Arc<RenderImage>)>,
+    pub is_dragging_external: bool,
+    pub tab_scroll_handle: ScrollHandle,
+    pub welcome_scroll_handle: ScrollHandle,
+    pub settings_scroll_handle: ScrollHandle,
+    tab_health_cache: HashMap<u64, (u64, TabHealthStatus)>,
+    _theme_task: Option<Task<()>>,
+    _toast_task: Option<Task<()>>,
+    _update_check_task: Option<Task<()>>,
+    _update_download_task: Option<Task<()>>,
+    _auto_update_task: Option<Task<()>>,
+    last_toast_id: Option<u64>,
+    last_workspace_mode: WorkspaceMode,
+    last_active_tab_id: Option<u64>,
+    last_show_welcome: bool,
+    last_rail_tab: ToolRailTab,
+    last_drawer_open: bool,
+    last_expert_details_open: bool,
+}
+
+impl LovelyPngApp {
+    pub fn new(options: StartupOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = cx.new(|_| AppStore::new());
+
+        // Hydrate persisted user preferences first, then let explicit CLI flags override them.
+        store.update(cx, |s, _| {
+            s.load_persisted_prefs();
+
+            if let Some(theme) = options.theme {
+                s.prefs.set_theme_mode(theme, true);
+            }
+            if let Some(lang) = options.lang {
+                s.prefs.lang = lang;
+            }
+            if let Some(mode) = options.mode {
+                s.set_expert_details_open(mode.is_expert());
+            }
+
+            let lang = s.prefs.lang;
+
+            for sample_id in &options.samples {
+                if let Err(err) = s.open_sample(sample_id) {
+                    let msg = match lang {
+                        Lang::Zh => format!("无法加载示例 `{sample_id}`：{err}"),
+                        Lang::En => format!("Failed to load sample `{sample_id}`: {err}"),
+                    };
+                    s.prefs.show_toast(ToastLevel::Warning, msg);
+                }
+            }
+
+            for path in &options.files {
+                match std::fs::read(path) {
+                    Ok(bytes) => {
+                        let title = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image.png")
+                            .to_string();
+                        match open_bytes_with_raw_rescue(
+                            s,
+                            title.clone(),
+                            Some(path.clone()),
+                            &bytes,
+                        ) {
+                            Ok(OpenBytesOutcome::Opened) => {}
+                            Ok(OpenBytesOutcome::RescuedByRawRepair(action_count)) => {
+                                let msg = match lang {
+                                    Lang::Zh => format!(
+                                        "`{title}` 原始字节严重受损，已通过字节重同步抢救打开（{action_count} 项恢复）"
+                                    ),
+                                    Lang::En => format!(
+                                        "Rescued severely damaged `{title}` via raw byte recovery ({action_count} fix(es))"
+                                    ),
+                                };
+                                s.prefs.show_toast(ToastLevel::Success, msg);
+                            }
+                            Err(err) => {
+                                let msg = match lang {
+                                    Lang::Zh => format!("无法解析 `{title}`：{err}"),
+                                    Lang::En => format!("Failed to parse `{title}`: {err}"),
+                                };
+                                s.prefs.show_toast(ToastLevel::Error, msg);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let name = path.display();
+                        let msg = match lang {
+                            Lang::Zh => format!("无法读取文件 `{name}`：{err}"),
+                            Lang::En => format!("Failed to read `{name}`: {err}"),
+                        };
+                        s.prefs.show_toast(ToastLevel::Error, msg);
+                    }
+                }
+            }
+
+            if options.auto_repair {
+                let mut repaired_summary: Option<String> = None;
+                let mut last_repair_err: Option<String> = None;
+                let mut repaired_count = 0usize;
+
+                for tab in &mut s.tabs {
+                    let before_dims = tab.doc.parse_ihdr().map(|i| (i.width, i.height));
+                    match auto_repair_png(tab.raw_source_bytes.as_deref(), &tab.doc) {
+                        Ok(result) => {
+                            if result.repaired_doc != tab.doc {
+                                let action_count = result.actions.len();
+                                let label = tr(lang, "一键智能修复", "Auto Repair PNG");
+                                tab.push_edit(label, result.repaired_doc);
+                                tab.reset_view();
+                                let after_dims = tab.doc.parse_ihdr().map(|i| (i.width, i.height));
+                                if before_dims != after_dims {
+                                    tab.compare_mode = CompareMode::SingleModified;
+                                }
+                                repaired_count += 1;
+                                repaired_summary = Some(match (before_dims, after_dims) {
+                                    (Some((bw, bh)), Some((aw, ah))) if (bw, bh) != (aw, ah) => {
+                                        match lang {
+                                            Lang::Zh => format!(
+                                                "已自动修复：{bw}×{bh} → {aw}×{ah}（共 {action_count} 项修复）"
+                                            ),
+                                            Lang::En => format!(
+                                                "Auto-repaired: {bw}×{bh} → {aw}×{ah} ({action_count} fix(es))"
+                                            ),
+                                        }
+                                    }
+                                    _ => match lang {
+                                        Lang::Zh => {
+                                            format!("已自动修复 PNG（共 {action_count} 项修复）")
+                                        }
+                                        Lang::En => {
+                                            format!("Auto-repaired PNG ({action_count} fix(es))")
+                                        }
+                                    },
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            last_repair_err = Some(match lang {
+                                Lang::Zh => format!("自动修复 `{}` 失败：{err}", tab.title),
+                                Lang::En => {
+                                    format!("Auto-repair failed for `{}`: {err}", tab.title)
+                                }
+                            });
+                        }
+                    }
+                }
+
+                if repaired_count > 1 {
+                    let msg = match lang {
+                        Lang::Zh => format!("已自动修复 {repaired_count} 个 PNG 文件"),
+                        Lang::En => format!("Auto-repaired {repaired_count} PNG files"),
+                    };
+                    s.prefs.show_toast(ToastLevel::Success, msg);
+                } else if let Some(msg) = repaired_summary {
+                    s.prefs.show_toast(ToastLevel::Success, msg);
+                } else if let Some(err_msg) = last_repair_err {
+                    s.prefs.show_toast(ToastLevel::Warning, err_msg);
+                }
+            }
+
+            if options.compare_mode.is_some() || options.overlay_mode.is_some() {
+                for tab in &mut s.tabs {
+                    if let Some(cmp) = options.compare_mode {
+                        tab.compare_mode = cmp;
+                    }
+                    if let Some(ov) = options.overlay_mode {
+                        tab.overlay_mode = ov;
+                    }
+                    tab.mark_dirty_render();
+                }
+            }
+
+            // Honor explicit `--inspector <tab>`, or auto-focus `Repair` when the opened image is damaged.
+            if let Some(inspector_tab) = options.inspector_tab {
+                s.prefs.expert_inspector_tab = inspector_tab;
+                let rail_tab = ToolRailTab::from_expert_inspector_tab(inspector_tab);
+                if s.tabs.is_empty() {
+                    s.prefs.active_rail_tab = rail_tab;
+                    s.prefs.drawer_open = true;
+                } else {
+                    s.open_rail_tab(rail_tab);
+                }
+            } else if !s.tabs.is_empty() {
+                s.auto_select_rail_for_active_tab();
+            }
+
+            // Keep initial launch crisp without triggering a drawer fade on frame 0.
+            s.mode_transition_seq = 0;
+        });
+
+        let canvas = cx.new(|cx| CanvasView::new(store.clone(), window, cx));
+        let easy_mode = cx.new(|cx| EasyModeView::new(store.clone(), window, cx));
+        let expert_inspector = cx.new(|cx| ExpertInspectorView::new(store.clone(), window, cx));
+
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle);
+
+        let logo_img = load_embedded_logo_image();
+        let sample_thumbs = build_sample_thumbnails();
+
+        cx.observe(&store, |this, store, cx| {
+            this.sync_toast_timer(&store, cx);
+            cx.notify();
+        })
+        .detach();
+
+        let (
+            initial_lang,
+            initial_auto_check_updates,
+            initial_mode,
+            initial_tab_id,
+            initial_welcome,
+            initial_rail_tab,
+            initial_drawer_open,
+            initial_expert_details_open,
+        ) = {
+            let s = store.read(cx);
+            (
+                s.prefs.lang,
+                s.prefs.auto_check_updates,
+                s.prefs.workspace_mode,
+                s.active_tab().map(|t| t.id),
+                s.show_welcome_overlay,
+                s.prefs.active_rail_tab,
+                s.prefs.drawer_open,
+                s.prefs.expert_details_open,
+            )
+        };
+
+        window.set_window_title(localized_window_title(initial_lang));
+
+        let mut app = Self {
+            store: store.clone(),
+            canvas,
+            easy_mode,
+            expert_inspector,
+            focus_handle,
+            logo_img,
+            sample_thumbs,
+            is_dragging_external: false,
+            tab_scroll_handle: ScrollHandle::new(),
+            welcome_scroll_handle: ScrollHandle::new(),
+            settings_scroll_handle: ScrollHandle::new(),
+            tab_health_cache: HashMap::new(),
+            _theme_task: None,
+            _toast_task: None,
+            _update_check_task: None,
+            _update_download_task: None,
+            _auto_update_task: None,
+            last_toast_id: None,
+            last_workspace_mode: initial_mode,
+            last_active_tab_id: initial_tab_id,
+            last_show_welcome: initial_welcome,
+            last_rail_tab: initial_rail_tab,
+            last_drawer_open: initial_drawer_open,
+            last_expert_details_open: initial_expert_details_open,
+        };
+
+        app.sync_toast_timer(&store, cx);
+
+        let disable_auto_update = std::env::var("LOVELY_PNG_DISABLE_AUTO_UPDATE")
+            .is_ok_and(|val| val.trim() == "1");
+        if initial_auto_check_updates && !disable_auto_update {
+            app._auto_update_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.check_for_updates(true, cx);
+                });
+            }));
+        }
+
+        app
+    }
+
+    /// Refreshes cached damage & privacy status for open tabs only when `(tab.id, render_revision)` changes.
+    fn refresh_tab_health_cache(&mut self, store: &AppStore) {
+        self.tab_health_cache
+            .retain(|id, _| store.tabs.iter().any(|t| t.id == *id));
+
+        for tab in &store.tabs {
+            let rev = tab.render_revision;
+            let needs_update = self
+                .tab_health_cache
+                .get(&tab.id)
+                .is_none_or(|(cached_rev, _)| *cached_rev != rev);
+            if needs_update {
+                let is_damaged = !tab.doc.signature_valid
+                    || tab.doc.chunks.iter().any(|c| !c.crc_valid)
+                    || diagnose_png_repair(None, &tab.doc).is_damaged;
+                let has_privacy = !scan_privacy_report(&tab.doc).items.is_empty();
+                self.tab_health_cache.insert(
+                    tab.id,
+                    (
+                        rev,
+                        TabHealthStatus {
+                            is_damaged,
+                            has_privacy,
+                        },
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Returns cached damage & privacy indicators for `tab_id`.
+    pub(crate) fn tab_health(&self, tab_id: u64) -> TabHealthStatus {
+        self.tab_health_cache
+            .get(&tab_id)
+            .map(|(_, status)| *status)
+            .unwrap_or_default()
+    }
+
+    /// Schedules an adaptive auto-dismiss timer (`3.5s` for concise messages, `4.5s` for
+    /// longer messages) whenever a new toast appears in `AppStore`.
+    fn sync_toast_timer(&mut self, store: &Entity<AppStore>, cx: &mut Context<Self>) {
+        let current_toast = store
+            .read(cx)
+            .prefs
+            .toast
+            .as_ref()
+            .map(|t| (t.id, t.auto_dismiss_duration()));
+        let current_toast_id = current_toast.map(|(id, _)| id);
+        if current_toast_id == self.last_toast_id {
+            return;
+        }
+        self.last_toast_id = current_toast_id;
+
+        if let Some((toast_id, duration)) = current_toast {
+            self._toast_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(duration).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.store.update(cx, |s, cx| {
+                        s.prefs.dismiss_toast(toast_id);
+                        cx.notify();
+                    });
+                });
+            }));
+        } else {
+            self._toast_task = None;
+        }
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            s.prefs.dismiss_toast(id);
+            cx.notify();
+        });
+    }
+
+    fn start_theme_animation(&mut self, cx: &mut Context<Self>) {
+        self._theme_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this.update(cx, |this, cx| {
+                    this.store.update(cx, |s, cx| {
+                        let animating = s.prefs.step_theme_transition(0.12);
+                        s.theme_animating = animating;
+                        cx.notify();
+                        animating
+                    })
+                });
+                match keep_going {
+                    Ok(true) => continue,
+                    _ => break,
+                }
+            }
+        }));
+    }
+
+    /// Toggles Light ↔ Dark theme with a smooth ~150ms interpolated crossfade loop.
+    pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        self.store.update(cx, |s, cx| {
+            s.prefs.toggle_theme(false);
+            s.theme_animating = true;
+            s.persist_prefs();
+            cx.notify();
+        });
+        self.start_theme_animation(cx);
+    }
+
+    /// Switches to an explicit Light or Dark theme with smooth crossfade and persistence.
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        let changed = self.store.update(cx, |s, cx| {
+            if s.prefs.theme_mode == mode {
+                return false;
+            }
+            s.prefs.set_theme_mode(mode, false);
+            s.theme_animating = true;
+            s.persist_prefs();
+            cx.notify();
+            true
+        });
+        if changed {
+            self.start_theme_animation(cx);
+        }
+    }
+
+    pub fn toggle_lang(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        let next_lang = self.store.update(cx, |s, cx| {
+            s.prefs.toggle_lang();
+            s.persist_prefs();
+            cx.notify();
+            s.prefs.lang
+        });
+        window.set_window_title(localized_window_title(next_lang));
+    }
+
+    pub fn set_lang(&mut self, lang: Lang, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        let changed = self.store.update(cx, |s, cx| {
+            if s.prefs.lang == lang {
+                return false;
+            }
+            s.prefs.lang = lang;
+            s.persist_prefs();
+            cx.notify();
+            true
+        });
+        if changed {
+            window.set_window_title(localized_window_title(lang));
+        }
+    }
+
+    pub fn set_default_safety_mode(&mut self, mode: EditSafetyMode, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            if s.prefs.default_safety_mode != mode {
+                s.prefs.default_safety_mode = mode;
+                s.persist_prefs();
+                cx.notify();
+            }
+        });
+    }
+
+    pub fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            s.prefs.auto_check_updates = !s.prefs.auto_check_updates;
+            s.persist_prefs();
+            cx.notify();
+        });
+    }
+
+    pub fn toggle_check_prereleases(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            s.prefs.check_prereleases = !s.prefs.check_prereleases;
+            s.persist_prefs();
+            cx.notify();
+        });
+    }
+
+    pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        self.store.update(cx, |s, cx| {
+            s.prefs.settings_open = !s.prefs.settings_open;
+            cx.notify();
+        });
+    }
+
+    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        self.store.update(cx, |s, cx| {
+            if s.prefs.settings_open {
+                s.prefs.settings_open = false;
+                cx.notify();
+            }
+        });
+    }
+
+    /// Queries GitHub Releases asynchronously on the background executor.
+    /// When `silent` is `true`, only shows a toast if a newer release is available.
+    pub fn check_for_updates(&mut self, silent: bool, cx: &mut Context<Self>) {
+        let include_prereleases = {
+            let store = self.store.read(cx);
+            if store.prefs.update_state.is_busy() {
+                return;
+            }
+            store.prefs.check_prereleases
+        };
+
+        self.store.update(cx, |s, cx| {
+            s.prefs.update_state = UpdateState::Checking;
+            cx.notify();
+        });
+
+        self._update_check_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { updater::check_github_updates(include_prereleases) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.store.update(cx, |s, cx| {
+                    let lang = s.prefs.lang;
+                    match result {
+                        Ok(UpdateCheckOutcome::UpdateAvailable { current, release }) => {
+                            let tag = release.tag_name.clone();
+                            s.prefs.update_state = UpdateState::Available { current, release };
+                            let msg = match lang {
+                                Lang::Zh => format!("发现新版本 {tag}，可在设置中查看并更新"),
+                                Lang::En => format!("New version {tag} available in Settings"),
+                            };
+                            s.prefs.show_toast(ToastLevel::Info, msg);
+                        }
+                        Ok(UpdateCheckOutcome::UpToDate { current, release }) => {
+                            let cur = current.clone();
+                            s.prefs.update_state = UpdateState::UpToDate { current, release };
+                            if !silent {
+                                let msg = match lang {
+                                    Lang::Zh => format!("当前已是最新版本 v{cur}"),
+                                    Lang::En => format!("Already up to date (v{cur})"),
+                                };
+                                s.prefs.show_toast(ToastLevel::Success, msg);
+                            }
+                        }
+                        Ok(UpdateCheckOutcome::NoReleasesYet { current }) => {
+                            let cur = current.clone();
+                            s.prefs.update_state = UpdateState::NoReleasesYet { current };
+                            if !silent {
+                                let msg = match lang {
+                                    Lang::Zh => format!("GitHub 仓库暂未发布正式版本（当前 v{cur}）"),
+                                    Lang::En => {
+                                        format!("No GitHub releases published yet (current v{cur})")
+                                    }
+                                };
+                                s.prefs.show_toast(ToastLevel::Info, msg);
+                            }
+                        }
+                        Err(err) => {
+                            if silent {
+                                s.prefs.update_state = UpdateState::Idle;
+                            } else {
+                                s.prefs.update_state = UpdateState::Error(err.clone());
+                                let msg = match lang {
+                                    Lang::Zh => format!("检查更新失败：{err}"),
+                                    Lang::En => format!("Update check failed: {err}"),
+                                };
+                                s.prefs.show_toast(ToastLevel::Warning, msg);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        }));
+    }
+
+    /// Streams the Windows release asset from `UpdateState::Available` on a background thread
+    /// while polling an atomic progress counter every 120ms to update the UI smoothly.
+    pub fn download_available_update(&mut self, cx: &mut Context<Self>) {
+        let (release, asset) = {
+            let store = self.store.read(cx);
+            match &store.prefs.update_state {
+                UpdateState::Available { release, .. } => {
+                    let Some(asset) = release.windows_asset.clone() else {
+                        return;
+                    };
+                    (release.clone(), asset)
+                }
+                _ => return,
+            }
+        };
+
+        let initial_total = (asset.size_bytes > 0).then_some(asset.size_bytes);
+        self.store.update(cx, |s, cx| {
+            s.prefs.update_state = UpdateState::Downloading {
+                release: release.clone(),
+                downloaded_bytes: 0,
+                total_bytes: initial_total,
+            };
+            cx.notify();
+        });
+
+        let downloaded_atomic = Arc::new(AtomicU64::new(0));
+        let total_atomic = Arc::new(AtomicU64::new(asset.size_bytes));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let result_slot: Arc<Mutex<Option<Result<PathBuf, String>>>> = Arc::new(Mutex::new(None));
+
+        let dl_bg = downloaded_atomic.clone();
+        let tot_bg = total_atomic.clone();
+        let done_bg = done_flag.clone();
+        let result_bg = result_slot.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let outcome = updater::download_release_asset(&asset, |downloaded, total| {
+                    dl_bg.store(downloaded, Ordering::Relaxed);
+                    if let Some(t) = total {
+                        tot_bg.store(t, Ordering::Relaxed);
+                    }
+                });
+                if let Ok(mut guard) = result_bg.lock() {
+                    *guard = Some(outcome);
+                }
+                done_bg.store(true, Ordering::Release);
+            })
+            .detach();
+
+        self._update_download_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+
+                let dl = downloaded_atomic.load(Ordering::Relaxed);
+                let tot_raw = total_atomic.load(Ordering::Relaxed);
+                let tot = (tot_raw > 0).then_some(tot_raw);
+                let finished = done_flag.load(Ordering::Acquire);
+
+                if finished {
+                    let outcome = result_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take())
+                        .unwrap_or_else(|| {
+                            Err("Update download terminated without a result.".to_string())
+                        });
+                    let release_done = release.clone();
+                    let _ = this.update(cx, |this, cx| {
+                        this.store.update(cx, |s, cx| {
+                            let lang = s.prefs.lang;
+                            match outcome {
+                                Ok(downloaded_path) => {
+                                    let tag = release_done.tag_name.clone();
+                                    s.prefs.update_state = UpdateState::ReadyToInstall {
+                                        release: release_done,
+                                        downloaded_path,
+                                    };
+                                    let msg = match lang {
+                                        Lang::Zh => {
+                                            format!("更新包 {tag} 已下载完成，可在设置中立即更新")
+                                        }
+                                        Lang::En => format!(
+                                            "Update {tag} downloaded and ready to install in Settings"
+                                        ),
+                                    };
+                                    s.prefs.show_toast(ToastLevel::Success, msg);
+                                }
+                                Err(err) => {
+                                    s.prefs.update_state = UpdateState::Error(err.clone());
+                                    let msg = match lang {
+                                        Lang::Zh => format!("下载更新失败：{err}"),
+                                        Lang::En => format!("Update download failed: {err}"),
+                                    };
+                                    s.prefs.show_toast(ToastLevel::Error, msg);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    });
+                    break;
+                }
+
+                let keep_going = this.update(cx, |this, cx| {
+                    this.store.update(cx, |s, cx| {
+                        if let UpdateState::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                            ..
+                        } = &mut s.prefs.update_state
+                        {
+                            if *downloaded_bytes != dl || *total_bytes != tot {
+                                *downloaded_bytes = dl;
+                                *total_bytes = tot;
+                                cx.notify();
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Launches the Windows self-update helper script or reveals a downloaded archive in Explorer.
+    pub fn apply_downloaded_update(&mut self, cx: &mut Context<Self>) {
+        let downloaded_path = {
+            let store = self.store.read(cx);
+            match &store.prefs.update_state {
+                UpdateState::ReadyToInstall {
+                    downloaded_path, ..
+                } => downloaded_path.clone(),
+                _ => return,
+            }
+        };
+
+        match updater::launch_windows_self_update(&downloaded_path) {
+            Ok(SelfUpdateAction::RestartingViaScript) => {
+                cx.quit();
+            }
+            Ok(SelfUpdateAction::OpenedFolder(path)) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("LovelyPNG-update")
+                    .to_string();
+                self.store.update(cx, |s, cx| {
+                    let msg = match s.prefs.lang {
+                        Lang::Zh => format!("已在资源管理器中打开更新包：{name}"),
+                        Lang::En => format!("Revealed update package in Explorer: {name}"),
+                    };
+                    s.prefs.show_toast(ToastLevel::Success, msg);
+                    cx.notify();
+                });
+            }
+            Err(err) => {
+                self.store.update(cx, |s, cx| {
+                    s.prefs.update_state = UpdateState::Error(err.clone());
+                    let msg = match s.prefs.lang {
+                        Lang::Zh => format!("启动更新失败：{err}"),
+                        Lang::En => format!("Failed to apply update: {err}"),
+                    };
+                    s.prefs.show_toast(ToastLevel::Error, msg);
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    /// Selects a V2 Icon Rail panel; re-clicking the active panel collapses the drawer for a ~96% canvas.
+    pub fn select_rail_tab(
+        &mut self,
+        tab: ToolRailTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
+        self.store.update(cx, |s, cx| {
+            if s.tabs.is_empty() {
+                s.prefs.active_rail_tab = tab;
+                s.prefs.drawer_open = true;
+                s.show_welcome_overlay = true;
+            } else {
+                s.select_rail_tab(tab);
+            }
+            cx.notify();
+        });
+    }
+
+    /// Toggles progressive Expert Details (hex dump, byte offsets, CRC details, free experiment).
+    pub fn toggle_expert_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        self.store.update(cx, |s, cx| {
+            s.toggle_expert_details();
+            cx.notify();
+        });
+    }
+
+    pub fn toggle_welcome_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        self.store.update(cx, |s, cx| {
+            if s.tabs.is_empty() {
+                s.show_welcome_overlay = true;
+            } else {
+                s.show_welcome_overlay = !s.show_welcome_overlay;
+            }
+            cx.notify();
+        });
+    }
+
+    pub fn dismiss_welcome_overlay(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            if !s.tabs.is_empty() {
+                s.show_welcome_overlay = false;
+                cx.notify();
+            }
+        });
+    }
+
+    pub fn select_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        self.store.update(cx, |s, cx| {
+            s.select_tab(idx);
+            cx.notify();
+        });
+    }
+
+    pub fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        self.store.update(cx, |s, cx| {
+            s.close_tab(idx, window);
+            cx.notify();
+        });
+    }
+
+    pub fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(idx) = self.store.read(cx).active_tab {
+            self.close_tab(idx, window, cx);
+        }
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            let lang = s.prefs.lang;
+            if let Some(label) = s.active_tab_mut().and_then(|t| t.undo()) {
+                let msg = match lang {
+                    Lang::Zh => format!("已撤销：{label}"),
+                    Lang::En => format!("Undid: {label}"),
+                };
+                s.prefs.show_toast(ToastLevel::Info, msg);
+                cx.notify();
+            }
+        });
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            let lang = s.prefs.lang;
+            if let Some(label) = s.active_tab_mut().and_then(|t| t.redo()) {
+                let msg = match lang {
+                    Lang::Zh => format!("已重做：{label}"),
+                    Lang::En => format!("Redid: {label}"),
+                };
+                s.prefs.show_toast(ToastLevel::Info, msg);
+                cx.notify();
+            }
+        });
+    }
+
+    pub fn open_sample_by_id(&mut self, sample_id: &str, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            let lang = s.prefs.lang;
+            match s.open_sample(sample_id) {
+                Ok(idx) => {
+                    let title = s
+                        .tabs
+                        .get(idx)
+                        .map(|t| t.title.clone())
+                        .unwrap_or_else(|| sample_id.to_string());
+                    s.auto_select_rail_for_active_tab();
+                    let msg = match lang {
+                        Lang::Zh => format!("已打开内置示例：{title}"),
+                        Lang::En => format!("Opened built-in sample: {title}"),
+                    };
+                    s.prefs.show_toast(ToastLevel::Success, msg);
+                }
+                Err(err) => {
+                    let msg = match lang {
+                        Lang::Zh => format!("加载示例失败：{err}"),
+                        Lang::En => format!("Failed to open sample: {err}"),
+                    };
+                    s.prefs.show_toast(ToastLevel::Error, msg);
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    /// Opens a native multi-file picker (`rfd`) on the background executor so the UI stays fluid.
+    pub fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let lang = self.store.read(cx).prefs.lang;
+        let dialog_title = tr(lang, "选择 PNG / APNG 文件", "Open PNG / APNG Files").to_string();
+
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title(&dialog_title)
+                        .add_filter("PNG / APNG", &["png", "apng"])
+                        .pick_files()
+                })
+                .await;
+
+            if let Some(paths) = picked {
+                let _ = this.update(cx, |this, cx| {
+                    this.open_files_from_paths(paths, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Reads and opens one or more local PNG / APNG files in new tabs with clear toast feedback.
+    pub fn open_files_from_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+
+        self.store.update(cx, |s, cx| {
+            let lang = s.prefs.lang;
+            let mut opened_titles = Vec::new();
+            let mut rescued_files: Vec<(String, usize)> = Vec::new();
+            let mut skipped_non_png = Vec::new();
+            let mut last_error: Option<String> = None;
+
+            for path in paths {
+                if !path.is_file() {
+                    continue;
+                }
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image.png")
+                    .to_string();
+
+                let bytes = match std::fs::read(&path) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        last_error = Some(match lang {
+                            Lang::Zh => format!("无法读取 `{file_name}`：{err}"),
+                            Lang::En => format!("Could not read `{file_name}`: {err}"),
+                        });
+                        continue;
+                    }
+                };
+
+                let has_png_ext = is_png_extension(&path);
+                let has_png_sig = bytes.starts_with(&PNG_SIGNATURE)
+                    || bytes.windows(4).take(1024).any(|w| w == b"\x89PNG");
+                if !has_png_ext && !has_png_sig {
+                    skipped_non_png.push(file_name);
+                    continue;
+                }
+
+                match open_bytes_with_raw_rescue(s, file_name.clone(), Some(path), &bytes) {
+                    Ok(OpenBytesOutcome::Opened) => opened_titles.push(file_name),
+                    Ok(OpenBytesOutcome::RescuedByRawRepair(action_count)) => {
+                        rescued_files.push((file_name, action_count));
+                    }
+                    Err(err) => {
+                        last_error = Some(match lang {
+                            Lang::Zh => format!("解析 `{file_name}` 失败：{err}"),
+                            Lang::En => format!("Failed to parse `{file_name}`: {err}"),
+                        });
+                    }
+                }
+            }
+
+            let total_opened = opened_titles.len() + rescued_files.len();
+            if total_opened > 0 {
+                s.auto_select_rail_for_active_tab();
+                let msg = if !rescued_files.is_empty() {
+                    if total_opened == 1 {
+                        let (name, actions) = &rescued_files[0];
+                        match lang {
+                            Lang::Zh => format!(
+                                "已通过原始字节重同步抢救打开 {name}（{actions} 项底层恢复）"
+                            ),
+                            Lang::En => format!(
+                                "Rescued `{name}` via raw byte recovery ({actions} fix(es))"
+                            ),
+                        }
+                    } else {
+                        let rescued = rescued_files.len();
+                        match lang {
+                            Lang::Zh => format!(
+                                "已打开 {total_opened} 个 PNG 文件（其中 {rescued} 个经原始字节重同步抢救恢复）"
+                            ),
+                            Lang::En => format!(
+                                "Opened {total_opened} PNG files ({rescued} rescued via raw byte recovery)"
+                            ),
+                        }
+                    }
+                } else if opened_titles.len() == 1 {
+                    let name = &opened_titles[0];
+                    match lang {
+                        Lang::Zh => format!("已打开 {name}"),
+                        Lang::En => format!("Opened {name}"),
+                    }
+                } else {
+                    match lang {
+                        Lang::Zh => format!("已批量打开 {total_opened} 个 PNG 文件"),
+                        Lang::En => format!("Opened {total_opened} PNG files"),
+                    }
+                };
+                s.prefs.show_toast(ToastLevel::Success, msg);
+            } else if let Some(err_msg) = last_error {
+                s.prefs.show_toast(ToastLevel::Error, err_msg);
+            } else if !skipped_non_png.is_empty() {
+                let first = &skipped_non_png[0];
+                let msg = match lang {
+                    Lang::Zh => format!("请拖入 PNG / APNG 格式文件（已忽略 `{first}`）"),
+                    Lang::En => format!("Only PNG / APNG files are supported (skipped `{first}`)"),
+                };
+                s.prefs.show_toast(ToastLevel::Warning, msg);
+            }
+
+            cx.notify();
+        });
+    }
+
+    /// Saves or exports the active document tab.
+    ///
+    /// Checks `validate_document`: if spec errors exist and `safety_mode != FreeExperiment`,
+    /// warns via Toast instead of writing a broken file. In `FreeExperiment`, exports raw bytes cleanly.
+    pub fn save_active_tab(&mut self, save_as: bool, cx: &mut Context<Self>) {
+        let (lang, tab_snapshot) = {
+            let store = self.store.read(cx);
+            let lang = store.prefs.lang;
+            let Some(tab) = store.active_tab() else {
+                return;
+            };
+            let issues = validate_document(&tab.doc);
+            let error_count = issues
+                .iter()
+                .filter(|i| i.severity == ValidationSeverity::Error)
+                .count();
+            (
+                lang,
+                (
+                    tab.id,
+                    tab.title.clone(),
+                    tab.file_path.clone(),
+                    tab.is_sample,
+                    tab.safety_mode,
+                    error_count,
+                    tab.doc.to_bytes(),
+                ),
+            )
+        };
+
+        let (tab_id, title, file_path, is_sample, safety_mode, error_count, bytes) = tab_snapshot;
+
+        if error_count > 0 && safety_mode != EditSafetyMode::FreeExperiment {
+            self.store.update(cx, |s, cx| {
+                let msg = match lang {
+                    Lang::Zh => format!(
+                        "检测到 {error_count} 处 PNG 规范错误，已拦截保存。请在「智能修复」或「深层取证」中修复，或切至「自由实验」强制导出。"
+                    ),
+                    Lang::En => format!(
+                        "Save blocked: {error_count} PNG spec error(s). Fix them in Repair or Forensics, or switch to Free Experiment to export raw bytes."
+                    ),
+                };
+                s.prefs.show_toast(ToastLevel::Warning, msg);
+                cx.notify();
+            });
+            return;
+        }
+
+        let is_free_with_errors = error_count > 0;
+        let direct_path = if !save_as && !is_sample {
+            file_path.clone()
+        } else {
+            None
+        };
+
+        let dialog_title = tr(
+            lang,
+            if save_as {
+                "另存为 PNG 文件"
+            } else {
+                "保存 PNG 文件"
+            },
+            if save_as {
+                "Save PNG As"
+            } else {
+                "Save PNG File"
+            },
+        )
+        .to_string();
+
+        let suggested_name = sanitize_suggested_filename(&title);
+        let initial_dir = file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+
+        cx.spawn(async move |this, cx| {
+            let target_path = if let Some(path) = direct_path {
+                Some(path)
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        let mut dialog = rfd::FileDialog::new()
+                            .set_title(&dialog_title)
+                            .add_filter("PNG Image", &["png"])
+                            .add_filter("APNG Animation", &["apng"])
+                            .set_file_name(&suggested_name);
+                        if let Some(dir) = initial_dir {
+                            if dir.exists() {
+                                dialog = dialog.set_directory(dir);
+                            }
+                        }
+                        dialog.save_file().map(ensure_png_extension)
+                    })
+                    .await
+            };
+
+            let Some(dest_path) = target_path else {
+                return;
+            };
+
+            let byte_len = bytes.len();
+            let write_path = dest_path.clone();
+            let write_res = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(&write_path, &bytes) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.store.update(cx, |s, cx| {
+                    let lang = s.prefs.lang;
+                    match write_res {
+                        Ok(()) => {
+                            let saved_name = dest_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("output.png")
+                                .to_string();
+                            if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                tab.mark_saved(Some(dest_path.clone()));
+                            }
+                            let size_str = format_bytes(byte_len);
+                            let msg = if is_free_with_errors {
+                                match lang {
+                                    Lang::Zh => format!(
+                                        "已按自由实验模式导出原始字节至 {saved_name}（{size_str}）"
+                                    ),
+                                    Lang::En => format!(
+                                        "Exported raw experimental bytes to {saved_name} ({size_str})"
+                                    ),
+                                }
+                            } else {
+                                match lang {
+                                    Lang::Zh => format!("已保存至 {saved_name}（{size_str}）"),
+                                    Lang::En => format!("Saved to {saved_name} ({size_str})"),
+                                }
+                            };
+                            s.prefs.show_toast(ToastLevel::Success, msg);
+                        }
+                        Err(err) => {
+                            let msg = match lang {
+                                Lang::Zh => format!("保存失败：{err}"),
+                                Lang::En => format!("Save failed: {err}"),
+                            };
+                            s.prefs.show_toast(ToastLevel::Error, msg);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn handle_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ev.keystroke.key.as_str();
+        let mods = ev.keystroke.modifiers;
+
+        if mods.secondary() && !mods.alt {
+            match key {
+                "z" if mods.shift => {
+                    self.redo(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "z" => {
+                    self.undo(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "y" => {
+                    self.redo(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "o" => {
+                    self.open_file_dialog(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "s" if mods.shift => {
+                    self.save_active_tab(true, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "s" => {
+                    self.save_active_tab(false, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "w" => {
+                    self.close_active_tab(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "e" => {
+                    self.toggle_expert_details(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "," => {
+                    self.toggle_settings(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "1" => {
+                    self.select_rail_tab(ToolRailTab::Blocks, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "2" => {
+                    self.select_rail_tab(ToolRailTab::Palette, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "3" => {
+                    self.select_rail_tab(ToolRailTab::Repair, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "4" => {
+                    self.select_rail_tab(ToolRailTab::Optimize, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "5" => {
+                    self.select_rail_tab(ToolRailTab::Privacy, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "6" => {
+                    self.select_rail_tab(ToolRailTab::Forensics, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if !mods.modified() {
+            match key {
+                "space" if !ev.is_held && !is_any_text_input_focused(window) => {
+                    let toggled = self.store.update(cx, |s, cx| {
+                        if s.prefs.settings_open || s.show_welcome_overlay {
+                            return false;
+                        }
+                        if let Some(tab) = s.active_tab_mut() {
+                            tab.hold_original = !tab.hold_original;
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if toggled {
+                        cx.stop_propagation();
+                    }
+                }
+                "escape" => {
+                    let settings_closed = self.store.update(cx, |s, cx| {
+                        if s.prefs.settings_open {
+                            s.prefs.settings_open = false;
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if settings_closed {
+                        window.focus(&self.focus_handle);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !is_any_text_input_focused(window) {
+                        let dismissed = self.store.update(cx, |s, cx| {
+                            if s.show_welcome_overlay && !s.tabs.is_empty() {
+                                s.show_welcome_overlay = false;
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if dismissed {
+                            cx.stop_propagation();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Renders the 56px far-left Calm Icon Rail with 6 top tool buttons, optional rose/amber
+    /// health dots, subtle 3px active left accent bar, and 3 bottom global controls
+    /// (`Code`, `Home`, and `Settings`).
+    #[allow(clippy::too_many_arguments)]
+    fn render_icon_rail(
+        &self,
+        theme: &ThemeColors,
+        lang: Lang,
+        active_rail_tab: ToolRailTab,
+        drawer_open: bool,
+        expert_details_open: bool,
+        welcome_visible: bool,
+        settings_open: bool,
+        has_update_badge: bool,
+        has_tabs: bool,
+        active_health: TabHealthStatus,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let rail_items = [
+            (
+                ToolRailTab::Blocks,
+                IconName::Layers,
+                "积木与结构",
+                "Blocks & Chunks",
+                "Ctrl+1",
+                None,
+            ),
+            (
+                ToolRailTab::Palette,
+                IconName::Palette,
+                "色彩与调色板",
+                "Color & Palette",
+                "Ctrl+2",
+                None,
+            ),
+            (
+                ToolRailTab::Repair,
+                IconName::Wrench,
+                "智能修复",
+                "Smart Repair",
+                "Ctrl+3",
+                (has_tabs && active_health.is_damaged).then_some(theme.danger),
+            ),
+            (
+                ToolRailTab::Optimize,
+                IconName::Sparkles,
+                "无损瘦身",
+                "Lossless Optimize",
+                "Ctrl+4",
+                None,
+            ),
+            (
+                ToolRailTab::Privacy,
+                IconName::Shield,
+                "隐私与 AI",
+                "Privacy & AI",
+                "Ctrl+5",
+                (has_tabs && active_health.has_privacy).then_some(theme.warning),
+            ),
+            (
+                ToolRailTab::Forensics,
+                IconName::Scan,
+                "深层取证",
+                "Deep Forensics",
+                "Ctrl+6",
+                None,
+            ),
+        ];
+
+        let mut top_group = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.0))
+            .w_full();
+
+        for (idx, (tab, icon_name, label_zh, label_en, shortcut, badge_dot)) in
+            rail_items.into_iter().enumerate()
+        {
+            let is_active = !welcome_visible && has_tabs && drawer_open && active_rail_tab == tab;
+            let group_name: SharedString = format!("rail-btn-grp-{idx}").into();
+            let tip_text: SharedString = tr(lang, label_zh, label_en).into();
+            let tip_theme = *theme;
+
+            let bg = if is_active {
+                theme.accent_soft
+            } else {
+                theme.card_bg.opacity(0.0)
+            };
+            let border = if is_active {
+                theme.accent_border
+            } else {
+                theme.card_bg.opacity(0.0)
+            };
+            let icon_color = if is_active {
+                theme.accent
+            } else {
+                theme.text_secondary
+            };
+            let hover_bg = if is_active {
+                theme.accent_soft
+            } else {
+                theme.surface_hover
+            };
+            let hover_icon_color = if is_active {
+                theme.accent
+            } else {
+                theme.text_primary
+            };
+
+            let btn = div()
+                .id(("rail-tab-btn", idx))
+                .group(group_name.clone())
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(40.0))
+                .rounded(px(10.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .tooltip(move |_window, cx| {
+                    build_studio_tooltip(tip_text.clone(), Some(shortcut), &tip_theme, cx)
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_rail_tab(tab, window, cx);
+                }))
+                .child(
+                    icon(icon_name, 18.0, icon_color)
+                        .group_hover(group_name, move |s| s.text_color(hover_icon_color)),
+                )
+                .when_some(badge_dot, |el, dot_color| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(6.0))
+                            .right(px(6.0))
+                            .size(px(7.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(dot_color)
+                            .border_1()
+                            .border_color(theme.card_bg),
+                    )
+                });
+
+            let row = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_full()
+                .when(is_active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .w(px(3.0))
+                            .h(px(22.0))
+                            .rounded_r(px(3.0))
+                            .bg(theme.accent),
+                    )
+                })
+                .child(btn);
+
+            top_group = top_group.child(row);
+        }
+
+        // Bottom Global Controls: Progressive Expert Details (`Code`) & Welcome Sample Gallery (`Home`)
+        let tip_theme = *theme;
+
+        let expert_group: SharedString = "rail-expert-grp".into();
+        let expert_bg = if expert_details_open {
+            theme.accent_soft
+        } else {
+            theme.card_bg.opacity(0.0)
+        };
+        let expert_border = if expert_details_open {
+            theme.accent_border
+        } else {
+            theme.card_bg.opacity(0.0)
+        };
+        let expert_icon_col = if expert_details_open {
+            theme.accent
+        } else {
+            theme.text_secondary
+        };
+        let expert_hover_bg = if expert_details_open {
+            theme.accent_soft
+        } else {
+            theme.surface_hover
+        };
+        let expert_hover_icon = if expert_details_open {
+            theme.accent
+        } else {
+            theme.text_primary
+        };
+        let expert_tip: SharedString = tr(
+            lang,
+            if expert_details_open {
+                "专家底层详情：已开启"
+            } else {
+                "开启专家底层详情"
+            },
+            if expert_details_open {
+                "Expert Details: On"
+            } else {
+                "Toggle Expert Details"
+            },
+        )
+        .into();
+
+        let expert_row = div()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .when(expert_details_open, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .w(px(3.0))
+                        .h(px(20.0))
+                        .rounded_r(px(3.0))
+                        .bg(theme.accent),
+                )
+            })
+            .child(
+                div()
+                    .id("rail-btn-expert")
+                    .group(expert_group.clone())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(40.0))
+                    .rounded(px(10.0))
+                    .bg(expert_bg)
+                    .border_1()
+                    .border_color(expert_border)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(expert_hover_bg))
+                    .tooltip(move |_window, cx| {
+                        build_studio_tooltip(expert_tip.clone(), Some("Ctrl+E"), &tip_theme, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_expert_details(window, cx);
+                    }))
+                    .child(
+                        icon(IconName::Code, 18.0, expert_icon_col).group_hover(
+                            expert_group,
+                            move |s| s.text_color(expert_hover_icon),
+                        ),
+                    ),
+            );
+
+        let home_group: SharedString = "rail-home-grp".into();
+        let home_bg = if welcome_visible {
+            theme.accent_soft
+        } else {
+            theme.card_bg.opacity(0.0)
+        };
+        let home_border = if welcome_visible {
+            theme.accent_border
+        } else {
+            theme.card_bg.opacity(0.0)
+        };
+        let home_icon_col = if welcome_visible {
+            theme.accent
+        } else {
+            theme.text_secondary
+        };
+        let home_hover_bg = if welcome_visible {
+            theme.accent_soft
+        } else {
+            theme.surface_hover
+        };
+        let home_hover_icon = if welcome_visible {
+            theme.accent
+        } else {
+            theme.text_primary
+        };
+        let home_tip: SharedString = tr(lang, "示例画廊", "Sample Gallery").into();
+
+        let home_row = div()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .when(welcome_visible, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .w(px(3.0))
+                        .h(px(20.0))
+                        .rounded_r(px(3.0))
+                        .bg(theme.accent),
+                )
+            })
+            .child(
+                div()
+                    .id("rail-btn-home")
+                    .group(home_group.clone())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(40.0))
+                    .rounded(px(10.0))
+                    .bg(home_bg)
+                    .border_1()
+                    .border_color(home_border)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(home_hover_bg))
+                    .tooltip(move |_window, cx| {
+                        build_studio_tooltip(home_tip.clone(), None, &tip_theme, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_welcome_overlay(window, cx);
+                    }))
+                    .child(
+                        icon(IconName::Home, 18.0, home_icon_col)
+                            .group_hover(home_group, move |s| s.text_color(home_hover_icon)),
+                    ),
+            );
+
+        let settings_group: SharedString = "rail-settings-grp".into();
+        let settings_bg = if settings_open {
+            theme.accent_soft
+        } else {
+            theme.card_bg.opacity(0.0)
+        };
+        let settings_border = if settings_open {
+            theme.accent_border
+        } else {
+            theme.card_bg.opacity(0.0)
+        };
+        let settings_icon_col = if settings_open {
+            theme.accent
+        } else {
+            theme.text_secondary
+        };
+        let settings_hover_bg = if settings_open {
+            theme.accent_soft
+        } else {
+            theme.surface_hover
+        };
+        let settings_hover_icon = if settings_open {
+            theme.accent
+        } else {
+            theme.text_primary
+        };
+        let settings_tip: SharedString = tr(lang, "设置与更新", "Settings & Updates").into();
+
+        let settings_row = div()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .when(settings_open, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .w(px(3.0))
+                        .h(px(20.0))
+                        .rounded_r(px(3.0))
+                        .bg(theme.accent),
+                )
+            })
+            .child(
+                div()
+                    .id("rail-btn-settings")
+                    .group(settings_group.clone())
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(40.0))
+                    .rounded(px(10.0))
+                    .bg(settings_bg)
+                    .border_1()
+                    .border_color(settings_border)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(settings_hover_bg))
+                    .tooltip(move |_window, cx| {
+                        build_studio_tooltip(settings_tip.clone(), Some("Ctrl+,"), &tip_theme, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_settings(window, cx);
+                    }))
+                    .child(
+                        icon(IconName::Settings, 20.0, settings_icon_col).group_hover(
+                            settings_group,
+                            move |s| s.text_color(settings_hover_icon),
+                        ),
+                    )
+                    .when(has_update_badge, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(6.0))
+                                .right(px(6.0))
+                                .size(px(7.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(theme.success)
+                                .border_1()
+                                .border_color(theme.card_bg),
+                        )
+                    }),
+            );
+
+        let bottom_group = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.0))
+            .w_full()
+            .child(div().w(px(24.0)).h(px(1.0)).bg(theme.border).mb(px(4.0)))
+            .child(expert_row)
+            .child(home_row)
+            .child(settings_row);
+
+        div()
+            .id("v2-icon-rail")
+            .w(px(56.0))
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme.card_bg)
+            .border_r_1()
+            .border_color(theme.border)
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(top_group)
+            .child(div().flex_1())
+            .child(bottom_group)
+    }
+}
+
+impl Render for LovelyPngApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // CRITICAL: Drain any queued stale GPU textures on the active window to prevent VRAM leaks.
+        self.store.update(cx, |s, _| {
+            s.drain_all_stale_images(window);
+        });
+
+        // Automatically clear external-drag banner whenever GPUI has no active drag.
+        if self.is_dragging_external && !cx.has_active_drag() {
+            self.is_dragging_external = false;
+        }
+
+        // Refresh lightweight per-tab damage & privacy cache (only recomputes on render_revision changes).
+        {
+            let store = self.store.read(cx);
+            self.refresh_tab_health_cache(store);
+        }
+
+        let (
+            theme,
+            lang,
+            mode,
+            active_rail_tab,
+            drawer_open,
+            expert_details_open,
+            settings_open,
+            has_update_badge,
+            has_tabs,
+            active_tab_id,
+            show_welcome,
+            mode_seq,
+            toast,
+        ) = {
+            let store = self.store.read(cx);
+            (
+                store.prefs.theme_colors(),
+                store.prefs.lang,
+                store.prefs.workspace_mode,
+                store.prefs.active_rail_tab,
+                store.prefs.drawer_open,
+                store.prefs.expert_details_open,
+                store.prefs.settings_open,
+                store.prefs.update_state.has_actionable_update(),
+                !store.tabs.is_empty(),
+                store.active_tab().map(|t| t.id),
+                store.show_welcome_overlay,
+                store.mode_transition_seq,
+                store.prefs.toast.clone(),
+            )
+        };
+
+        // Prevent dangling focus on an unmounted `BentoTextInput` whenever the active panel,
+        // drawer visibility, expert details, tab, or welcome gallery changes.
+        if mode != self.last_workspace_mode
+            || active_tab_id != self.last_active_tab_id
+            || show_welcome != self.last_show_welcome
+            || active_rail_tab != self.last_rail_tab
+            || drawer_open != self.last_drawer_open
+            || expert_details_open != self.last_expert_details_open
+        {
+            self.last_workspace_mode = mode;
+            self.last_active_tab_id = active_tab_id;
+            self.last_show_welcome = show_welcome;
+            self.last_rail_tab = active_rail_tab;
+            self.last_drawer_open = drawer_open;
+            self.last_expert_details_open = expert_details_open;
+            window.focus(&self.focus_handle);
+        }
+
+        let welcome_visible = show_welcome || !has_tabs;
+        let active_health = active_tab_id
+            .map(|id| self.tab_health(id))
+            .unwrap_or_default();
+
+        let viewport_w = f32::from(window.viewport_size().width);
+        let drawer_w = if viewport_w > 0.0 && viewport_w < 1220.0 {
+            296.0
+        } else {
+            316.0
+        };
+
+        let topbar = render_topbar(self, window, cx);
+        let icon_rail = self.render_icon_rail(
+            &theme,
+            lang,
+            active_rail_tab,
+            drawer_open,
+            expert_details_open,
+            welcome_visible,
+            settings_open,
+            has_update_badge,
+            has_tabs,
+            active_health,
+            cx,
+        );
+
+        let show_drawer = !welcome_visible && has_tabs && drawer_open;
+        let drawer_el = if show_drawer {
+            let inner = match active_rail_tab {
+                ToolRailTab::Blocks
+                | ToolRailTab::Palette
+                | ToolRailTab::Optimize
+                | ToolRailTab::Privacy => self.easy_mode.clone().into_any_element(),
+                ToolRailTab::Repair | ToolRailTab::Forensics => {
+                    self.expert_inspector.clone().into_any_element()
+                }
+            };
+
+            let drawer_box = div()
+                .w(px(drawer_w))
+                .h_full()
+                .bg(theme.card_bg)
+                .border_r_1()
+                .border_color(theme.border)
+                .flex_shrink_0()
+                .overflow_hidden()
+                .child(inner);
+
+            if mode_seq > 0 {
+                Some(
+                    drawer_box
+                        .with_animation(
+                            ElementId::NamedInteger("v2_drawer_fade".into(), mode_seq),
+                            Animation::new(Duration::from_millis(180))
+                                .with_easing(ease_out_quint()),
+                            |el, delta| el.opacity(0.45 + 0.55 * delta),
+                        )
+                        .into_any_element(),
+                )
+            } else {
+                Some(drawer_box.into_any_element())
+            }
+        } else {
+            None
+        };
+
+        let right_stage = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .child(if welcome_visible {
+                render_welcome_view(self, window, cx).into_any_element()
+            } else {
+                self.canvas.clone().into_any_element()
+            });
+
+        let is_maximized = window.is_maximized();
+        let drop_accent = theme.accent;
+        let outer_frame_border = if theme.is_dark {
+            theme.border
+        } else {
+            theme.border_strong.opacity(0.68)
+        };
+
+        // Keep `.track_focus(&self.focus_handle)` on the workspace stage below `topbar` rather
+        // than on this root shell: in gpui 0.2.2, `track_focus` calls `window.prevent_default()`
+        // on bubble-phase `MouseDownEvent`, which would otherwise cause Windows
+        // `handle_nc_mouse_down_msg` to swallow `HTCAPTION` drags and `HTMIN/MAX/CLOSE` clicks.
+        // Keeping `.on_key_down(...)` on the root shell still receives every bubbled shortcut.
+        let mut root = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.canvas_bg)
+            .text_color(theme.text_primary)
+            .font(ui_font())
+            .overflow_hidden();
+
+        if self.is_dragging_external {
+            root = root.border_2().border_color(drop_accent);
+        } else if !is_maximized {
+            root = root.border_1().border_color(outer_frame_border);
+        }
+
+        root.on_key_down(cx.listener(Self::handle_key_down))
+            .drag_over::<ExternalPaths>(move |s, _paths, _, _| {
+                s.border_2().border_color(drop_accent)
+            })
+            .on_drag_move::<ExternalPaths>(cx.listener(
+                |this, _ev: &DragMoveEvent<ExternalPaths>, _window, cx| {
+                    if !this.is_dragging_external {
+                        this.is_dragging_external = true;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.is_dragging_external = false;
+                this.open_files_from_paths(paths.paths().to_vec(), cx);
+            }))
+            .child(topbar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .track_focus(&self.focus_handle)
+                    .child(icon_rail)
+                    .when_some(drawer_el, |el, drawer| el.child(drawer))
+                    .child(right_stage),
+            )
+            // Subtle floating OS file-drop banner when dragging external files over the window
+            .when(self.is_dragging_external, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top(px(56.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .px(px(20.0))
+                                .py(px(10.0))
+                                .rounded(px(RADIUS_CARD))
+                                .bg(theme.card_bg)
+                                .border_2()
+                                .border_color(theme.accent)
+                                .shadow(theme.floating_shadow())
+                                .child(
+                                    div()
+                                        .size(px(9.0))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(theme.accent),
+                                )
+                                .child(
+                                    div()
+                                        .font(ui_font_semibold())
+                                        .text_sm()
+                                        .text_color(theme.text_primary)
+                                        .child(tr(
+                                            lang,
+                                            "松开鼠标即可在新标签页打开 PNG / APNG 文件",
+                                            "Release to open PNG / APNG files in new tabs",
+                                        )),
+                                ),
+                        ),
+                )
+            })
+            // Native V2 Settings (`设置`) centered modal overlay
+            .when(settings_open, |root| {
+                root.child(render_settings_modal(self, window, cx))
+            })
+            // Floating Toast Overlay (top-right below titlebar, collision-free with canvas bottom pill)
+            .when_some(toast, |root, toast_msg| {
+                let toast_id = toast_msg.id;
+                let on_dismiss = cx.listener(move |this, _, _window, cx| {
+                    this.dismiss_toast(toast_id, cx);
+                });
+                root.child(
+                    div()
+                        .absolute()
+                        .top(px(54.0))
+                        .left(px(72.0))
+                        .right(px(16.0))
+                        .flex()
+                        .justify_end()
+                        .child(render_toast(&toast_msg, &theme, Some(on_dismiss))),
+                )
+            })
+    }
+}
+
+enum OpenBytesOutcome {
+    Opened,
+    RescuedByRawRepair(usize),
+}
+
+fn open_bytes_with_raw_rescue(
+    store: &mut AppStore,
+    title: String,
+    path: Option<PathBuf>,
+    bytes: &[u8],
+) -> Result<OpenBytesOutcome, CoreError> {
+    match store.open_bytes(title.clone(), path.clone(), bytes) {
+        Ok(_) => Ok(OpenBytesOutcome::Opened),
+        Err(orig_err) => match repair_raw_file_bytes(bytes) {
+            Ok((recovered_doc, actions)) => {
+                let idx = store.open_document(title, path, false, recovered_doc);
+                if let Some(tab) = store.tabs.get_mut(idx) {
+                    tab.raw_source_bytes = Some(bytes.to_vec());
+                }
+                Ok(OpenBytesOutcome::RescuedByRawRepair(actions.len()))
+            }
+            Err(_) => Err(orig_err),
+        },
+    }
+}
+
+fn load_embedded_logo_image() -> Arc<RenderImage> {
+    const LOGO_PNG_BYTES: &[u8] = include_bytes!("../assets/logo_128.png");
+    match image::load_from_memory(LOGO_PNG_BYTES) {
+        Ok(decoded) => {
+            let rgba = decoded.to_rgba8();
+            let buf = RgbaImageBuffer {
+                width: rgba.width(),
+                height: rgba.height(),
+                pixels: rgba.into_raw(),
+            };
+            rgba_to_render_image(&buf)
+        }
+        Err(_) => rgba_to_render_image(&RgbaImageBuffer::new_transparent(1, 1)),
+    }
+}
+
+fn build_sample_thumbnails() -> Vec<(String, Arc<RenderImage>)> {
+    let mut thumbs = Vec::new();
+    let opts = PreviewOptions::default();
+
+    for preset in list_sample_presets() {
+        if let Ok(doc) = generate_sample_png(preset.id) {
+            if let Ok(decoded) = decode_document(&doc, &opts) {
+                let small = make_preview_thumbnail(&decoded.image, 188);
+                let handle = rgba_to_render_image(&small);
+                thumbs.push((preset.id.to_string(), handle));
+            }
+        }
+    }
+
+    thumbs
+}
+
+fn is_png_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("apng"))
+}
+
+fn ensure_png_extension(path: PathBuf) -> PathBuf {
+    if is_png_extension(&path) {
+        path
+    } else if path.extension().is_none() {
+        path.with_extension("png")
+    } else {
+        path
+    }
+}
+
+fn sanitize_suggested_filename(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    let base = if trimmed.is_empty() {
+        "lovely_output"
+    } else {
+        trimmed
+    };
+    let lower = base.to_ascii_lowercase();
+    if lower.ends_with(".png") || lower.ends_with(".apng") {
+        base.to_string()
+    } else {
+        format!("{base}.png")
+    }
+}
