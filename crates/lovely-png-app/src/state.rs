@@ -1,14 +1,17 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{RenderImage, Window};
+use lovely_png_core::forensics::{CustomLsbConfig, CustomLsbResult, DeepSearchReport};
 use lovely_png_core::{
     CandidateSource, ChannelView, ChunkCategory, ChunkId, ChunkType, ColorType, CoreError,
     DecodeOutput, DeepSearchFinding, DeepSearchTarget, DimensionCandidate, EditSafetyMode,
     IhdrInfo, PixelInspectorSample, PngChunk, PngDocument, PresetBlockKind, PreviewOptions,
-    RgbaImageBuffer, StegoOverlayVisualMode, apply_dimension_candidate, apply_preset_block_to_doc,
-    decode_document, diagnose_png_repair, generate_sample_png, list_preset_blocks,
-    list_sample_presets, render_diff_heatmap, scanline_stride_bytes, transfer_chunk_to_doc,
+    RepairActionLog, RgbaImageBuffer, StegoOverlayVisualMode, apply_dimension_candidate,
+    apply_preset_block_to_doc, decode_document, diagnose_png_repair, generate_sample_png,
+    list_preset_blocks, list_sample_presets, render_diff_heatmap, scanline_stride_bytes,
+    transfer_chunk_to_doc,
 };
 
 use crate::components::thumbnail::rgba_to_render_image;
@@ -30,6 +33,15 @@ impl WorkspaceMode {
     pub const fn is_expert(self) -> bool {
         matches!(self, Self::Expert)
     }
+}
+
+/// Logical 3-group categorization for the far-left Icon Rail.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolRailGroup {
+    Structure,
+    Image,
+    Analysis,
 }
 
 /// Active tool panel selected in the V2 far-left Icon Rail.
@@ -55,6 +67,26 @@ impl ToolRailTab {
         ToolRailTab::Forensics,
     ];
 
+    #[allow(dead_code)]
+    pub const STRUCTURE_TABS: &'static [ToolRailTab] = &[ToolRailTab::Blocks, ToolRailTab::Privacy];
+
+    #[allow(dead_code)]
+    pub const IMAGE_TABS: &'static [ToolRailTab] = &[ToolRailTab::Palette, ToolRailTab::Optimize];
+
+    #[allow(dead_code)]
+    pub const ANALYSIS_TABS: &'static [ToolRailTab] =
+        &[ToolRailTab::Forensics, ToolRailTab::Repair];
+
+    /// Returns the 3-group IA section owning this rail tab.
+    #[allow(dead_code)]
+    pub const fn group(self) -> ToolRailGroup {
+        match self {
+            Self::Blocks | Self::Privacy => ToolRailGroup::Structure,
+            Self::Palette | Self::Optimize => ToolRailGroup::Image,
+            Self::Forensics | Self::Repair => ToolRailGroup::Analysis,
+        }
+    }
+
     /// Maps an `ExpertInspectorTab` focus target to its matching V2 Icon Rail panel.
     pub const fn from_expert_inspector_tab(tab: ExpertInspectorTab) -> Self {
         match tab {
@@ -63,6 +95,24 @@ impl ToolRailTab {
             ExpertInspectorTab::Structured | ExpertInspectorTab::Hex => Self::Blocks,
         }
     }
+}
+
+/// Active editor tab inside the Dedicated Chunk Editor Modal.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChunkEditorModalTab {
+    Structured,
+    Hex,
+}
+
+/// State for the Dedicated Chunk Editor Modal (`Structured` / `Hex` editing for one chunk).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkEditorModalState {
+    pub chunk_id: ChunkId,
+    pub tab: ChunkEditorModalTab,
+    pub hex_page_offset: usize,
+    pub hex_search_query: String,
 }
 
 /// Interactive before/after comparison mode on the main image canvas.
@@ -367,6 +417,17 @@ impl ActiveStegoSpotlight {
     }
 }
 
+/// Per-tab cached Deep Search report and UI expansion state (persists across tab switches).
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct DeepSearchTabCache {
+    pub doc_fingerprint: u64,
+    pub has_decoded_image: bool,
+    pub report: DeepSearchReport,
+    pub expanded_proof_ids: HashSet<u64>,
+    pub stride_noise_expanded: bool,
+}
+
 /// Complete document, undo history, viewport, and GPU texture cache state for one open PNG tab.
 #[derive(Clone)]
 pub struct DocumentTab {
@@ -385,6 +446,9 @@ pub struct DocumentTab {
     pub redo_stack: Vec<(String, PngDocument)>,
 
     pub selected_chunk_id: Option<ChunkId>,
+    /// Multi-selected chunk IDs for Chunk Manager batch mute/delete/export operations.
+    #[allow(dead_code)]
+    pub selected_chunk_ids: HashSet<ChunkId>,
     pub safety_mode: EditSafetyMode,
     /// Non-destructively muted chunk IDs skipped during preview decoding (kept synced with `preview_options.disabled_chunk_ids`).
     pub muted_chunk_ids: Vec<ChunkId>,
@@ -397,6 +461,18 @@ pub struct DocumentTab {
     pub live_align: Option<LiveDimensionAlign>,
     /// Active Deep Search (深度搜索) steganography spotlight rendered directly on `CanvasView`.
     pub stego_spotlight: Option<ActiveStegoSpotlight>,
+    /// Per-tab cached Deep Search report and expanded proof state (survives tab switches).
+    #[allow(dead_code)]
+    pub deep_search_cache: Option<DeepSearchTabCache>,
+    /// Per-tab Stegsolve-style custom LSB extraction configuration.
+    #[allow(dead_code)]
+    pub custom_lsb_config: CustomLsbConfig,
+    /// Per-tab cached result of custom LSB extraction (invalidated on document mutation).
+    #[allow(dead_code)]
+    pub custom_lsb_result: Option<CustomLsbResult>,
+    /// Log of repair actions from the most recent auto-repair run on this tab.
+    #[allow(dead_code)]
+    pub last_repair_actions: Vec<RepairActionLog>,
 
     pub split_ratio: f32,
     pub zoom: f32,
@@ -460,6 +536,7 @@ impl DocumentTab {
             redo_stack: Vec::new(),
 
             selected_chunk_id: initial_chunk,
+            selected_chunk_ids: HashSet::new(),
             safety_mode: EditSafetyMode::Guided,
             muted_chunk_ids: Vec::new(),
 
@@ -469,6 +546,10 @@ impl DocumentTab {
             hover_preview: HoverPreviewEffect::None,
             live_align: None,
             stego_spotlight: None,
+            deep_search_cache: None,
+            custom_lsb_config: CustomLsbConfig::default(),
+            custom_lsb_result: None,
+            last_repair_actions: Vec::new(),
 
             split_ratio: 0.5,
             zoom: 1.0,
@@ -500,13 +581,27 @@ impl DocumentTab {
         }
     }
 
+    /// Invalidates per-tab derived forensics caches and canvas spotlight when `self.doc` changes.
+    fn invalidate_forensics_caches(&mut self) {
+        self.deep_search_cache = None;
+        self.custom_lsb_result = None;
+        self.clear_stego_spotlight();
+    }
+
+    /// Removes multi-selected chunk IDs no longer present in `self.doc`.
+    pub fn prune_selected_chunks(&mut self) {
+        self.selected_chunk_ids
+            .retain(|id| self.doc.chunk_by_id(*id).is_some());
+    }
+
     /// Commits a document mutation, pushing the previous state onto the undo stack.
     pub fn push_edit(&mut self, label: impl Into<String>, new_doc: PngDocument) {
         self.live_align = None;
-        self.clear_stego_spotlight();
         if self.doc == new_doc {
+            self.clear_stego_spotlight();
             return;
         }
+        self.invalidate_forensics_caches();
         let prev = std::mem::replace(&mut self.doc, new_doc);
         self.undo_stack.push((label.into(), prev));
         if self.undo_stack.len() > self.max_undo_steps {
@@ -523,6 +618,7 @@ impl DocumentTab {
             }
         }
         self.prune_muted_chunks();
+        self.prune_selected_chunks();
         self.mark_dirty_render();
     }
 
@@ -532,10 +628,16 @@ impl DocumentTab {
             return;
         }
         self.live_align = None;
-        self.clear_stego_spotlight();
+        self.invalidate_forensics_caches();
         self.doc = new_doc;
         self.dirty = self.doc != self.original_doc;
+        if let Some(sel) = self.selected_chunk_id {
+            if self.doc.chunk_by_id(sel).is_none() {
+                self.selected_chunk_id = self.doc.chunks.first().map(|c| c.id);
+            }
+        }
         self.prune_muted_chunks();
+        self.prune_selected_chunks();
         self.mark_dirty_render();
     }
 
@@ -543,7 +645,7 @@ impl DocumentTab {
     pub fn undo(&mut self) -> Option<String> {
         let (label, prev_doc) = self.undo_stack.pop()?;
         self.live_align = None;
-        self.clear_stego_spotlight();
+        self.invalidate_forensics_caches();
         let current = std::mem::replace(&mut self.doc, prev_doc);
         self.redo_stack.push((label.clone(), current));
         self.dirty = self.doc != self.original_doc;
@@ -553,6 +655,7 @@ impl DocumentTab {
             }
         }
         self.prune_muted_chunks();
+        self.prune_selected_chunks();
         self.mark_dirty_render();
         Some(label)
     }
@@ -561,7 +664,7 @@ impl DocumentTab {
     pub fn redo(&mut self) -> Option<String> {
         let (label, next_doc) = self.redo_stack.pop()?;
         self.live_align = None;
-        self.clear_stego_spotlight();
+        self.invalidate_forensics_caches();
         let current = std::mem::replace(&mut self.doc, next_doc);
         self.undo_stack.push((label.clone(), current));
         self.dirty = self.doc != self.original_doc;
@@ -571,6 +674,7 @@ impl DocumentTab {
             }
         }
         self.prune_muted_chunks();
+        self.prune_selected_chunks();
         self.mark_dirty_render();
         Some(label)
     }
@@ -951,6 +1055,15 @@ pub struct GlobalUiPrefs {
     pub expert_details_open: bool,
     /// Whether the native V2 Settings modal is currently open.
     pub settings_open: bool,
+    /// Active Dedicated Chunk Editor Modal state (`None` when closed).
+    #[allow(dead_code)]
+    pub chunk_editor_modal: Option<ChunkEditorModalState>,
+    /// Whether the Scanline Filter Workbench modal is currently open.
+    #[allow(dead_code)]
+    pub scanline_modal_open: bool,
+    /// Selected scanline row index inside the Scanline Filter Workbench modal.
+    #[allow(dead_code)]
+    pub scanline_selected_row: Option<usize>,
     /// Whether to silently check GitHub Releases shortly after app startup.
     pub auto_check_updates: bool,
     /// Whether GitHub pre-release versions are included when checking for updates.
@@ -969,12 +1082,15 @@ impl Default for GlobalUiPrefs {
             theme_mode: ThemeMode::Light,
             theme_progress: 0.0,
             lang: Lang::Zh,
-            workspace_mode: WorkspaceMode::Easy,
+            workspace_mode: WorkspaceMode::Expert,
             expert_inspector_tab: ExpertInspectorTab::Structured,
             active_rail_tab: ToolRailTab::Blocks,
             drawer_open: true,
-            expert_details_open: false,
+            expert_details_open: true,
             settings_open: false,
+            chunk_editor_modal: None,
+            scanline_modal_open: false,
+            scanline_selected_row: None,
             auto_check_updates: true,
             check_prereleases: false,
             default_safety_mode: EditSafetyMode::Guided,
@@ -1158,11 +1274,11 @@ impl AppStore {
         let idx = self.tabs.len();
         if let Some(prev_tab) = self.active_tab_mut() {
             prev_tab.clear_live_align();
-            prev_tab.clear_stego_spotlight();
         }
         self.tabs.push(tab);
         self.active_tab = Some(idx);
         self.show_welcome_overlay = false;
+        self.sync_chunk_editor_modal_after_tab_change(true);
         idx
     }
 
@@ -1207,6 +1323,7 @@ impl AppStore {
         if idx >= self.tabs.len() {
             return;
         }
+        let prev_active_tab_id = self.active_tab().map(|t| t.id);
         let mut removed = self.tabs.remove(idx);
         removed.drain_stale_images(window);
         removed.clear_all_cached_images();
@@ -1215,6 +1332,8 @@ impl AppStore {
         if self.tabs.is_empty() {
             self.active_tab = None;
             self.show_welcome_overlay = true;
+            self.prefs.chunk_editor_modal = None;
+            self.prefs.scanline_modal_open = false;
             return;
         }
 
@@ -1225,6 +1344,133 @@ impl AppStore {
                 self.active_tab = Some(active - 1);
             }
         }
+
+        let new_active_tab_id = self.active_tab().map(|t| t.id);
+        self.sync_chunk_editor_modal_after_tab_change(prev_active_tab_id != new_active_tab_id);
+    }
+
+    /// Closes `chunk_editor_modal` when switching to a different tab or when its `chunk_id`
+    /// no longer exists in the active tab.
+    fn sync_chunk_editor_modal_after_tab_change(&mut self, tab_changed: bool) {
+        if tab_changed {
+            self.prefs.chunk_editor_modal = None;
+            return;
+        }
+        if let Some(modal_chunk_id) = self.prefs.chunk_editor_modal.as_ref().map(|m| m.chunk_id) {
+            let still_valid = self
+                .active_tab()
+                .is_some_and(|t| t.doc.chunk_by_id(modal_chunk_id).is_some());
+            if !still_valid {
+                self.prefs.chunk_editor_modal = None;
+            }
+        }
+    }
+
+    /// Opens the Dedicated Chunk Editor Modal for `chunk_id` on `tab`, closing any competing
+    /// modal (`settings_open`, `scanline_modal_open`) and selecting `chunk_id` on the active tab.
+    #[allow(dead_code)]
+    pub fn open_chunk_editor_modal(&mut self, chunk_id: ChunkId, tab: ChunkEditorModalTab) {
+        let exists = self
+            .active_tab()
+            .is_some_and(|t| t.doc.chunk_by_id(chunk_id).is_some());
+        if !exists {
+            return;
+        }
+        self.prefs.settings_open = false;
+        self.prefs.scanline_modal_open = false;
+        self.show_welcome_overlay = false;
+        if let Some(active) = self.active_tab_mut() {
+            active.selected_chunk_id = Some(chunk_id);
+        }
+        self.prefs.chunk_editor_modal = Some(ChunkEditorModalState {
+            chunk_id,
+            tab,
+            hex_page_offset: 0,
+            hex_search_query: String::new(),
+        });
+    }
+
+    /// Resolves `chunk_index` in the active tab and opens the Dedicated Chunk Editor Modal
+    /// directly on `ChunkEditorModalTab::Hex` at the 512-byte (16-byte aligned) page containing
+    /// `byte_offset_in_chunk`.
+    #[allow(dead_code)]
+    pub fn open_chunk_hex_at(&mut self, chunk_index: usize, byte_offset_in_chunk: usize) {
+        let Some(chunk_id) = self
+            .active_tab()
+            .and_then(|t| t.doc.chunks.get(chunk_index))
+            .map(|c| c.id)
+        else {
+            return;
+        };
+        let page_offset = (byte_offset_in_chunk / 512) * 512;
+        self.prefs.settings_open = false;
+        self.prefs.scanline_modal_open = false;
+        self.show_welcome_overlay = false;
+        if let Some(active) = self.active_tab_mut() {
+            active.selected_chunk_id = Some(chunk_id);
+        }
+        self.prefs.chunk_editor_modal = Some(ChunkEditorModalState {
+            chunk_id,
+            tab: ChunkEditorModalTab::Hex,
+            hex_page_offset: page_offset,
+            hex_search_query: String::new(),
+        });
+    }
+
+    /// Steps the Dedicated Chunk Editor Modal to the previous or next chunk in the active tab,
+    /// keeping the modal open, syncing `selected_chunk_id`, and resetting `hex_page_offset = 0`.
+    #[allow(dead_code)]
+    pub fn step_chunk_editor_modal(&mut self, delta: isize) {
+        let Some(current_id) = self.prefs.chunk_editor_modal.as_ref().map(|m| m.chunk_id) else {
+            return;
+        };
+        let next_id = {
+            let Some(tab) = self.active_tab() else {
+                self.prefs.chunk_editor_modal = None;
+                return;
+            };
+            let len = tab.doc.chunks.len();
+            if len == 0 {
+                self.prefs.chunk_editor_modal = None;
+                return;
+            }
+            let cur_idx = tab
+                .doc
+                .chunks
+                .iter()
+                .position(|c| c.id == current_id)
+                .unwrap_or(0);
+            let next_idx = (cur_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+            tab.doc.chunks[next_idx].id
+        };
+        if let Some(tab) = self.active_tab_mut() {
+            tab.selected_chunk_id = Some(next_id);
+        }
+        if let Some(modal) = self.prefs.chunk_editor_modal.as_mut() {
+            modal.chunk_id = next_id;
+            modal.hex_page_offset = 0;
+        }
+    }
+
+    /// Closes the Dedicated Chunk Editor Modal.
+    #[allow(dead_code)]
+    pub fn close_chunk_editor_modal(&mut self) {
+        self.prefs.chunk_editor_modal = None;
+    }
+
+    /// Opens the Scanline Filter Workbench modal, closing any competing modal
+    /// (`settings_open`, `chunk_editor_modal`).
+    #[allow(dead_code)]
+    pub fn open_scanline_modal(&mut self) {
+        self.prefs.settings_open = false;
+        self.prefs.chunk_editor_modal = None;
+        self.prefs.scanline_modal_open = true;
+    }
+
+    /// Closes the Scanline Filter Workbench modal.
+    #[allow(dead_code)]
+    pub fn close_scanline_modal(&mut self) {
+        self.prefs.scanline_modal_open = false;
     }
 
     /// Clears `live_align` on the active tab whenever the Repair drawer is not open and active.
@@ -1261,19 +1507,20 @@ impl AppStore {
         }
     }
 
-    /// Activates tab `idx` if valid and hides the welcome overlay.
+    /// Activates tab `idx` if valid and hides the welcome overlay, preserving each tab's
+    /// own `deep_search_cache` and `stego_spotlight`.
     pub fn select_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
-            if self.active_tab != Some(idx) {
+            let tab_changed = self.active_tab != Some(idx);
+            if tab_changed {
                 if let Some(prev_tab) = self.active_tab_mut() {
                     prev_tab.clear_live_align();
-                    prev_tab.clear_stego_spotlight();
                 }
                 self.tabs[idx].clear_live_align();
-                self.tabs[idx].clear_stego_spotlight();
             }
             self.active_tab = Some(idx);
             self.show_welcome_overlay = false;
+            self.sync_chunk_editor_modal_after_tab_change(tab_changed);
         }
     }
 
@@ -1497,9 +1744,11 @@ impl AppStore {
             .map(|c| c.id);
 
         if let Some(id) = found_id {
-            if let Some(tab) = self.active_tab_mut() {
-                tab.selected_chunk_id = Some(id);
-            }
+            let modal_tab = match tab_focus {
+                ExpertInspectorTab::Hex => ChunkEditorModalTab::Hex,
+                _ => ChunkEditorModalTab::Structured,
+            };
+            self.open_chunk_editor_modal(id, modal_tab);
             let tag = chunk_type.display_string();
             let msg = match self.prefs.lang {
                 Lang::Zh => format!("已切换至专家视图并定位到 {tag} 数据块"),
@@ -1542,9 +1791,11 @@ impl AppStore {
             .map(|c| c.chunk_type.display_string());
 
         if let Some(tag) = chunk_tag {
-            if let Some(tab) = self.active_tab_mut() {
-                tab.selected_chunk_id = Some(chunk_id);
-            }
+            let modal_tab = match tab_focus {
+                ExpertInspectorTab::Hex => ChunkEditorModalTab::Hex,
+                _ => ChunkEditorModalTab::Structured,
+            };
+            self.open_chunk_editor_modal(chunk_id, modal_tab);
             let msg = match self.prefs.lang {
                 Lang::Zh => format!("已定位到专家视图的 {tag} ({chunk_id})"),
                 Lang::En => format!("Selected {tag} ({chunk_id}) in Expert Lab"),
@@ -1637,14 +1888,15 @@ impl AppStore {
             target_tab.selected_chunk_id = Some(expected_new_id);
         }
 
-        if self.active_tab != Some(target_tab_idx) {
+        let switched_tab = self.active_tab != Some(target_tab_idx);
+        if switched_tab {
             if let Some(prev_tab) = self.active_tab_mut() {
                 prev_tab.clear_live_align();
-                prev_tab.clear_stego_spotlight();
             }
         }
         self.active_tab = Some(target_tab_idx);
         self.show_welcome_overlay = false;
+        self.sync_chunk_editor_modal_after_tab_change(switched_tab);
 
         let msg = match lang {
             Lang::Zh => format!("已将 [{code}] 跨标签套用到 {target_title}"),
@@ -1718,11 +1970,11 @@ impl AppStore {
         if switched_tab {
             if let Some(prev_tab) = self.active_tab_mut() {
                 prev_tab.clear_live_align();
-                prev_tab.clear_stego_spotlight();
             }
         }
         self.active_tab = Some(tab_idx);
         self.show_welcome_overlay = false;
+        self.sync_chunk_editor_modal_after_tab_change(switched_tab);
 
         let msg = if switched_tab {
             match lang {
@@ -2009,8 +2261,8 @@ mod tests {
         let mut store = AppStore::new();
         assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Blocks);
         assert!(store.prefs.drawer_open);
-        assert!(!store.prefs.expert_details_open);
-        assert_eq!(store.prefs.workspace_mode, WorkspaceMode::Easy);
+        assert!(store.prefs.expert_details_open);
+        assert_eq!(store.prefs.workspace_mode, WorkspaceMode::Expert);
 
         store.open_sample("studio_demo").unwrap();
         assert!(!store.show_welcome_overlay);
@@ -2052,6 +2304,14 @@ mod tests {
 
         // Expert details syncs workspace_mode + safety_mode and preserves FreeExperiment
         store.toggle_expert_details();
+        assert!(!store.prefs.expert_details_open);
+        assert_eq!(store.prefs.workspace_mode, WorkspaceMode::Easy);
+        assert_eq!(
+            store.active_tab().unwrap().safety_mode,
+            EditSafetyMode::Guided
+        );
+
+        store.toggle_expert_details();
         assert!(store.prefs.expert_details_open);
         assert_eq!(store.prefs.workspace_mode, WorkspaceMode::Expert);
         assert_eq!(
@@ -2080,16 +2340,22 @@ mod tests {
         assert!(!store.prefs.expert_details_open);
         assert!(store.mode_transition_seq > seq_repair);
 
-        // jump_to_chunk_in_expert & jump_to_chunk_id_in_expert reveal expert details and map rail tabs
+        // jump_to_chunk_in_expert & jump_to_chunk_id_in_expert reveal expert details, map rail tabs,
+        // and open the Dedicated Chunk Editor Modal
         store.set_drawer_open(false);
         store.jump_to_chunk_in_expert(ChunkType::GAMA, ExpertInspectorTab::Forensics);
         assert!(store.prefs.expert_details_open);
         assert_eq!(store.prefs.workspace_mode, WorkspaceMode::Expert);
         assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Forensics);
         assert!(store.prefs.drawer_open);
+        let gama_id = store.active_tab().unwrap().selected_chunk().unwrap().id;
         assert_eq!(
             store.active_tab().unwrap().selected_chunk().unwrap().chunk_type,
             ChunkType::GAMA
+        );
+        assert_eq!(
+            store.prefs.chunk_editor_modal.as_ref().map(|m| (m.chunk_id, m.tab)),
+            Some((gama_id, ChunkEditorModalTab::Structured))
         );
 
         let ihdr_id = store
@@ -2104,6 +2370,10 @@ mod tests {
         assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Blocks);
         assert!(store.prefs.drawer_open);
         assert_eq!(store.active_tab().unwrap().selected_chunk_id, Some(ihdr_id));
+        assert_eq!(
+            store.prefs.chunk_editor_modal.as_ref().map(|m| (m.chunk_id, m.tab)),
+            Some((ihdr_id, ChunkEditorModalTab::Hex))
+        );
 
         store.jump_to_chunk_id_in_expert(ihdr_id, ExpertInspectorTab::Diagnostics);
         assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Forensics);
@@ -2318,8 +2588,10 @@ mod tests {
             target: DeepSearchTarget::PixelRegion(lovely_png_core::PixelStegoLocation {
                 image_width: 256,
                 image_height: 256,
+                bit_depth: 8,
                 scan_order: lovely_png_core::forensics::ZstegScanOrder::Xy,
                 channel_masks: [1, 1, 1, 0],
+                channel_masks_high: [0; 4],
                 channel_order: [0, 1, 2, 3],
                 channel_count: 3,
                 msb_first: true,
@@ -2469,23 +2741,251 @@ mod tests {
         store.set_drawer_open(false);
         assert!(store.active_tab().unwrap().stego_spotlight.is_none());
 
-        // Switching tabs clears previous tab's stego_spotlight
+        // Switching tabs preserves each tab's own stego_spotlight (Bug #6 fix)
         store.open_rail_tab(ToolRailTab::Forensics);
         store
             .active_tab_mut()
             .unwrap()
             .set_stego_spotlight(make_pixel_spotlight(4));
         store.select_tab(tab1);
-        assert!(store.tabs[tab0].stego_spotlight.is_none());
+        assert_eq!(
+            store.tabs[tab0].stego_spotlight.as_ref().map(|s| s.finding_id),
+            Some(4)
+        );
         assert!(store.tabs[tab1].stego_spotlight.is_none());
 
-        // Opening a new document clears previous tab's stego_spotlight
+        // Opening a new document preserves the previous tab's stego_spotlight (Bug #6 fix)
         store
             .active_tab_mut()
             .unwrap()
             .set_stego_spotlight(make_pixel_spotlight(5));
         let _tab2 = store.open_sample("pixel_palette").unwrap();
+        assert_eq!(
+            store.tabs[tab1].stego_spotlight.as_ref().map(|s| s.finding_id),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn per_tab_deep_search_cache_and_spotlight_survive_open_extracted_png_and_tab_switches() {
+        let mut store = AppStore::new();
+        let tab0 = store.open_sample("forensics_lab").unwrap();
+        store.open_rail_tab(ToolRailTab::Forensics);
+
+        let report = lovely_png_core::run_deep_search(&store.tabs[tab0].doc, None);
+        let mut expanded = HashSet::new();
+        expanded.insert(42);
+        {
+            let t0 = &mut store.tabs[tab0];
+            t0.deep_search_cache = Some(DeepSearchTabCache {
+                doc_fingerprint: 0xDEAD_BEEF,
+                has_decoded_image: false,
+                report,
+                expanded_proof_ids: expanded,
+                stride_noise_expanded: true,
+            });
+            t0.set_stego_spotlight(make_pixel_spotlight(42));
+        }
+
+        // Open a carved/extracted PNG in a new tab -> switches active tab to tab1
+        let carved_bytes = sample_doc("pixel_palette").to_bytes();
+        let tab1 = store
+            .open_extracted_png("carved_hidden.png", &carved_bytes)
+            .expect("extracted PNG should open");
+        assert_eq!(store.active_tab, Some(tab1));
+        assert!(store.tabs[tab1].deep_search_cache.is_none());
         assert!(store.tabs[tab1].stego_spotlight.is_none());
+
+        // Switch back to original tab -> Deep Search cache, expanded proofs, and spotlight are 100% intact
+        store.select_tab(tab0);
+        let t0 = store.active_tab().unwrap();
+        let cache = t0
+            .deep_search_cache
+            .as_ref()
+            .expect("deep_search_cache must survive open_extracted_png + select_tab");
+        assert_eq!(cache.doc_fingerprint, 0xDEAD_BEEF);
+        assert!(cache.expanded_proof_ids.contains(&42));
+        assert!(cache.stride_noise_expanded);
+        assert_eq!(t0.stego_spotlight.as_ref().map(|s| s.finding_id), Some(42));
+
+        // Switching rail tab away from Forensics clears stego_spotlight WITHOUT clearing deep_search_cache
+        store.open_rail_tab(ToolRailTab::Blocks);
+        let t0_after_rail = store.active_tab().unwrap();
+        assert!(t0_after_rail.stego_spotlight.is_none());
+        assert!(
+            t0_after_rail.deep_search_cache.is_some(),
+            "deep_search_cache must persist when leaving Forensics rail tab"
+        );
+
+        // Mutating the tab invalidates deep_search_cache, custom_lsb_result, stego_spotlight,
+        // and prunes selected_chunk_ids against surviving chunks
+        let text_id = store.tabs[tab0].doc.first_chunk(ChunkType::TEXT).unwrap().id;
+        let ihdr_id = store.tabs[tab0].doc.first_chunk(ChunkType::IHDR).unwrap().id;
+        let tiny_img = RgbaImageBuffer {
+            width: 1,
+            height: 1,
+            pixels: vec![1, 2, 3, 255],
+        };
+        let lsb_res = lovely_png_core::forensics::extract_custom_lsb(
+            &tiny_img,
+            &store.tabs[tab0].custom_lsb_config,
+        );
+        {
+            let t0 = &mut store.tabs[tab0];
+            t0.custom_lsb_result = Some(lsb_res.clone());
+            t0.selected_chunk_ids.insert(ihdr_id);
+            t0.selected_chunk_ids.insert(text_id);
+            t0.set_stego_spotlight(make_pixel_spotlight(99));
+        }
+
+        let mut edited_doc = store.tabs[tab0].doc.clone();
+        edited_doc.remove_chunk(text_id).unwrap();
+        store.tabs[tab0].push_edit("Remove tEXt", edited_doc);
+        assert!(store.tabs[tab0].deep_search_cache.is_none());
+        assert!(store.tabs[tab0].custom_lsb_result.is_none());
+        assert!(store.tabs[tab0].stego_spotlight.is_none());
+        assert!(store.tabs[tab0].selected_chunk_ids.contains(&ihdr_id));
+        assert!(!store.tabs[tab0].selected_chunk_ids.contains(&text_id));
+
+        // Repopulate caches, then verify undo & redo also invalidate them
+        let report2 = lovely_png_core::run_deep_search(&store.tabs[tab0].doc, None);
+        store.tabs[tab0].deep_search_cache = Some(DeepSearchTabCache {
+            doc_fingerprint: 1,
+            has_decoded_image: false,
+            report: report2.clone(),
+            expanded_proof_ids: HashSet::new(),
+            stride_noise_expanded: false,
+        });
+        store.tabs[tab0].custom_lsb_result = Some(lsb_res.clone());
+        assert!(store.tabs[tab0].undo().is_some());
+        assert!(store.tabs[tab0].deep_search_cache.is_none());
+        assert!(store.tabs[tab0].custom_lsb_result.is_none());
+
+        store.tabs[tab0].deep_search_cache = Some(DeepSearchTabCache {
+            doc_fingerprint: 2,
+            has_decoded_image: false,
+            report: report2,
+            expanded_proof_ids: HashSet::new(),
+            stride_noise_expanded: false,
+        });
+        store.tabs[tab0].custom_lsb_result = Some(lsb_res);
+        assert!(store.tabs[tab0].redo().is_some());
+        assert!(store.tabs[tab0].deep_search_cache.is_none());
+        assert!(store.tabs[tab0].custom_lsb_result.is_none());
+    }
+
+    #[test]
+    fn tool_rail_three_group_ia_partitions_all_tabs() {
+        assert_eq!(
+            ToolRailTab::STRUCTURE_TABS,
+            &[ToolRailTab::Blocks, ToolRailTab::Privacy]
+        );
+        assert_eq!(
+            ToolRailTab::IMAGE_TABS,
+            &[ToolRailTab::Palette, ToolRailTab::Optimize]
+        );
+        assert_eq!(
+            ToolRailTab::ANALYSIS_TABS,
+            &[ToolRailTab::Forensics, ToolRailTab::Repair]
+        );
+        for &t in ToolRailTab::STRUCTURE_TABS {
+            assert_eq!(t.group(), ToolRailGroup::Structure);
+        }
+        for &t in ToolRailTab::IMAGE_TABS {
+            assert_eq!(t.group(), ToolRailGroup::Image);
+        }
+        for &t in ToolRailTab::ANALYSIS_TABS {
+            assert_eq!(t.group(), ToolRailGroup::Analysis);
+        }
+        let grouped_total = ToolRailTab::STRUCTURE_TABS.len()
+            + ToolRailTab::IMAGE_TABS.len()
+            + ToolRailTab::ANALYSIS_TABS.len();
+        assert_eq!(grouped_total, ToolRailTab::ALL.len());
+    }
+
+    #[test]
+    fn chunk_editor_and_scanline_modals_enforce_mutual_exclusion_and_navigation() {
+        let mut store = AppStore::new();
+        let tab0 = store.open_sample("studio_demo").unwrap();
+        let tab1 = store.open_sample("pixel_palette").unwrap();
+        store.select_tab(tab0);
+
+        let chunk0 = store.tabs[tab0].doc.chunks[0].id;
+        let chunk1 = store.tabs[tab0].doc.chunks[1].id;
+        let chunk2 = store.tabs[tab0].doc.chunks[2].id;
+
+        // Open chunk editor modal while settings & scanline modal are open -> enforces mutual exclusion
+        store.prefs.settings_open = true;
+        store.prefs.scanline_modal_open = true;
+        store.open_chunk_editor_modal(chunk0, ChunkEditorModalTab::Structured);
+        assert!(!store.prefs.settings_open);
+        assert!(!store.prefs.scanline_modal_open);
+        assert_eq!(store.active_tab().unwrap().selected_chunk_id, Some(chunk0));
+        assert_eq!(
+            store.prefs.chunk_editor_modal,
+            Some(ChunkEditorModalState {
+                chunk_id: chunk0,
+                tab: ChunkEditorModalTab::Structured,
+                hex_page_offset: 0,
+                hex_search_query: String::new(),
+            })
+        );
+
+        // open_chunk_hex_at resolves chunk_index & aligns 512-byte page offset
+        store.prefs.settings_open = true;
+        store.prefs.scanline_modal_open = true;
+        store.open_chunk_hex_at(1, 1040); // 1040 / 512 == 2 -> 1024
+        assert!(!store.prefs.settings_open);
+        assert!(!store.prefs.scanline_modal_open);
+        assert_eq!(store.active_tab().unwrap().selected_chunk_id, Some(chunk1));
+        assert_eq!(
+            store.prefs.chunk_editor_modal,
+            Some(ChunkEditorModalState {
+                chunk_id: chunk1,
+                tab: ChunkEditorModalTab::Hex,
+                hex_page_offset: 1024,
+                hex_search_query: String::new(),
+            })
+        );
+
+        // step_chunk_editor_modal advances chunk, keeps modal open, resets hex_page_offset = 0
+        store.step_chunk_editor_modal(1);
+        assert_eq!(store.active_tab().unwrap().selected_chunk_id, Some(chunk2));
+        assert_eq!(
+            store.prefs.chunk_editor_modal.as_ref().map(|m| (m.chunk_id, m.hex_page_offset, m.tab)),
+            Some((chunk2, 0, ChunkEditorModalTab::Hex))
+        );
+
+        // Stepping past index 0 clamps cleanly at chunk0
+        store.step_chunk_editor_modal(-99);
+        assert_eq!(store.active_tab().unwrap().selected_chunk_id, Some(chunk0));
+        assert_eq!(
+            store.prefs.chunk_editor_modal.as_ref().map(|m| m.chunk_id),
+            Some(chunk0)
+        );
+
+        // open_scanline_modal closes settings_open and chunk_editor_modal
+        store.prefs.settings_open = true;
+        store.open_scanline_modal();
+        assert!(!store.prefs.settings_open);
+        assert!(store.prefs.chunk_editor_modal.is_none());
+        assert!(store.prefs.scanline_modal_open);
+
+        store.close_scanline_modal();
+        assert!(!store.prefs.scanline_modal_open);
+
+        // Switching tabs closes chunk_editor_modal cleanly even when numeric ChunkId exists in new tab
+        store.open_chunk_editor_modal(chunk0, ChunkEditorModalTab::Structured);
+        assert!(store.prefs.chunk_editor_modal.is_some());
+        store.select_tab(tab1);
+        assert!(store.prefs.chunk_editor_modal.is_none());
+
+        // close_chunk_editor_modal closes modal directly
+        let t1_chunk0 = store.tabs[tab1].doc.chunks[0].id;
+        store.open_chunk_editor_modal(t1_chunk0, ChunkEditorModalTab::Hex);
+        assert!(store.prefs.chunk_editor_modal.is_some());
+        store.close_chunk_editor_modal();
+        assert!(store.prefs.chunk_editor_modal.is_none());
     }
 
     #[test]

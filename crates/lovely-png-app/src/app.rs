@@ -37,6 +37,7 @@ use crate::views::expert_mode::ExpertInspectorView;
 use crate::views::settings_modal::render_settings_modal;
 use crate::views::topbar::render_topbar;
 use crate::views::welcome::render_welcome_view;
+use crate::views::{ChunkEditorModalView, ScanlineModalView};
 
 /// Localized native window title matching the active UI language.
 pub fn localized_window_title(lang: Lang) -> &'static str {
@@ -151,6 +152,8 @@ pub struct LovelyPngApp {
     pub canvas: Entity<CanvasView>,
     pub easy_mode: Entity<EasyModeView>,
     pub expert_inspector: Entity<ExpertInspectorView>,
+    pub chunk_editor_modal: Entity<ChunkEditorModalView>,
+    pub scanline_modal: Entity<ScanlineModalView>,
     pub focus_handle: FocusHandle,
     pub(crate) logo_img: Arc<RenderImage>,
     pub sample_thumbs: Vec<(String, Arc<RenderImage>)>,
@@ -170,7 +173,8 @@ pub struct LovelyPngApp {
     last_show_welcome: bool,
     last_rail_tab: ToolRailTab,
     last_drawer_open: bool,
-    last_expert_details_open: bool,
+    last_chunk_editor_open: bool,
+    last_scanline_modal_open: bool,
 }
 
 impl LovelyPngApp {
@@ -188,7 +192,7 @@ impl LovelyPngApp {
                 s.prefs.lang = lang;
             }
             if let Some(mode) = options.mode {
-                s.set_expert_details_open(mode.is_expert());
+                s.set_workspace_mode(mode);
             }
 
             let lang = s.prefs.lang;
@@ -347,6 +351,8 @@ impl LovelyPngApp {
         let canvas = cx.new(|cx| CanvasView::new(store.clone(), window, cx));
         let easy_mode = cx.new(|cx| EasyModeView::new(store.clone(), window, cx));
         let expert_inspector = cx.new(|cx| ExpertInspectorView::new(store.clone(), window, cx));
+        let chunk_editor_modal = cx.new(|cx| ChunkEditorModalView::new(store.clone(), window, cx));
+        let scanline_modal = cx.new(|cx| ScanlineModalView::new(store.clone(), window, cx));
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
@@ -368,7 +374,8 @@ impl LovelyPngApp {
             initial_welcome,
             initial_rail_tab,
             initial_drawer_open,
-            initial_expert_details_open,
+            initial_chunk_editor_open,
+            initial_scanline_modal_open,
         ) = {
             let s = store.read(cx);
             (
@@ -379,7 +386,8 @@ impl LovelyPngApp {
                 s.show_welcome_overlay,
                 s.prefs.active_rail_tab,
                 s.prefs.drawer_open,
-                s.prefs.expert_details_open,
+                s.prefs.chunk_editor_modal.is_some(),
+                s.prefs.scanline_modal_open,
             )
         };
 
@@ -390,6 +398,8 @@ impl LovelyPngApp {
             canvas,
             easy_mode,
             expert_inspector,
+            chunk_editor_modal,
+            scanline_modal,
             focus_handle,
             logo_img,
             sample_thumbs,
@@ -409,7 +419,8 @@ impl LovelyPngApp {
             last_show_welcome: initial_welcome,
             last_rail_tab: initial_rail_tab,
             last_drawer_open: initial_drawer_open,
-            last_expert_details_open: initial_expert_details_open,
+            last_chunk_editor_open: initial_chunk_editor_open,
+            last_scanline_modal_open: initial_scanline_modal_open,
         };
 
         app.sync_toast_timer(&store, cx);
@@ -613,7 +624,12 @@ impl LovelyPngApp {
     pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle);
         self.store.update(cx, |s, cx| {
-            s.prefs.settings_open = !s.prefs.settings_open;
+            let next = !s.prefs.settings_open;
+            s.prefs.settings_open = next;
+            if next {
+                s.close_chunk_editor_modal();
+                s.close_scanline_modal();
+            }
             cx.notify();
         });
     }
@@ -902,15 +918,6 @@ impl LovelyPngApp {
         });
     }
 
-    /// Toggles progressive Expert Details (hex dump, byte offsets, CRC details, free experiment).
-    pub fn toggle_expert_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle);
-        self.store.update(cx, |s, cx| {
-            s.toggle_expert_details();
-            cx.notify();
-        });
-    }
-
     pub fn toggle_welcome_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle);
         self.store.update(cx, |s, cx| {
@@ -1181,10 +1188,10 @@ impl LovelyPngApp {
             self.store.update(cx, |s, cx| {
                 let msg = match lang {
                     Lang::Zh => format!(
-                        "检测到 {error_count} 处 PNG 规范错误，已拦截保存。请在「智能修复」或「深层取证」中修复，或切至「自由实验」强制导出。"
+                        "检测到 {error_count} 处 PNG 规范错误，已拦截保存。请在「智能修复」或「深度分析」中修复，或切至「自由实验」强制导出。"
                     ),
                     Lang::En => format!(
-                        "Save blocked: {error_count} PNG spec error(s). Fix them in Repair or Forensics, or switch to Free Experiment to export raw bytes."
+                        "Save blocked: {error_count} PNG spec error(s). Fix them in Smart Repair or Deep Analysis, or switch to Free Experiment to export raw bytes."
                     ),
                 };
                 s.prefs.show_toast(ToastLevel::Warning, msg);
@@ -1345,11 +1352,6 @@ impl LovelyPngApp {
                     cx.stop_propagation();
                     return;
                 }
-                "e" => {
-                    self.toggle_expert_details(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
                 "," => {
                     self.toggle_settings(window, cx);
                     cx.stop_propagation();
@@ -1361,12 +1363,12 @@ impl LovelyPngApp {
                     return;
                 }
                 "2" => {
-                    self.select_rail_tab(ToolRailTab::Palette, window, cx);
+                    self.select_rail_tab(ToolRailTab::Privacy, window, cx);
                     cx.stop_propagation();
                     return;
                 }
                 "3" => {
-                    self.select_rail_tab(ToolRailTab::Repair, window, cx);
+                    self.select_rail_tab(ToolRailTab::Palette, window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -1376,12 +1378,12 @@ impl LovelyPngApp {
                     return;
                 }
                 "5" => {
-                    self.select_rail_tab(ToolRailTab::Privacy, window, cx);
+                    self.select_rail_tab(ToolRailTab::Forensics, window, cx);
                     cx.stop_propagation();
                     return;
                 }
                 "6" => {
-                    self.select_rail_tab(ToolRailTab::Forensics, window, cx);
+                    self.select_rail_tab(ToolRailTab::Repair, window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -1393,7 +1395,11 @@ impl LovelyPngApp {
             match key {
                 "space" if !ev.is_held && !is_any_text_input_focused(window) => {
                     let toggled = self.store.update(cx, |s, cx| {
-                        if s.prefs.settings_open || s.show_welcome_overlay {
+                        if s.prefs.settings_open
+                            || s.prefs.chunk_editor_modal.is_some()
+                            || s.prefs.scanline_modal_open
+                            || s.show_welcome_overlay
+                        {
                             return false;
                         }
                         if let Some(tab) = s.active_tab_mut() {
@@ -1409,16 +1415,27 @@ impl LovelyPngApp {
                     }
                 }
                 "escape" => {
-                    let settings_closed = self.store.update(cx, |s, cx| {
+                    let modal_closed = self.store.update(cx, |s, cx| {
                         if s.prefs.settings_open {
                             s.prefs.settings_open = false;
+                            cx.notify();
+                            true
+                        } else if s.prefs.chunk_editor_modal.is_some() {
+                            s.close_chunk_editor_modal();
+                            if let Some(tab) = s.active_tab_mut() {
+                                tab.clear_hover_preview();
+                            }
+                            cx.notify();
+                            true
+                        } else if s.prefs.scanline_modal_open {
+                            s.close_scanline_modal();
                             cx.notify();
                             true
                         } else {
                             false
                         }
                     });
-                    if settings_closed {
+                    if modal_closed {
                         window.focus(&self.focus_handle);
                         cx.stop_propagation();
                         return;
@@ -1443,9 +1460,9 @@ impl LovelyPngApp {
         }
     }
 
-    /// Renders the 56px far-left Calm Icon Rail with 6 top tool buttons, optional rose/amber
-    /// health dots, subtle 3px active left accent bar, and 3 bottom global controls
-    /// (`Code`, `Home`, and `Settings`).
+    /// Renders the 56px far-left Calm Icon Rail organized into 3 semantic groups
+    /// (`结构` / `图像` / `检测`), optional rose/amber health dots, subtle 3px active left
+    /// accent bar, and 2 bottom global controls (`Home` and `Settings`).
     #[allow(clippy::too_many_arguments)]
     fn render_icon_rail(
         &self,
@@ -1453,7 +1470,6 @@ impl LovelyPngApp {
         lang: Lang,
         active_rail_tab: ToolRailTab,
         drawer_open: bool,
-        expert_details_open: bool,
         welcome_visible: bool,
         settings_open: bool,
         has_update_badge: bool,
@@ -1461,246 +1477,152 @@ impl LovelyPngApp {
         active_health: TabHealthStatus,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let rail_items = [
-            (
-                ToolRailTab::Blocks,
-                IconName::Layers,
-                "积木与结构",
-                "Blocks & Chunks",
-                "Ctrl+1",
-                None,
-            ),
-            (
-                ToolRailTab::Palette,
-                IconName::Palette,
-                "色彩与调色板",
-                "Color & Palette",
-                "Ctrl+2",
-                None,
-            ),
-            (
-                ToolRailTab::Repair,
-                IconName::Wrench,
-                "智能修复",
-                "Smart Repair",
-                "Ctrl+3",
-                (has_tabs && active_health.is_damaged).then_some(theme.danger),
-            ),
-            (
-                ToolRailTab::Optimize,
-                IconName::Sparkles,
-                "无损瘦身",
-                "Lossless Optimize",
-                "Ctrl+4",
-                None,
-            ),
-            (
-                ToolRailTab::Privacy,
-                IconName::Shield,
-                "隐私与 AI",
-                "Privacy & AI",
-                "Ctrl+5",
-                (has_tabs && active_health.has_privacy).then_some(theme.warning),
-            ),
-            (
-                ToolRailTab::Forensics,
-                IconName::Scan,
-                "深层取证",
-                "Deep Forensics",
-                "Ctrl+6",
-                None,
-            ),
+        let rail_groups: &[(&str, &str, &[ToolRailTab])] = &[
+            ("结构", "STR", ToolRailTab::STRUCTURE_TABS),
+            ("图像", "IMG", ToolRailTab::IMAGE_TABS),
+            ("检测", "LAB", ToolRailTab::ANALYSIS_TABS),
         ];
 
         let mut top_group = div()
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(2.0))
             .w_full();
 
-        for (idx, (tab, icon_name, label_zh, label_en, shortcut, badge_dot)) in
-            rail_items.into_iter().enumerate()
-        {
-            let is_active = !welcome_visible && has_tabs && drawer_open && active_rail_tab == tab;
-            let group_name: SharedString = format!("rail-btn-grp-{idx}").into();
-            let tip_text: SharedString = tr(lang, label_zh, label_en).into();
-            let tip_theme = *theme;
+        let mut btn_idx = 0usize;
+        for (group_idx, &(group_zh, group_en, tabs)) in rail_groups.iter().enumerate() {
+            if group_idx > 0 {
+                top_group =
+                    top_group.child(div().w(px(24.0)).h(px(1.0)).bg(theme.border).my(px(4.0)));
+            }
 
-            let bg = if is_active {
-                theme.accent_soft
-            } else {
-                theme.card_bg.opacity(0.0)
-            };
-            let border = if is_active {
-                theme.accent_border
-            } else {
-                theme.card_bg.opacity(0.0)
-            };
-            let icon_color = if is_active {
-                theme.accent
-            } else {
-                theme.text_secondary
-            };
-            let hover_bg = if is_active {
-                theme.accent_soft
-            } else {
-                theme.surface_hover
-            };
-            let hover_icon_color = if is_active {
-                theme.accent
-            } else {
-                theme.text_primary
-            };
-
-            let btn = div()
-                .id(("rail-tab-btn", idx))
-                .group(group_name.clone())
-                .relative()
+            let mut section = div()
                 .flex()
+                .flex_col()
                 .items_center()
-                .justify_center()
-                .size(px(40.0))
-                .rounded(px(10.0))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .tooltip(move |_window, cx| {
-                    build_studio_tooltip(tip_text.clone(), Some(shortcut), &tip_theme, cx)
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_rail_tab(tab, window, cx);
-                }))
-                .child(
-                    icon(icon_name, 18.0, icon_color)
-                        .group_hover(group_name, move |s| s.text_color(hover_icon_color)),
-                )
-                .when_some(badge_dot, |el, dot_color| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top(px(6.0))
-                            .right(px(6.0))
-                            .size(px(7.0))
-                            .rounded(px(RADIUS_PILL))
-                            .bg(dot_color)
-                            .border_1()
-                            .border_color(theme.card_bg),
-                    )
-                });
-
-            let row = div()
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
+                .gap(px(4.0))
                 .w_full()
-                .when(is_active, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .w(px(3.0))
-                            .h(px(22.0))
-                            .rounded_r(px(3.0))
-                            .bg(theme.accent),
-                    )
-                })
-                .child(btn);
-
-            top_group = top_group.child(row);
-        }
-
-        // Bottom Global Controls: Progressive Expert Details (`Code`) & Welcome Sample Gallery (`Home`)
-        let tip_theme = *theme;
-
-        let expert_group: SharedString = "rail-expert-grp".into();
-        let expert_bg = if expert_details_open {
-            theme.accent_soft
-        } else {
-            theme.card_bg.opacity(0.0)
-        };
-        let expert_border = if expert_details_open {
-            theme.accent_border
-        } else {
-            theme.card_bg.opacity(0.0)
-        };
-        let expert_icon_col = if expert_details_open {
-            theme.accent
-        } else {
-            theme.text_secondary
-        };
-        let expert_hover_bg = if expert_details_open {
-            theme.accent_soft
-        } else {
-            theme.surface_hover
-        };
-        let expert_hover_icon = if expert_details_open {
-            theme.accent
-        } else {
-            theme.text_primary
-        };
-        let expert_tip: SharedString = tr(
-            lang,
-            if expert_details_open {
-                "专家底层详情：已开启"
-            } else {
-                "开启专家底层详情"
-            },
-            if expert_details_open {
-                "Expert Details: On"
-            } else {
-                "Toggle Expert Details"
-            },
-        )
-        .into();
-
-        let expert_row = div()
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w_full()
-            .when(expert_details_open, |el| {
-                el.child(
+                .child(
                     div()
-                        .absolute()
-                        .left_0()
-                        .w(px(3.0))
-                        .h(px(20.0))
-                        .rounded_r(px(3.0))
-                        .bg(theme.accent),
-                )
-            })
-            .child(
-                div()
-                    .id("rail-btn-expert")
-                    .group(expert_group.clone())
+                        .font(ui_font_semibold())
+                        .text_size(px(9.0))
+                        .line_height(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(tr(lang, group_zh, group_en)),
+                );
+
+            for &tab in tabs {
+                let (icon_name, label_zh, label_en, shortcut) = rail_tab_meta(tab);
+                let badge_dot = match tab {
+                    ToolRailTab::Privacy if has_tabs && active_health.has_privacy => {
+                        Some(theme.warning)
+                    }
+                    ToolRailTab::Repair if has_tabs && active_health.is_damaged => {
+                        Some(theme.danger)
+                    }
+                    _ => None,
+                };
+                let idx = btn_idx;
+                btn_idx += 1;
+
+                let is_active =
+                    !welcome_visible && has_tabs && drawer_open && active_rail_tab == tab;
+                let group_name: SharedString = format!("rail-btn-grp-{idx}").into();
+                let tip_text: SharedString = tr(lang, label_zh, label_en).into();
+                let tip_theme = *theme;
+
+                let bg = if is_active {
+                    theme.accent_soft
+                } else {
+                    theme.card_bg.opacity(0.0)
+                };
+                let border = if is_active {
+                    theme.accent_border
+                } else {
+                    theme.card_bg.opacity(0.0)
+                };
+                let icon_color = if is_active {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                };
+                let hover_bg = if is_active {
+                    theme.accent_soft
+                } else {
+                    theme.surface_hover
+                };
+                let hover_icon_color = if is_active {
+                    theme.accent
+                } else {
+                    theme.text_primary
+                };
+
+                let btn = div()
+                    .id(("rail-tab-btn", idx))
+                    .group(group_name.clone())
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_center()
                     .size(px(40.0))
                     .rounded(px(10.0))
-                    .bg(expert_bg)
+                    .bg(bg)
                     .border_1()
-                    .border_color(expert_border)
+                    .border_color(border)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(expert_hover_bg))
+                    .hover(move |s| s.bg(hover_bg))
                     .tooltip(move |_window, cx| {
-                        build_studio_tooltip(expert_tip.clone(), Some("Ctrl+E"), &tip_theme, cx)
+                        build_studio_tooltip(tip_text.clone(), Some(shortcut), &tip_theme, cx)
                     })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_expert_details(window, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_rail_tab(tab, window, cx);
                     }))
                     .child(
-                        icon(IconName::Code, 18.0, expert_icon_col).group_hover(
-                            expert_group,
-                            move |s| s.text_color(expert_hover_icon),
-                        ),
-                    ),
-            );
+                        icon(icon_name, 18.0, icon_color)
+                            .group_hover(group_name, move |s| s.text_color(hover_icon_color)),
+                    )
+                    .when_some(badge_dot, |el, dot_color| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(6.0))
+                                .right(px(6.0))
+                                .size(px(7.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(dot_color)
+                                .border_1()
+                                .border_color(theme.card_bg),
+                        )
+                    });
+
+                let row = div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w_full()
+                    .when(is_active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .w(px(3.0))
+                                .h(px(22.0))
+                                .rounded_r(px(3.0))
+                                .bg(theme.accent),
+                        )
+                    })
+                    .child(btn);
+
+                section = section.child(row);
+            }
+
+            top_group = top_group.child(section);
+        }
+
+        // Bottom Global Controls: Home (`主页`) & Settings (`设置`, Ctrl+,)
+        let tip_theme = *theme;
 
         let home_group: SharedString = "rail-home-grp".into();
         let home_bg = if welcome_visible {
@@ -1728,7 +1650,7 @@ impl LovelyPngApp {
         } else {
             theme.text_primary
         };
-        let home_tip: SharedString = tr(lang, "示例画廊", "Sample Gallery").into();
+        let home_tip: SharedString = tr(lang, "主页", "Home").into();
 
         let home_row = div()
             .relative()
@@ -1799,7 +1721,7 @@ impl LovelyPngApp {
         } else {
             theme.text_primary
         };
-        let settings_tip: SharedString = tr(lang, "设置与更新", "Settings & Updates").into();
+        let settings_tip: SharedString = tr(lang, "设置", "Settings").into();
 
         let settings_row = div()
             .relative()
@@ -1867,7 +1789,6 @@ impl LovelyPngApp {
             .gap(px(6.0))
             .w_full()
             .child(div().w(px(24.0)).h(px(1.0)).bg(theme.border).mb(px(4.0)))
-            .child(expert_row)
             .child(home_row)
             .child(settings_row);
 
@@ -1879,13 +1800,24 @@ impl LovelyPngApp {
             .bg(theme.card_bg)
             .border_r_1()
             .border_color(theme.border)
-            .py(px(10.0))
+            .py(px(8.0))
             .flex()
             .flex_col()
             .items_center()
             .child(top_group)
             .child(div().flex_1())
             .child(bottom_group)
+    }
+}
+
+fn rail_tab_meta(tab: ToolRailTab) -> (IconName, &'static str, &'static str, &'static str) {
+    match tab {
+        ToolRailTab::Blocks => (IconName::Layers, "块管理", "Chunks", "Ctrl+1"),
+        ToolRailTab::Privacy => (IconName::Shield, "元数据与隐私", "Metadata", "Ctrl+2"),
+        ToolRailTab::Palette => (IconName::Palette, "色彩与调色板", "Palette", "Ctrl+3"),
+        ToolRailTab::Optimize => (IconName::Sparkles, "优化与动图", "Optimize & APNG", "Ctrl+4"),
+        ToolRailTab::Forensics => (IconName::Scan, "深度分析", "Deep Analysis", "Ctrl+5"),
+        ToolRailTab::Repair => (IconName::Wrench, "智能修复", "Smart Repair", "Ctrl+6"),
     }
 }
 
@@ -1913,8 +1845,9 @@ impl Render for LovelyPngApp {
             mode,
             active_rail_tab,
             drawer_open,
-            expert_details_open,
             settings_open,
+            chunk_editor_open,
+            scanline_modal_open,
             has_update_badge,
             has_tabs,
             active_tab_id,
@@ -1929,8 +1862,9 @@ impl Render for LovelyPngApp {
                 store.prefs.workspace_mode,
                 store.prefs.active_rail_tab,
                 store.prefs.drawer_open,
-                store.prefs.expert_details_open,
                 store.prefs.settings_open,
+                store.prefs.chunk_editor_modal.is_some(),
+                store.prefs.scanline_modal_open,
                 store.prefs.update_state.has_actionable_update(),
                 !store.tabs.is_empty(),
                 store.active_tab().map(|t| t.id),
@@ -1941,22 +1875,25 @@ impl Render for LovelyPngApp {
         };
 
         // Prevent dangling focus on an unmounted `BentoTextInput` whenever the active panel,
-        // drawer visibility, expert details, tab, or welcome gallery changes.
+        // drawer visibility, modal state, tab, or welcome gallery changes.
+        let modal_closed = (self.last_chunk_editor_open && !chunk_editor_open)
+            || (self.last_scanline_modal_open && !scanline_modal_open);
         if mode != self.last_workspace_mode
             || active_tab_id != self.last_active_tab_id
             || show_welcome != self.last_show_welcome
             || active_rail_tab != self.last_rail_tab
             || drawer_open != self.last_drawer_open
-            || expert_details_open != self.last_expert_details_open
+            || modal_closed
         {
             self.last_workspace_mode = mode;
             self.last_active_tab_id = active_tab_id;
             self.last_show_welcome = show_welcome;
             self.last_rail_tab = active_rail_tab;
             self.last_drawer_open = drawer_open;
-            self.last_expert_details_open = expert_details_open;
             window.focus(&self.focus_handle);
         }
+        self.last_chunk_editor_open = chunk_editor_open;
+        self.last_scanline_modal_open = scanline_modal_open;
 
         let welcome_visible = show_welcome || !has_tabs;
         let active_health = active_tab_id
@@ -1976,7 +1913,6 @@ impl Render for LovelyPngApp {
             lang,
             active_rail_tab,
             drawer_open,
-            expert_details_open,
             welcome_visible,
             settings_open,
             has_update_badge,
@@ -2138,9 +2074,15 @@ impl Render for LovelyPngApp {
                         ),
                 )
             })
-            // Native V2 Settings (`设置`) centered modal overlay
+            // Native V2 Settings (`设置`), Chunk Editor, and Scanline Workbench modal overlays
             .when(settings_open, |root| {
                 root.child(render_settings_modal(self, window, cx))
+            })
+            .when(chunk_editor_open, |root| {
+                root.child(self.chunk_editor_modal.clone())
+            })
+            .when(scanline_modal_open, |root| {
+                root.child(self.scanline_modal.clone())
             })
             // Floating Toast Overlay (top-right below titlebar, collision-free with canvas bottom pill)
             .when_some(toast, |root, toast_msg| {

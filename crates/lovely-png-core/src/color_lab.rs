@@ -2,7 +2,9 @@ use crate::optimize::{
     build_chunk, filter_scanlines_adaptive, refresh_chunk_crc, unfilter_scanlines, zlib_compress,
     zlib_decompress,
 };
-use crate::types::{ChunkType, ColorType, CoreError, IhdrInfo, PngDocument, RgbaImageBuffer};
+use crate::types::{
+    ChrmInfo, ChunkType, ColorType, CoreError, IhdrInfo, PngDocument, RgbaImageBuffer,
+};
 use serde::{Deserialize, Serialize};
 
 const ADAM7_X_START: [u32; 7] = [0, 4, 0, 2, 0, 1, 0];
@@ -654,6 +656,131 @@ pub fn remove_bkgd(doc: &mut PngDocument) -> bool {
     remove_chunks_of_type(doc, ChunkType::BKGD)
 }
 
+/// Sets or inserts a raw native-depth `bKGD` chunk (2-byte Grayscale or 6-byte RGB/RGBA
+/// big-endian 16-bit sample values) in spec-legal pre-`IDAT` position.
+///
+/// - For `Grayscale` / `GrayscaleAlpha`: expects `values.len() == 1` (writes 2 bytes).
+/// - For `Rgb` / `Rgba`: expects `values.len() == 3` (writes 6 bytes).
+pub fn set_bkgd_raw16(doc: &PngDocument, values: &[u16]) -> Result<PngDocument, CoreError> {
+    let ihdr_chunk = doc
+        .first_chunk(ChunkType::IHDR)
+        .ok_or(CoreError::MissingIhdr)?;
+    let ihdr = IhdrInfo::from_bytes(&ihdr_chunk.data)?;
+
+    let expected_len = match ihdr.color_type {
+        ColorType::Grayscale | ColorType::GrayscaleAlpha => 1usize,
+        ColorType::Rgb | ColorType::Rgba => 3usize,
+        ColorType::Indexed => {
+            return Err(CoreError::InvalidChunkData(
+                "set_bkgd_raw16 supports Grayscale/GrayscaleAlpha (1 value) or RGB/RGBA (3 values), not Indexed PNGs".to_string(),
+            ));
+        }
+    };
+
+    if values.len() != expected_len {
+        return Err(CoreError::InvalidChunkData(format!(
+            "bKGD for {:?} requires {} u16 sample value(s), got {}",
+            ihdr.color_type,
+            expected_len,
+            values.len()
+        )));
+    }
+
+    if ihdr.color_type.is_valid_bit_depth(ihdr.bit_depth) && ihdr.bit_depth < 16 {
+        let max_val = ((1u32 << ihdr.bit_depth) - 1) as u16;
+        if let Some(&oob) = values.iter().find(|&&v| v > max_val) {
+            return Err(CoreError::InvalidChunkData(format!(
+                "bKGD sample value {oob} exceeds max {max_val} for {}-bit PNG",
+                ihdr.bit_depth
+            )));
+        }
+    }
+
+    let mut data = Vec::with_capacity(expected_len * 2);
+    for &v in values {
+        data.extend_from_slice(&v.to_be_bytes());
+    }
+
+    let mut out = doc.clone();
+    let pos = post_plte_pre_idat_insertion_index(&out);
+    upsert_chunk_at(&mut out, ChunkType::BKGD, data, pos);
+    Ok(out)
+}
+
+/// Sets or inserts a raw native-depth `tRNS` chunk (2-byte Grayscale or 6-byte RGB
+/// big-endian 16-bit sample values) in spec-legal pre-`IDAT` position.
+///
+/// - For `Grayscale`: expects `values.len() == 1` (writes 2 bytes).
+/// - For `Rgb`: expects `values.len() == 3` (writes 6 bytes).
+pub fn set_trns_raw16(doc: &PngDocument, values: &[u16]) -> Result<PngDocument, CoreError> {
+    let ihdr_chunk = doc
+        .first_chunk(ChunkType::IHDR)
+        .ok_or(CoreError::MissingIhdr)?;
+    let ihdr = IhdrInfo::from_bytes(&ihdr_chunk.data)?;
+
+    let expected_len = match ihdr.color_type {
+        ColorType::Grayscale => 1usize,
+        ColorType::Rgb => 3usize,
+        ColorType::GrayscaleAlpha | ColorType::Rgba => {
+            return Err(CoreError::InvalidChunkData(
+                "tRNS is forbidden for PNG color types that already include an alpha channel"
+                    .to_string(),
+            ));
+        }
+        ColorType::Indexed => {
+            return Err(CoreError::InvalidChunkData(
+                "set_trns_raw16 supports Grayscale (1 value / 2 bytes) or RGB (3 values / 6 bytes), not Indexed PNGs".to_string(),
+            ));
+        }
+    };
+
+    if values.len() != expected_len {
+        return Err(CoreError::InvalidChunkData(format!(
+            "tRNS for {:?} requires {} u16 sample value(s), got {}",
+            ihdr.color_type,
+            expected_len,
+            values.len()
+        )));
+    }
+
+    if ihdr.color_type.is_valid_bit_depth(ihdr.bit_depth) && ihdr.bit_depth < 16 {
+        let max_val = ((1u32 << ihdr.bit_depth) - 1) as u16;
+        if let Some(&oob) = values.iter().find(|&&v| v > max_val) {
+            return Err(CoreError::InvalidChunkData(format!(
+                "tRNS sample value {oob} exceeds max {max_val} for {}-bit PNG",
+                ihdr.bit_depth
+            )));
+        }
+    }
+
+    let mut data = Vec::with_capacity(expected_len * 2);
+    for &v in values {
+        data.extend_from_slice(&v.to_be_bytes());
+    }
+
+    let mut out = doc.clone();
+    let pos = post_plte_pre_idat_insertion_index(&out);
+    upsert_chunk_at(&mut out, ChunkType::TRNS, data, pos);
+    Ok(out)
+}
+
+/// Reads a structured `ChrmInfo` from the document's `cHRM` chunk, if present and valid (32 bytes).
+pub fn read_chrm(doc: &PngDocument) -> Option<ChrmInfo> {
+    let chunk = doc.first_chunk(ChunkType::CHRM)?;
+    ChrmInfo::from_bytes(&chunk.data).ok()
+}
+
+/// Sets or inserts a 32-byte `cHRM` chunk in spec-legal pre-`PLTE`/pre-`IDAT` position.
+pub fn set_chrm(doc: &mut PngDocument, chrm: ChrmInfo) {
+    let pos = pre_plte_insertion_index(doc);
+    upsert_chunk_at(doc, ChunkType::CHRM, chrm.to_bytes(), pos);
+}
+
+/// Removes any `cHRM` chunk from the document. Returns `true` if removed.
+pub fn remove_chrm(doc: &mut PngDocument) -> bool {
+    remove_chunks_of_type(doc, ChunkType::CHRM)
+}
+
 /// Sets or inserts a `pHYs` chunk from DPI values (converted to pixels-per-meter, unit = `1`).
 pub fn set_phys_dpi(doc: &mut PngDocument, dpi_x: f32, dpi_y: f32) {
     let ppu_x = (dpi_x.max(1.0) / 0.0254).round() as u32;
@@ -935,5 +1062,116 @@ mod tests {
         assert!(validate_document(&apng)
             .iter()
             .all(|i| i.severity != ValidationSeverity::Error));
+    }
+
+    #[test]
+    fn raw16_bkgd_trns_and_chrm_helpers_work_across_16bit_color_types() {
+        // 1. 16-bit Grayscale PNG: set_bkgd_raw16 (2 bytes) & set_trns_raw16 (2 bytes)
+        let mut g16_doc = PngDocument::new_empty();
+        let g16_ihdr = IhdrInfo {
+            width: 2,
+            height: 1,
+            bit_depth: 16,
+            color_type: ColorType::Grayscale,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        let c = build_chunk(&mut g16_doc, ChunkType::IHDR, g16_ihdr.to_bytes().to_vec());
+        g16_doc.chunks.push(c);
+        // Pixel 0 = 0x1234, Pixel 1 = 0x1235 (same high byte, different low byte!)
+        let c = build_chunk(
+            &mut g16_doc,
+            ChunkType::IDAT,
+            zlib_compress(&[0, 0x12, 0x34, 0x12, 0x35], 6).unwrap(),
+        );
+        g16_doc.chunks.push(c);
+        let c = build_chunk(&mut g16_doc, ChunkType::IEND, Vec::new());
+        g16_doc.chunks.push(c);
+
+        let g16_with_bkgd = set_bkgd_raw16(&g16_doc, &[0xABCD]).unwrap();
+        assert_eq!(
+            g16_with_bkgd.first_chunk(ChunkType::BKGD).unwrap().data,
+            vec![0xAB, 0xCD]
+        );
+        let g16_with_both = set_trns_raw16(&g16_with_bkgd, &[0x1234]).unwrap();
+        assert_eq!(
+            g16_with_both.first_chunk(ChunkType::TRNS).unwrap().data,
+            vec![0x12, 0x34]
+        );
+        assert!(validate_document(&g16_with_both)
+            .iter()
+            .all(|i| i.severity != ValidationSeverity::Error));
+        // Only exact 16-bit match 0x1234 becomes transparent; 0x1235 stays opaque!
+        let dec_g16 = decode_document(&g16_with_both, &PreviewOptions::default()).unwrap();
+        assert_eq!(dec_g16.image.get_pixel(0, 0), Some([0x12, 0x12, 0x12, 0]));
+        assert_eq!(dec_g16.image.get_pixel(1, 0), Some([0x12, 0x12, 0x12, 255]));
+        // Wrong value count rejected
+        assert!(set_bkgd_raw16(&g16_doc, &[1, 2, 3]).is_err());
+        assert!(set_trns_raw16(&g16_doc, &[1, 2, 3]).is_err());
+
+        // 2. 16-bit RGB PNG: set_bkgd_raw16 (6 bytes) & set_trns_raw16 (6 bytes)
+        let mut rgb16_doc = PngDocument::new_empty();
+        let rgb16_ihdr = IhdrInfo {
+            width: 2,
+            height: 1,
+            bit_depth: 16,
+            color_type: ColorType::Rgb,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        let c = build_chunk(
+            &mut rgb16_doc,
+            ChunkType::IHDR,
+            rgb16_ihdr.to_bytes().to_vec(),
+        );
+        rgb16_doc.chunks.push(c);
+        let c = build_chunk(
+            &mut rgb16_doc,
+            ChunkType::IDAT,
+            zlib_compress(
+                &[
+                    0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, // pixel 0
+                    0x11, 0x22, 0x33, 0x44, 0x55, 0x67, // pixel 1 (differs by 1 in low byte!)
+                ],
+                6,
+            )
+            .unwrap(),
+        );
+        rgb16_doc.chunks.push(c);
+        let c = build_chunk(&mut rgb16_doc, ChunkType::IEND, Vec::new());
+        rgb16_doc.chunks.push(c);
+
+        let rgb16_doc = set_bkgd_raw16(&rgb16_doc, &[0x1020, 0x3040, 0x5060]).unwrap();
+        assert_eq!(
+            rgb16_doc.first_chunk(ChunkType::BKGD).unwrap().data,
+            vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60]
+        );
+        let mut rgb16_doc = set_trns_raw16(&rgb16_doc, &[0x1122, 0x3344, 0x5566]).unwrap();
+        assert_eq!(
+            rgb16_doc.first_chunk(ChunkType::TRNS).unwrap().data,
+            vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+        );
+        let dec_rgb16 = decode_document(&rgb16_doc, &PreviewOptions::default()).unwrap();
+        assert_eq!(dec_rgb16.image.get_pixel(0, 0), Some([0x11, 0x33, 0x55, 0]));
+        assert_eq!(
+            dec_rgb16.image.get_pixel(1, 0),
+            Some([0x11, 0x33, 0x55, 255])
+        );
+
+        // 3. cHRM helpers
+        let srgb = ChrmInfo::srgb_default();
+        set_chrm(&mut rgb16_doc, srgb);
+        assert_eq!(read_chrm(&rgb16_doc), Some(srgb));
+        assert!(validate_document(&rgb16_doc)
+            .iter()
+            .all(|i| i.severity != ValidationSeverity::Error));
+        assert!(remove_chrm(&mut rgb16_doc));
+        assert_eq!(read_chrm(&rgb16_doc), None);
+
+        // 4. Reject tRNS on RGBA PNG
+        let rgba_doc = generate_sample_png("studio_demo").unwrap();
+        assert!(set_trns_raw16(&rgba_doc, &[0, 0, 0]).is_err());
     }
 }

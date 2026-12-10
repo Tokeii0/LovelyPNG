@@ -628,7 +628,7 @@ fn reconstruct_png_from_raw_scanlines(
     }
 
     // 2. Fallback: solve_dimensions_from_idat-style divisor + filter-byte check!
-    if raw[0] > 4 || raw.len() < 16 {
+    if raw[0] > 4 || raw.len() < 8 {
         return None;
     }
 
@@ -641,11 +641,24 @@ fn reconstruct_png_from_raw_scanlines(
         }
     }
     for m in [
+        // 8-bit standard modes
         (ColorType::Rgb, 8u8),
         (ColorType::Rgba, 8u8),
         (ColorType::Grayscale, 8u8),
         (ColorType::GrayscaleAlpha, 8u8),
         (ColorType::Indexed, 8u8),
+        // 16-bit modes
+        (ColorType::Rgb, 16u8),
+        (ColorType::Rgba, 16u8),
+        (ColorType::Grayscale, 16u8),
+        (ColorType::GrayscaleAlpha, 16u8),
+        // Sub-8-bit (1, 2, 4-bit) grayscale & indexed modes
+        (ColorType::Grayscale, 4u8),
+        (ColorType::Grayscale, 2u8),
+        (ColorType::Grayscale, 1u8),
+        (ColorType::Indexed, 4u8),
+        (ColorType::Indexed, 2u8),
+        (ColorType::Indexed, 1u8),
     ] {
         if m.0 == ColorType::Indexed && !has_plte {
             continue;
@@ -656,61 +669,100 @@ fn reconstruct_png_from_raw_scanlines(
     }
 
     let total_len = raw.len();
-    let max_h = MAX_CANDIDATE_DIM.min(total_len as u32);
+    let max_h = MAX_CANDIDATE_DIM.min(total_len as u32) as usize;
+
+    // Precompute valid (height, stride) divisors once (filter bytes are independent of color_type/bit_depth).
+    let mut valid_layouts: Vec<(u32, usize)> = Vec::new();
+    let mut d = 1usize;
+    while d.saturating_mul(d) <= total_len {
+        if total_len.is_multiple_of(d) {
+            for h_u in [d, total_len / d] {
+                if (2..=max_h).contains(&h_u) {
+                    let stride = total_len / h_u;
+                    if stride >= 2 && all_valid_filter_rows(raw, stride, h_u) {
+                        valid_layouts.push((h_u as u32, stride));
+                    }
+                }
+            }
+        }
+        d += 1;
+    }
+    valid_layouts.sort_unstable();
+    valid_layouts.dedup();
+
+    if valid_layouts.is_empty() {
+        return None;
+    }
+
     let mut best: Option<(f32, IhdrInfo)> = None;
 
     for &(ct, bd) in &modes {
         let bpp_bits = ct.channels() * (bd as usize);
-        if bpp_bits < 8 || !bpp_bits.is_multiple_of(8) {
+        if bpp_bits == 0 {
             continue;
         }
-        let bpp_bytes = bpp_bits / 8;
 
-        for h in 2..=max_h {
-            let h_u = h as usize;
-            if !total_len.is_multiple_of(h_u) {
-                continue;
-            }
-            let stride = total_len / h_u;
-            if stride < 2 {
-                continue;
-            }
+        for &(h, stride) in &valid_layouts {
             let row_payload = stride - 1;
-            if !row_payload.is_multiple_of(bpp_bytes) {
-                continue;
-            }
-            let w_u = row_payload / bpp_bytes;
-            if w_u < 2 || w_u > MAX_CANDIDATE_DIM as usize {
-                continue;
-            }
-            let w = w_u as u32;
-            if (w as u64).saturating_mul(h as u64) > MAX_CANDIDATE_PIXELS {
-                continue;
-            }
-            if !all_valid_filter_rows(raw, stride, h_u) {
-                continue;
+            let mut candidate_widths = [0u32; 2];
+            let mut cand_count = 0usize;
+
+            if bpp_bits < 8 {
+                let pixels_per_byte = 8 / bpp_bits;
+                let w_full = row_payload.saturating_mul(pixels_per_byte);
+                if let Some(ch) = cover_ihdr {
+                    if ch.width >= 2
+                        && ch.width <= MAX_CANDIDATE_DIM
+                        && scanline_bytes_for(ct, bd, ch.width) == row_payload
+                        && (ch.width as usize) != w_full
+                    {
+                        candidate_widths[cand_count] = ch.width;
+                        cand_count += 1;
+                    }
+                }
+                if (2..=MAX_CANDIDATE_DIM as usize).contains(&w_full) {
+                    candidate_widths[cand_count] = w_full as u32;
+                    cand_count += 1;
+                }
+            } else {
+                let bpp_bytes = bpp_bits / 8;
+                if !row_payload.is_multiple_of(bpp_bytes) {
+                    continue;
+                }
+                let w_u = row_payload / bpp_bytes;
+                if !(2..=MAX_CANDIDATE_DIM as usize).contains(&w_u) {
+                    continue;
+                }
+                candidate_widths[0] = w_u as u32;
+                cand_count = 1;
             }
 
-            let mut score = quick_scanline_coherence(raw, w, h, ct, bd);
-            if let Some(ch) = cover_ihdr {
-                if ct == ch.color_type && bd == ch.bit_depth {
-                    score += 8.0;
+            for &w in &candidate_widths[..cand_count] {
+                if (w as u64).saturating_mul(h as u64) > MAX_CANDIDATE_PIXELS {
+                    continue;
                 }
-                if w == ch.width || h == ch.height {
-                    score += 6.0;
+
+                let mut score = quick_scanline_coherence(raw, w, h, ct, bd);
+                if let Some(ch) = cover_ihdr {
+                    if ct == ch.color_type && bd == ch.bit_depth {
+                        score += 8.0;
+                    }
+                    if w == ch.width || h == ch.height {
+                        score += 6.0;
+                    }
                 }
-            }
-            let cand_ihdr = IhdrInfo {
-                width: w,
-                height: h,
-                bit_depth: bd,
-                color_type: ct,
-                compression: 0,
-                filter: 0,
-                interlace: 0,
-            };
-            if best.is_none_or(|(bs, _)| score > bs) {
-                best = Some((score, cand_ihdr));
+                let cand_ihdr = IhdrInfo {
+                    width: w,
+                    height: h,
+                    bit_depth: bd,
+                    color_type: ct,
+                    compression: 0,
+                    filter: 0,
+                    interlace: 0,
+                };
+                if best.is_none_or(|(bs, _)| score > bs) {
+                    best = Some((score, cand_ihdr));
+                }
             }
         }
     }
@@ -2103,6 +2155,137 @@ mod tests {
             .expect("should solve dimensions and reconstruct valid PNG");
         let doc2 = PngDocument::from_bytes(png2).unwrap();
         assert!(decode_document(&doc2, &PreviewOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn unused_idat_reconstructs_non_8bit_hidden_pngs() {
+        let make_doc = |ihdr: IhdrInfo, plte: Option<Vec<u8>>, seed: u8| -> PngDocument {
+            let row_bytes = scanline_bytes_for(ihdr.color_type, ihdr.bit_depth, ihdr.width);
+            let mut raw = Vec::with_capacity((ihdr.height as usize) * (row_bytes + 1));
+            for y in 0..ihdr.height {
+                raw.push(0); // filter None
+                for x in 0..row_bytes {
+                    raw.push(((x as u32 * 5 + y * 3 + seed as u32) & 0xFF) as u8);
+                }
+            }
+            let mut doc = PngDocument::new_empty();
+            let mut idx = 0;
+            doc.insert_chunk(idx, ChunkType::IHDR, ihdr.to_bytes().to_vec())
+                .unwrap();
+            idx += 1;
+            if let Some(p) = plte {
+                doc.insert_chunk(idx, ChunkType::PLTE, p).unwrap();
+                idx += 1;
+            }
+            doc.insert_chunk(idx, ChunkType::IDAT, compress_zlib(&raw))
+                .unwrap();
+            idx += 1;
+            doc.insert_chunk(idx, ChunkType::IEND, Vec::new()).unwrap();
+            doc
+        };
+
+        // 1. 1-bit Grayscale cover hiding a different-dimension 1-bit Grayscale PNG
+        {
+            let cover_ihdr = IhdrInfo {
+                width: 32,
+                height: 24,
+                bit_depth: 1,
+                color_type: ColorType::Grayscale,
+                compression: 0,
+                filter: 0,
+                interlace: 0,
+            };
+            let secret_ihdr = IhdrInfo {
+                width: 24,
+                height: 14,
+                ..cover_ihdr
+            };
+            let mut cover = make_doc(cover_ihdr, None, 1);
+            let secret = make_doc(secret_ihdr, None, 77);
+            let secret_idat = secret.first_chunk(ChunkType::IDAT).unwrap().data.clone();
+            cover.insert_chunk(2, ChunkType::IDAT, secret_idat).unwrap();
+
+            let rep = scan_idat_unused_and_iend(&cover);
+            let art = rep
+                .artifacts
+                .iter()
+                .find(|a| a.kind == CarvedKind::ZlibStream && a.openable_png.is_some())
+                .expect("should reconstruct 1-bit grayscale PNG");
+            let recovered = PngDocument::from_bytes(art.openable_png.as_ref().unwrap()).unwrap();
+            let rec_ihdr = recovered.parse_ihdr().unwrap();
+            assert_eq!(rec_ihdr.color_type, ColorType::Grayscale);
+            assert_eq!(rec_ihdr.bit_depth, 1);
+            assert!(decode_document(&recovered, &PreviewOptions::default()).is_ok());
+        }
+
+        // 2. 4-bit Indexed cover hiding a different-dimension 4-bit Indexed PNG
+        {
+            let plte: Vec<u8> = (0u8..16).flat_map(|i| [i * 17, 255 - i * 17, i * 11]).collect();
+            let cover_ihdr = IhdrInfo {
+                width: 32,
+                height: 24,
+                bit_depth: 4,
+                color_type: ColorType::Indexed,
+                compression: 0,
+                filter: 0,
+                interlace: 0,
+            };
+            let secret_ihdr = IhdrInfo {
+                width: 20,
+                height: 14,
+                ..cover_ihdr
+            };
+            let mut cover = make_doc(cover_ihdr, Some(plte.clone()), 2);
+            let secret = make_doc(secret_ihdr, Some(plte), 88);
+            let secret_idat = secret.first_chunk(ChunkType::IDAT).unwrap().data.clone();
+            cover.insert_chunk(3, ChunkType::IDAT, secret_idat).unwrap();
+
+            let rep = scan_idat_unused_and_iend(&cover);
+            let art = rep
+                .artifacts
+                .iter()
+                .find(|a| a.kind == CarvedKind::ZlibStream && a.openable_png.is_some())
+                .expect("should reconstruct 4-bit indexed PNG");
+            let recovered = PngDocument::from_bytes(art.openable_png.as_ref().unwrap()).unwrap();
+            let rec_ihdr = recovered.parse_ihdr().unwrap();
+            assert_eq!(rec_ihdr.color_type, ColorType::Indexed);
+            assert_eq!(rec_ihdr.bit_depth, 4);
+            assert!(decode_document(&recovered, &PreviewOptions::default()).is_ok());
+        }
+
+        // 3. 16-bit RGBA cover hiding a different-dimension 16-bit RGBA PNG
+        {
+            let cover_ihdr = IhdrInfo {
+                width: 20,
+                height: 16,
+                bit_depth: 16,
+                color_type: ColorType::Rgba,
+                compression: 0,
+                filter: 0,
+                interlace: 0,
+            };
+            let secret_ihdr = IhdrInfo {
+                width: 14,
+                height: 10,
+                ..cover_ihdr
+            };
+            let mut cover = make_doc(cover_ihdr, None, 3);
+            let secret = make_doc(secret_ihdr, None, 99);
+            let secret_idat = secret.first_chunk(ChunkType::IDAT).unwrap().data.clone();
+            cover.insert_chunk(2, ChunkType::IDAT, secret_idat).unwrap();
+
+            let rep = scan_idat_unused_and_iend(&cover);
+            let art = rep
+                .artifacts
+                .iter()
+                .find(|a| a.kind == CarvedKind::ZlibStream && a.openable_png.is_some())
+                .expect("should reconstruct 16-bit RGBA PNG");
+            let recovered = PngDocument::from_bytes(art.openable_png.as_ref().unwrap()).unwrap();
+            let rec_ihdr = recovered.parse_ihdr().unwrap();
+            assert_eq!(rec_ihdr.color_type, ColorType::Rgba);
+            assert_eq!(rec_ihdr.bit_depth, 16);
+            assert!(decode_document(&recovered, &PreviewOptions::default()).is_ok());
+        }
     }
 
     #[test]

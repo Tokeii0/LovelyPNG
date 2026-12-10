@@ -55,6 +55,10 @@ pub enum IconName {
     RefreshCw,
     ExternalLink,
     CheckCircle,
+    Search,
+    Edit3,
+    Activity,
+    Maximize2,
 }
 
 impl IconName {
@@ -106,6 +110,10 @@ impl IconName {
         IconName::RefreshCw,
         IconName::ExternalLink,
         IconName::CheckCircle,
+        IconName::Search,
+        IconName::Edit3,
+        IconName::Activity,
+        IconName::Maximize2,
     ];
 
     /// Asset path recognized by `crate::assets::LovelyAssets`.
@@ -157,6 +165,10 @@ impl IconName {
             IconName::RefreshCw => "icons/refresh-cw.svg",
             IconName::ExternalLink => "icons/external-link.svg",
             IconName::CheckCircle => "icons/check-circle.svg",
+            IconName::Search => "icons/search.svg",
+            IconName::Edit3 => "icons/edit-3.svg",
+            IconName::Activity => "icons/activity.svg",
+            IconName::Maximize2 => "icons/maximize-2.svg",
         }
     }
 }

@@ -1371,8 +1371,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn current_version_is_bumped_to_0_0_1() {
-        assert_eq!(CURRENT_VERSION, "0.0.1");
+    fn current_version_is_bumped_to_0_0_2() {
+        assert_eq!(CURRENT_VERSION, "0.0.2");
         assert_eq!(GITHUB_OWNER, "Tokeii0");
         assert_eq!(GITHUB_REPO, "LovelyPNG");
         assert_eq!(GITHUB_REPO_URL, "https://github.com/Tokeii0/LovelyPNG");

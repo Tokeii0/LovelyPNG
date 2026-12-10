@@ -5,8 +5,10 @@ use crate::carving::{
 };
 use crate::decoder::decode_document;
 use crate::parser::compute_crc;
+use crate::scanline::inspect_scanlines;
 use crate::types::{
-    ColorType, CoreError, PngChunk, PngDocument, PreviewOptions, RgbaImageBuffer, PNG_SIGNATURE,
+    ColorType, CoreError, NativeSampleBuffer, PngChunk, PngDocument, PreviewOptions,
+    RgbaImageBuffer, PNG_SIGNATURE,
 };
 use flate2::read::{DeflateDecoder, GzDecoder};
 use flate2::{Decompress, FlushDecompress, Status};
@@ -189,8 +191,11 @@ pub struct ZstegFinding {
 /// Configuration for Stegsolve-style custom bit-mask LSB extraction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomLsbConfig {
-    /// Per-channel bitmasks `[R, G, B, A]` where bit 0 = LSB .. bit 7 = MSB.
+    /// Per-channel bitmasks `[R, G, B, A]` where bit 0 = LSB .. bit 7 = MSB (low byte for 16-bit).
     pub channel_masks: [u8; 4],
+    /// Per-channel high-byte bitmasks `[R, G, B, A]` for 16-bit channels (bits `8..=15`).
+    #[serde(default)]
+    pub channel_masks_high: [u8; 4],
     /// Order in which RGBA channels (`0=R, 1=G, 2=B, 3=A`) are visited per pixel.
     pub channel_order: [usize; 4],
     /// Number of entries in `channel_order` to visit (`1..=4`).
@@ -209,6 +214,7 @@ impl Default for CustomLsbConfig {
     fn default() -> Self {
         Self {
             channel_masks: [0b0000_0001, 0b0000_0001, 0b0000_0001, 0],
+            channel_masks_high: [0; 4],
             channel_order: [0, 1, 2, 3],
             channel_count: 3,
             scan_order: ZstegScanOrder::Xy,
@@ -216,6 +222,43 @@ impl Default for CustomLsbConfig {
             invert: false,
             max_bytes: 4096,
         }
+    }
+}
+
+impl CustomLsbConfig {
+    /// Returns the combined 16-bit mask for channel `ch` (`0=R, 1=G, 2=B, 3=A`),
+    /// merging `channel_masks[ch]` (bits `0..=7`) and `channel_masks_high[ch]` (bits `8..=15`).
+    pub fn mask16(&self, ch: usize) -> u16 {
+        if ch >= 4 {
+            return 0;
+        }
+        (self.channel_masks[ch] as u16) | ((self.channel_masks_high[ch] as u16) << 8)
+    }
+
+    /// Enables or disables bit `bit` (`0..=15`) on channel `ch` (`0=R, 1=G, 2=B, 3=A`).
+    pub fn set_bit(&mut self, ch: usize, bit: u8, enabled: bool) {
+        if ch >= 4 || bit >= 16 {
+            return;
+        }
+        let target = if bit < 8 {
+            &mut self.channel_masks[ch]
+        } else {
+            &mut self.channel_masks_high[ch]
+        };
+        let mask = 1u8 << (bit & 7);
+        if enabled {
+            *target |= mask;
+        } else {
+            *target &= !mask;
+        }
+    }
+
+    /// Returns whether bit `bit` (`0..=15`) is enabled on channel `ch` (`0=R, 1=G, 2=B, 3=A`).
+    pub fn has_bit(&self, ch: usize, bit: u8) -> bool {
+        if ch >= 4 || bit >= 16 {
+            return false;
+        }
+        (self.mask16(ch) & (1u16 << bit)) != 0
     }
 }
 
@@ -336,21 +379,185 @@ pub fn render_filter_heatmap(
 // Bit-Plane Slicer & LSB Steganography Scanner
 // ---------------------------------------------------------------------------
 
-/// Renders bit `0..=7` of the chosen channel as a crisp high-contrast visualization.
-///
-/// Single channels (`Red`, `Green`, `Blue`, `Alpha`) render as stark monochrome white/black
-/// so LSB watermarks and hidden patterns stand out immediately; `CombinedRgb` renders each
-/// RGB channel's selected bit independently.
-pub fn render_bit_plane(
-    base: &RgbaImageBuffer,
+#[inline]
+fn native_matches_dims(ns: &NativeSampleBuffer, w: usize, h: usize) -> bool {
+    if ns.width as usize != w || ns.height as usize != h || w == 0 || h == 0 {
+        return false;
+    }
+    let ch = ns.channels_per_pixel as usize;
+    if ch == 0 || ch < ns.color_type.channels() {
+        return false;
+    }
+    let Some(expected) = w.checked_mul(h).and_then(|px| px.checked_mul(ch)) else {
+        return false;
+    };
+    ns.samples.len() >= expected
+}
+
+/// Reads `[R, G, B, A]` as 16-bit values for linear pixel index `lin` from a validated
+/// 16-bit `NativeSampleBuffer`, falling back to `buf_alpha * 257` when the native color type
+/// does not store an explicit alpha channel.
+#[inline]
+fn native_rgba16_at_linear(ns: &NativeSampleBuffer, lin: usize, buf_alpha: u8) -> [u16; 4] {
+    let ch = ns.channels_per_pixel as usize;
+    let base = lin * ch;
+    let fallback_a = (buf_alpha as u16) * 257;
+    match ns.color_type {
+        ColorType::Grayscale => {
+            let g = ns.samples[base];
+            [g, g, g, fallback_a]
+        }
+        ColorType::GrayscaleAlpha => {
+            let g = ns.samples[base];
+            let a = ns.samples[base + 1];
+            [g, g, g, a]
+        }
+        ColorType::Rgb => [
+            ns.samples[base],
+            ns.samples[base + 1],
+            ns.samples[base + 2],
+            fallback_a,
+        ],
+        ColorType::Rgba => [
+            ns.samples[base],
+            ns.samples[base + 1],
+            ns.samples[base + 2],
+            ns.samples[base + 3],
+        ],
+        ColorType::Indexed => {
+            let v = ns.samples[base];
+            [v, v, v, fallback_a]
+        }
+    }
+}
+
+/// Renders a single bit plane using exact native PNG sample depth when available:
+/// - **16-bit (`ns.bit_depth == 16`)**: supports `bit: 0..=15` (`0..=7` = true low byte,
+///   `8..=15` = high byte) across `Grayscale`, `GrayscaleAlpha`, `Rgb`, and `Rgba`.
+/// - **1/2/4-bit (`ns.bit_depth < 8`)**: supports `bit: 0..ns.bit_depth` directly from raw
+///   native samples (`Grayscale` raw sample bits, or `Indexed` raw palette-index bits for single
+///   RGB channels and display RGBA for `CombinedRgb`).
+/// - **8-bit or `native == None`**: renders bit `0..=7` from `buf` (identical to [`render_bit_plane`]).
+pub fn render_bit_plane_native(
+    buf: &RgbaImageBuffer,
+    native: Option<&NativeSampleBuffer>,
     channel: BitPlaneChannel,
     bit: u8,
 ) -> RgbaImageBuffer {
+    let mut pixels = vec![0u8; buf.pixels.len()];
+
+    if let (Some(ns), Some((w, h))) = (native, effective_dims(buf)) {
+        if native_matches_dims(ns, w, h) && ns.bit_depth == 16 {
+            let shift = bit.min(15);
+            let mask = 1u16 << shift;
+            for (lin, (src, dst)) in buf
+                .pixels
+                .chunks_exact(4)
+                .zip(pixels.chunks_exact_mut(4))
+                .take(w * h)
+                .enumerate()
+            {
+                let [r16, g16, b16, a16] = native_rgba16_at_linear(ns, lin, src[3]);
+                match channel {
+                    BitPlaneChannel::Red => {
+                        let v = if (r16 & mask) != 0 { 255 } else { 12 };
+                        dst.copy_from_slice(&[v, v, v, 255]);
+                    }
+                    BitPlaneChannel::Green => {
+                        let v = if (g16 & mask) != 0 { 255 } else { 12 };
+                        dst.copy_from_slice(&[v, v, v, 255]);
+                    }
+                    BitPlaneChannel::Blue => {
+                        let v = if (b16 & mask) != 0 { 255 } else { 12 };
+                        dst.copy_from_slice(&[v, v, v, 255]);
+                    }
+                    BitPlaneChannel::Alpha => {
+                        let v = if (a16 & mask) != 0 { 255 } else { 12 };
+                        dst.copy_from_slice(&[v, v, v, 255]);
+                    }
+                    BitPlaneChannel::CombinedRgb => {
+                        let r = if (r16 & mask) != 0 { 255 } else { 0 };
+                        let g = if (g16 & mask) != 0 { 255 } else { 0 };
+                        let b = if (b16 & mask) != 0 { 255 } else { 0 };
+                        dst.copy_from_slice(&[r, g, b, 255]);
+                    }
+                }
+            }
+            return RgbaImageBuffer {
+                width: buf.width,
+                height: buf.height,
+                pixels,
+            };
+        }
+
+        if native_matches_dims(ns, w, h) && ns.bit_depth > 0 && ns.bit_depth < 8 {
+            let native_shift = bit.min(ns.bit_depth - 1);
+            let native_mask = 1u16 << native_shift;
+            let disp_mask = 1u8 << bit.min(7);
+            let ch_stride = ns.channels_per_pixel as usize;
+            for (lin, (src, dst)) in buf
+                .pixels
+                .chunks_exact(4)
+                .zip(pixels.chunks_exact_mut(4))
+                .take(w * h)
+                .enumerate()
+            {
+                let raw = ns.samples[lin * ch_stride];
+                match (ns.color_type, channel) {
+                    (ColorType::Grayscale, BitPlaneChannel::Red | BitPlaneChannel::Green | BitPlaneChannel::Blue) => {
+                        let v = if (raw & native_mask) != 0 { 255 } else { 12 };
+                        dst.copy_from_slice(&[v, v, v, 255]);
+                    }
+                    (ColorType::Grayscale, BitPlaneChannel::CombinedRgb) => {
+                        let v = if (raw & native_mask) != 0 { 255 } else { 0 };
+                        dst.copy_from_slice(&[v, v, v, 255]);
+                    }
+                    (ColorType::Indexed, BitPlaneChannel::Red | BitPlaneChannel::Green | BitPlaneChannel::Blue) => {
+                        let v = if (raw & native_mask) != 0 { 255 } else { 12 };
+                        dst.copy_from_slice(&[v, v, v, 255]);
+                    }
+                    (ColorType::Indexed, BitPlaneChannel::CombinedRgb) => {
+                        let r = if (src[0] & disp_mask) != 0 { 255 } else { 0 };
+                        let g = if (src[1] & disp_mask) != 0 { 255 } else { 0 };
+                        let b = if (src[2] & disp_mask) != 0 { 255 } else { 0 };
+                        dst.copy_from_slice(&[r, g, b, 255]);
+                    }
+                    (_, BitPlaneChannel::Alpha) => {
+                        let v = if (src[3] & disp_mask) != 0 { 255 } else { 12 };
+                        dst.copy_from_slice(&[v, v, v, 255]);
+                    }
+                    (_, BitPlaneChannel::Red) => {
+                        let v = if (src[0] & disp_mask) != 0 { 255 } else { 12 };
+                        dst.copy_from_slice(&[v, v, v, 255]);
+                    }
+                    (_, BitPlaneChannel::Green) => {
+                        let v = if (src[1] & disp_mask) != 0 { 255 } else { 12 };
+                        dst.copy_from_slice(&[v, v, v, 255]);
+                    }
+                    (_, BitPlaneChannel::Blue) => {
+                        let v = if (src[2] & disp_mask) != 0 { 255 } else { 12 };
+                        dst.copy_from_slice(&[v, v, v, 255]);
+                    }
+                    (_, BitPlaneChannel::CombinedRgb) => {
+                        let r = if (src[0] & disp_mask) != 0 { 255 } else { 0 };
+                        let g = if (src[1] & disp_mask) != 0 { 255 } else { 0 };
+                        let b = if (src[2] & disp_mask) != 0 { 255 } else { 0 };
+                        dst.copy_from_slice(&[r, g, b, 255]);
+                    }
+                }
+            }
+            return RgbaImageBuffer {
+                width: buf.width,
+                height: buf.height,
+                pixels,
+            };
+        }
+    }
+
     let shift = bit.min(7);
     let mask = 1u8 << shift;
-    let mut pixels = vec![0u8; base.pixels.len()];
 
-    for (src, dst) in base
+    for (src, dst) in buf
         .pixels
         .chunks_exact(4)
         .zip(pixels.chunks_exact_mut(4))
@@ -382,10 +589,23 @@ pub fn render_bit_plane(
     }
 
     RgbaImageBuffer {
-        width: base.width,
-        height: base.height,
+        width: buf.width,
+        height: buf.height,
         pixels,
     }
+}
+
+/// Renders bit `0..=7` of the chosen channel as a crisp high-contrast visualization.
+///
+/// Single channels (`Red`, `Green`, `Blue`, `Alpha`) render as stark monochrome white/black
+/// so LSB watermarks and hidden patterns stand out immediately; `CombinedRgb` renders each
+/// RGB channel's selected bit independently.
+pub fn render_bit_plane(
+    base: &RgbaImageBuffer,
+    channel: BitPlaneChannel,
+    bit: u8,
+) -> RgbaImageBuffer {
+    render_bit_plane_native(base, None, channel, bit)
 }
 
 fn pack_bits_msb_first(bits: &[u8]) -> Vec<u8> {
@@ -741,7 +961,18 @@ fn assess_ascii_run(
         }
     }
     let same_adj_pct = same_adj * 100 / len.max(1);
-    let non_repetitive = max_freq_pct <= 55 && same_adj_pct <= 35 && max_same_run <= 5;
+    let is_periodic_cycle = len >= 12
+        && (2..=4usize).any(|period| {
+            let matches = slice
+                .iter()
+                .skip(period)
+                .zip(slice.iter())
+                .filter(|(a, b)| a == b)
+                .count();
+            matches * 100 >= (len - period) * 80
+        });
+    let non_repetitive =
+        max_freq_pct <= 55 && same_adj_pct <= 35 && max_same_run <= 5 && !is_periodic_cycle;
 
     let suspicious = if !non_repetitive || distinct < 4 {
         false
@@ -1288,6 +1519,227 @@ fn extract_palette_raw_bytes(
     out
 }
 
+/// Extracts both MSB-first and LSB-first packed byte streams directly from a validated
+/// 16-bit `NativeSampleBuffer` (supporting any bit shifts in `0..=15`).
+fn extract_native16_msb_lsb(
+    ns: &NativeSampleBuffer,
+    order: ZstegScanOrder,
+    channel_bits: &[(usize, &[u8])],
+    max_bytes: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let w = ns.width as usize;
+    let h = ns.height as usize;
+    if max_bytes == 0 || channel_bits.is_empty() || !native_matches_dims(ns, w, h) {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut msb_out = Vec::with_capacity(max_bytes.min(ZSTEG_PREFIX_BYTES));
+    let mut lsb_out = Vec::with_capacity(max_bytes.min(ZSTEG_PREFIX_BYTES));
+    let mut cur_msb = 0u8;
+    let mut cur_lsb = 0u8;
+    let mut bit_count = 0u8;
+
+    visit_pixel_indices(w, h, order, |px_idx| {
+        let rgba16 = native_rgba16_at_linear(ns, px_idx, 255);
+        for &(ch, bits) in channel_bits {
+            if ch >= 4 {
+                continue;
+            }
+            let val = rgba16[ch];
+            for &shift in bits {
+                if shift >= 16 {
+                    continue;
+                }
+                let bit = ((val >> shift) & 1) as u8;
+                cur_msb = (cur_msb << 1) | bit;
+                cur_lsb |= bit << bit_count;
+                bit_count += 1;
+                if bit_count == 8 {
+                    msb_out.push(cur_msb);
+                    lsb_out.push(cur_lsb);
+                    cur_msb = 0;
+                    cur_lsb = 0;
+                    bit_count = 0;
+                    if msb_out.len() >= max_bytes {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    });
+
+    (msb_out, lsb_out)
+}
+
+/// Extracts a single packed byte stream from a validated 16-bit `NativeSampleBuffer`.
+fn extract_native16_single(
+    ns: &NativeSampleBuffer,
+    buf_opt: Option<&RgbaImageBuffer>,
+    order: ZstegScanOrder,
+    channel_bits: &[(usize, &[u8])],
+    msb_first: bool,
+    invert: bool,
+    max_bytes: usize,
+) -> Vec<u8> {
+    let w = ns.width as usize;
+    let h = ns.height as usize;
+    if max_bytes == 0 || channel_bits.is_empty() || !native_matches_dims(ns, w, h) {
+        return Vec::new();
+    }
+    let buf_pixels = buf_opt
+        .filter(|b| effective_dims(b) == Some((w, h)))
+        .map(|b| b.pixels.as_slice());
+
+    let mut out = Vec::with_capacity(max_bytes.min(65_536));
+    let mut cur = 0u8;
+    let mut bit_count = 0u8;
+    let xor_bit = u8::from(invert);
+
+    visit_pixel_indices(w, h, order, |px_idx| {
+        let buf_a = buf_pixels
+            .and_then(|p| p.get(px_idx * 4 + 3).copied())
+            .unwrap_or(255);
+        let rgba16 = native_rgba16_at_linear(ns, px_idx, buf_a);
+        for &(ch, bits) in channel_bits {
+            if ch >= 4 {
+                continue;
+            }
+            let val = rgba16[ch];
+            for &shift in bits {
+                if shift >= 16 {
+                    continue;
+                }
+                let bit = (((val >> shift) & 1) as u8) ^ xor_bit;
+                if msb_first {
+                    cur = (cur << 1) | bit;
+                } else {
+                    cur |= bit << bit_count;
+                }
+                bit_count += 1;
+                if bit_count == 8 {
+                    out.push(cur);
+                    cur = 0;
+                    bit_count = 0;
+                    if out.len() >= max_bytes {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    });
+
+    out
+}
+
+/// Extracts both MSB-first and LSB-first packed byte streams directly from a 1/2/4-bit
+/// `NativeSampleBuffer` (`Grayscale` or `Indexed`, 1 sample per pixel).
+fn extract_native_sub8_msb_lsb(
+    ns: &NativeSampleBuffer,
+    order: ZstegScanOrder,
+    bits: &[u8],
+    max_bytes: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let w = ns.width as usize;
+    let h = ns.height as usize;
+    if max_bytes == 0 || bits.is_empty() || !native_matches_dims(ns, w, h) {
+        return (Vec::new(), Vec::new());
+    }
+    let ch_stride = ns.channels_per_pixel as usize;
+    let mut msb_out = Vec::with_capacity(max_bytes.min(ZSTEG_PREFIX_BYTES));
+    let mut lsb_out = Vec::with_capacity(max_bytes.min(ZSTEG_PREFIX_BYTES));
+    let mut cur_msb = 0u8;
+    let mut cur_lsb = 0u8;
+    let mut bit_count = 0u8;
+
+    visit_pixel_indices(w, h, order, |px_idx| {
+        let val = ns.samples[px_idx * ch_stride];
+        for &shift in bits {
+            if shift >= ns.bit_depth {
+                continue;
+            }
+            let bit = ((val >> shift) & 1) as u8;
+            cur_msb = (cur_msb << 1) | bit;
+            cur_lsb |= bit << bit_count;
+            bit_count += 1;
+            if bit_count == 8 {
+                msb_out.push(cur_msb);
+                lsb_out.push(cur_lsb);
+                cur_msb = 0;
+                cur_lsb = 0;
+                bit_count = 0;
+                if msb_out.len() >= max_bytes {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+
+    (msb_out, lsb_out)
+}
+
+/// Extracts a single packed byte stream directly from a 1/2/4-bit `NativeSampleBuffer`
+/// (supports `Grayscale` native bits + display `Alpha`, or `Indexed` raw index bits).
+fn extract_native_sub8_single(
+    ns: &NativeSampleBuffer,
+    buf_opt: Option<&RgbaImageBuffer>,
+    order: ZstegScanOrder,
+    channel_bits: &[(usize, &[u8])],
+    msb_first: bool,
+    invert: bool,
+    max_bytes: usize,
+) -> Vec<u8> {
+    let w = ns.width as usize;
+    let h = ns.height as usize;
+    if max_bytes == 0 || channel_bits.is_empty() || !native_matches_dims(ns, w, h) {
+        return Vec::new();
+    }
+    let ch_stride = ns.channels_per_pixel as usize;
+    let buf_pixels = buf_opt
+        .filter(|b| effective_dims(b) == Some((w, h)))
+        .map(|b| b.pixels.as_slice());
+
+    let mut out = Vec::with_capacity(max_bytes.min(65_536));
+    let mut cur = 0u8;
+    let mut bit_count = 0u8;
+    let xor_bit = u8::from(invert);
+
+    visit_pixel_indices(w, h, order, |px_idx| {
+        let raw = ns.samples[px_idx * ch_stride];
+        let buf_a = buf_pixels
+            .and_then(|p| p.get(px_idx * 4 + 3).copied())
+            .unwrap_or(255) as u16;
+        for &(ch, bits) in channel_bits {
+            let val = if ch == 3 { buf_a } else { raw };
+            for &shift in bits {
+                if shift >= 16 {
+                    continue;
+                }
+                let bit = (((val >> shift) & 1) as u8) ^ xor_bit;
+                if msb_first {
+                    cur = (cur << 1) | bit;
+                } else {
+                    cur |= bit << bit_count;
+                }
+                bit_count += 1;
+                if bit_count == 8 {
+                    out.push(cur);
+                    cur = 0;
+                    bit_count = 0;
+                    if out.len() >= max_bytes {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    });
+
+    out
+}
+
 // ---------------------------------------------------------------------------
 // ZIP / Archive / File Signature Carving inside LSB Streams
 // ---------------------------------------------------------------------------
@@ -1804,7 +2256,9 @@ struct ZstegStreamSpec<'a> {
 /// for Deep Search pixel pinpointing & binary walkthrough generation.
 struct DetailedZstegFinding {
     finding: ZstegFinding,
+    bit_depth: u8,
     channel_masks: [u8; 4],
+    channel_masks_high: [u8; 4],
     channel_order: [usize; 4],
     channel_count: usize,
     channel_bits: Vec<(usize, Vec<u8>)>,
@@ -2127,6 +2581,24 @@ fn bits_from_mask(mask: u8, high_to_low: bool) -> Vec<u8> {
     out
 }
 
+fn bits_from_mask16(mask: u16, high_to_low: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if high_to_low {
+        for bit in (0..16u8).rev() {
+            if (mask & (1u16 << bit)) != 0 {
+                out.push(bit);
+            }
+        }
+    } else {
+        for bit in 0..16u8 {
+            if (mask & (1u16 << bit)) != 0 {
+                out.push(bit);
+            }
+        }
+    }
+    out
+}
+
 fn format_bitmask_spec(channels: &[(usize, u8)], high_to_low: bool) -> String {
     if channels.is_empty() {
         return String::new();
@@ -2262,7 +2734,9 @@ fn scan_zsteg_deep_detailed(
             }) {
                 out.push(DetailedZstegFinding {
                     finding: hit.finding,
+                    bit_depth: 8,
                     channel_masks,
+                    channel_masks_high: [0; 4],
                     channel_order,
                     channel_count,
                     channel_bits: owned_plan.clone(),
@@ -2295,7 +2769,9 @@ fn scan_zsteg_deep_detailed(
                 }) {
                     out.push(DetailedZstegFinding {
                         finding: hit.finding,
+                        bit_depth: 8,
                         channel_masks,
+                        channel_masks_high: [0; 4],
                         channel_order,
                         channel_count,
                         channel_bits: owned_plan.clone(),
@@ -2450,7 +2926,9 @@ fn scan_zsteg_deep_detailed(
                         }) {
                             raw_findings.push(DetailedZstegFinding {
                                 finding: hit.finding,
+                                bit_depth: 8,
                                 channel_masks: [mask, 0, 0, 0],
+                                channel_masks_high: [0; 4],
                                 channel_order: [0, 1, 2, 3],
                                 channel_count: 1,
                                 channel_bits: vec![(0, bits.to_vec())],
@@ -2477,7 +2955,9 @@ fn scan_zsteg_deep_detailed(
                 }) {
                     raw_findings.push(DetailedZstegFinding {
                         finding: hit.finding,
+                        bit_depth: 8,
                         channel_masks: [0xFF, 0, 0, 0],
+                        channel_masks_high: [0; 4],
                         channel_order: [0, 1, 2, 3],
                         channel_count: 1,
                         channel_bits: vec![(0, vec![7, 6, 5, 4, 3, 2, 1, 0])],
@@ -2622,10 +3102,16 @@ fn scan_zsteg_deep_detailed(
     results
 }
 
-/// Stegsolve-style custom bit-mask LSB extractor supporting arbitrary per-channel bitmasks
-/// (`bit 0 = LSB .. bit 7 = MSB`), channel traversal order, pixel scan order, bit packing
-/// direction, and inversion.
-pub fn extract_custom_lsb(img: &RgbaImageBuffer, cfg: &CustomLsbConfig) -> CustomLsbResult {
+/// Stegsolve-style custom bit-mask LSB extractor supporting full native PNG bit depths:
+/// - **16-bit**: extracts bits `0..=15` via `config.mask16(ch)` directly from `native`.
+/// - **1/2/4-bit**: extracts raw native sample bits `0..ns.bit_depth` for `Grayscale` (and
+///   single-channel `Indexed` palette index extraction) directly from `native`.
+/// - **8-bit or `native == None`**: extracts bits `0..=7` from `buf` (`extract_custom_lsb`).
+pub fn extract_custom_lsb_native(
+    buf: &RgbaImageBuffer,
+    native: Option<&NativeSampleBuffer>,
+    config: &CustomLsbConfig,
+) -> CustomLsbResult {
     let empty = CustomLsbResult {
         bytes: Vec::new(),
         ascii_preview: String::new(),
@@ -2634,39 +3120,152 @@ pub fn extract_custom_lsb(img: &RgbaImageBuffer, cfg: &CustomLsbConfig) -> Custo
         zip_entries: Vec::new(),
     };
 
-    let count = cfg.channel_count.min(4);
-    let max_bytes = cfg.max_bytes.min(ZSTEG_MAX_DECOMPRESSED_BYTES);
-    if count == 0 || max_bytes == 0 || effective_dims(img).is_none() {
+    let count = config.channel_count.min(4);
+    let max_bytes = config.max_bytes.min(ZSTEG_MAX_DECOMPRESSED_BYTES);
+    let Some((w, h)) = effective_dims(buf) else {
+        return empty;
+    };
+    if count == 0 || max_bytes == 0 {
         return empty;
     }
 
-    let mut owned_bits: Vec<(usize, Vec<u8>)> = Vec::with_capacity(count);
-    for &ch in &cfg.channel_order[..count] {
-        if ch >= 4 {
-            continue;
+    let bytes = if let Some(ns) = native.filter(|n| native_matches_dims(n, w, h) && n.bit_depth == 16)
+    {
+        let mut owned_bits: Vec<(usize, Vec<u8>)> = Vec::with_capacity(count);
+        for &ch in &config.channel_order[..count] {
+            if ch >= 4 {
+                continue;
+            }
+            let mask16 = config.mask16(ch);
+            if mask16 == 0 {
+                continue;
+            }
+            owned_bits.push((ch, bits_from_mask16(mask16, config.msb_first)));
         }
-        let mask = cfg.channel_masks[ch];
-        if mask == 0 {
-            continue;
+        if owned_bits.is_empty() {
+            return empty;
         }
-        owned_bits.push((ch, bits_from_mask(mask, cfg.msb_first)));
-    }
-    if owned_bits.is_empty() {
-        return empty;
-    }
+        let plan: Vec<(usize, &[u8])> = owned_bits
+            .iter()
+            .map(|(ch, bits)| (*ch, bits.as_slice()))
+            .collect();
+        extract_native16_single(
+            ns,
+            Some(buf),
+            config.scan_order,
+            &plan,
+            config.msb_first,
+            config.invert,
+            max_bytes,
+        )
+    } else if let Some(ns) =
+        native.filter(|n| native_matches_dims(n, w, h) && n.bit_depth > 0 && n.bit_depth < 8)
+    {
+        let valid_native_mask = ((1u16 << ns.bit_depth) - 1) as u8;
+        let use_native_sub8 = match ns.color_type {
+            ColorType::Grayscale => true,
+            ColorType::Indexed => {
+                // Single-channel extraction on channel 0 with bits within native index depth
+                // extracts exact raw palette index bits; multi-channel RGB falls through to
+                // display palette RGBA so palette-color stego works as expected.
+                let active_chs: Vec<usize> = config.channel_order[..count]
+                    .iter()
+                    .copied()
+                    .filter(|&c| c < 4 && config.channel_masks[c] != 0)
+                    .collect();
+                active_chs == [0] && (config.channel_masks[0] & !valid_native_mask) == 0
+            }
+            _ => false,
+        };
 
-    let plan: Vec<(usize, &[u8])> = owned_bits
-        .iter()
-        .map(|(ch, bits)| (*ch, bits.as_slice()))
-        .collect();
-    let bytes = extract_rgba_single(
-        img,
-        cfg.scan_order,
-        &plan,
-        cfg.msb_first,
-        cfg.invert,
-        max_bytes,
-    );
+        if use_native_sub8 {
+            let mut owned_bits: Vec<(usize, Vec<u8>)> = Vec::with_capacity(count);
+            for &ch in &config.channel_order[..count] {
+                if ch >= 4 {
+                    continue;
+                }
+                let eff_mask = if ch == 3 {
+                    config.channel_masks[ch]
+                } else {
+                    config.channel_masks[ch] & valid_native_mask
+                };
+                if eff_mask == 0 {
+                    continue;
+                }
+                owned_bits.push((ch, bits_from_mask(eff_mask, config.msb_first)));
+            }
+            if owned_bits.is_empty() {
+                return empty;
+            }
+            let plan: Vec<(usize, &[u8])> = owned_bits
+                .iter()
+                .map(|(ch, bits)| (*ch, bits.as_slice()))
+                .collect();
+            extract_native_sub8_single(
+                ns,
+                Some(buf),
+                config.scan_order,
+                &plan,
+                config.msb_first,
+                config.invert,
+                max_bytes,
+            )
+        } else {
+            let mut owned_bits: Vec<(usize, Vec<u8>)> = Vec::with_capacity(count);
+            for &ch in &config.channel_order[..count] {
+                if ch >= 4 {
+                    continue;
+                }
+                let mask = config.channel_masks[ch];
+                if mask == 0 {
+                    continue;
+                }
+                owned_bits.push((ch, bits_from_mask(mask, config.msb_first)));
+            }
+            if owned_bits.is_empty() {
+                return empty;
+            }
+            let plan: Vec<(usize, &[u8])> = owned_bits
+                .iter()
+                .map(|(ch, bits)| (*ch, bits.as_slice()))
+                .collect();
+            extract_rgba_single(
+                buf,
+                config.scan_order,
+                &plan,
+                config.msb_first,
+                config.invert,
+                max_bytes,
+            )
+        }
+    } else {
+        let mut owned_bits: Vec<(usize, Vec<u8>)> = Vec::with_capacity(count);
+        for &ch in &config.channel_order[..count] {
+            if ch >= 4 {
+                continue;
+            }
+            let mask = config.channel_masks[ch];
+            if mask == 0 {
+                continue;
+            }
+            owned_bits.push((ch, bits_from_mask(mask, config.msb_first)));
+        }
+        if owned_bits.is_empty() {
+            return empty;
+        }
+        let plan: Vec<(usize, &[u8])> = owned_bits
+            .iter()
+            .map(|(ch, bits)| (*ch, bits.as_slice()))
+            .collect();
+        extract_rgba_single(
+            buf,
+            config.scan_order,
+            &plan,
+            config.msb_first,
+            config.invert,
+            max_bytes,
+        )
+    };
 
     let ascii_preview: String = bytes
         .iter()
@@ -2716,6 +3315,13 @@ pub fn extract_custom_lsb(img: &RgbaImageBuffer, cfg: &CustomLsbConfig) -> Custo
         detected_magic,
         zip_entries,
     }
+}
+
+/// Stegsolve-style custom bit-mask LSB extractor supporting arbitrary per-channel bitmasks
+/// (`bit 0 = LSB .. bit 7 = MSB`), channel traversal order, pixel scan order, bit packing
+/// direction, and inversion.
+pub fn extract_custom_lsb(img: &RgbaImageBuffer, cfg: &CustomLsbConfig) -> CustomLsbResult {
+    extract_custom_lsb_native(img, None, cfg)
 }
 
 /// Highlights pixels whose RGB differs subtly (`1..=24` per channel) from the image's dominant
@@ -2949,14 +3555,24 @@ pub fn parse_hex_patch(hex_str: &str) -> Result<Vec<u8>, CoreError> {
 // Unified Deep Search (深度搜索) Engine, Teaching Proof & Spotlight Renderer
 // ---------------------------------------------------------------------------
 
+fn default_bit_depth_8() -> u8 {
+    8
+}
+
 /// Exact spatial & bit-plane coordinates of a pixel-level steganography payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PixelStegoLocation {
     pub image_width: u32,
     pub image_height: u32,
     pub scan_order: ZstegScanOrder,
-    /// Per-channel bitmasks `[R, G, B, A]`, where bit 0 = LSB .. bit 7 = MSB.
+    /// Native sample bit depth (`1`, `2`, `4`, `8`, or `16`). Defaults to `8`.
+    #[serde(default = "default_bit_depth_8")]
+    pub bit_depth: u8,
+    /// Per-channel bitmasks `[R, G, B, A]`, where bit 0 = LSB .. bit 7 = MSB (low byte for 16-bit).
     pub channel_masks: [u8; 4],
+    /// Per-channel high-byte bitmasks `[R, G, B, A]` for 16-bit channels (bits `8..=15`).
+    #[serde(default)]
+    pub channel_masks_high: [u8; 4],
     /// Order in which RGBA channels (`0=R, 1=G, 2=B, 3=A`) are visited per pixel.
     pub channel_order: [usize; 4],
     /// Number of active entries in `channel_order` (`1..=4`).
@@ -2982,7 +3598,8 @@ impl PixelStegoLocation {
         let mut total = 0usize;
         for &ch in &self.channel_order[..count] {
             if ch < 4 {
-                total += self.channel_masks[ch].count_ones() as usize;
+                total += self.channel_masks[ch].count_ones() as usize
+                    + self.channel_masks_high[ch].count_ones() as usize;
             }
         }
         total
@@ -2997,6 +3614,7 @@ impl PixelStegoLocation {
             .clamp(4096, ZSTEG_MAX_CARVE_BYTES);
         CustomLsbConfig {
             channel_masks: self.channel_masks,
+            channel_masks_high: self.channel_masks_high,
             channel_order: self.channel_order,
             channel_count: self.channel_count.clamp(1, 4),
             scan_order: self.scan_order,
@@ -3272,7 +3890,9 @@ fn compute_pixel_stego_location(
         image_width: w as u32,
         image_height: h as u32,
         scan_order: order,
+        bit_depth: detail.bit_depth,
         channel_masks: detail.channel_masks,
+        channel_masks_high: detail.channel_masks_high,
         channel_order: detail.channel_order,
         channel_count: detail.channel_count.clamp(1, 4),
         msb_first: detail.finding.msb_first,
@@ -3618,6 +4238,10 @@ fn format_pixel_method(detail: &DetailedZstegFinding) -> (String, String, String
 
     let ch_zh = if detail.is_palette_index {
         "调色板索引".to_string()
+    } else if detail.finding.channel_spec == "Gray" {
+        "灰度(Gray)通道".to_string()
+    } else if detail.finding.channel_spec == "GrayA" {
+        "灰度(Gray)、透明(A)通道".to_string()
     } else {
         detail
             .channel_bits
@@ -3635,6 +4259,10 @@ fn format_pixel_method(detail: &DetailedZstegFinding) -> (String, String, String
     };
     let ch_en = if detail.is_palette_index {
         "Palette Index".to_string()
+    } else if detail.finding.channel_spec == "Gray" {
+        "Grayscale channel".to_string()
+    } else if detail.finding.channel_spec == "GrayA" {
+        "Gray/A channels".to_string()
     } else {
         detail
             .channel_bits
@@ -3661,7 +4289,38 @@ fn format_pixel_method(detail: &DetailedZstegFinding) -> (String, String, String
         .iter()
         .all(|(_, b)| b.as_slice() == first_bits);
 
-    let (bits_zh, bits_en) = if all_same_bits {
+    let (bits_zh, bits_en) = if detail.bit_depth == 16 && all_same_bits {
+        match first_bits {
+            [0] => (
+                " 16-bit 低字节最低位 (Bit 0)".to_string(),
+                "16-bit low-byte LSB (Bit 0)".to_string(),
+            ),
+            [1] => (
+                " 16-bit 低字节第 1 位 (Bit 1)".to_string(),
+                "16-bit low-byte Bit 1".to_string(),
+            ),
+            [1, 0] => (
+                " 16-bit 低字节最低 2 位 (Bit 1,0)".to_string(),
+                "16-bit low-byte lowest 2 bits".to_string(),
+            ),
+            [3, 2, 1, 0] => (
+                " 16-bit 低字节低 4 位 (Bit 3..0)".to_string(),
+                "16-bit low-byte low 4 bits".to_string(),
+            ),
+            [7, 6, 5, 4, 3, 2, 1, 0] => (
+                " 16-bit 完整低字节 (Bit 7..0)".to_string(),
+                "16-bit full low byte (Bits 7..0)".to_string(),
+            ),
+            bits => {
+                let zh_list = bits.iter().map(u8::to_string).collect::<Vec<_>>().join("、");
+                let en_list = bits.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+                (
+                    format!(" 16-bit 第 {zh_list} 位"),
+                    format!("16-bit bits [{en_list}]"),
+                )
+            }
+        }
+    } else if all_same_bits {
         match first_bits {
             [0] => ("最低位 (Bit 0)".to_string(), "LSB (Bit 0)".to_string()),
             [1] => ("第 1 位 (Bit 1)".to_string(), "Bit 1".to_string()),
@@ -3684,8 +4343,13 @@ fn format_pixel_method(detail: &DetailedZstegFinding) -> (String, String, String
     let inv_zh = if detail.invert { " (位取反)" } else { "" };
     let inv_en = if detail.invert { " (inverted)" } else { "" };
     let pack = if detail.finding.msb_first { "msb" } else { "lsb" };
+    let depth_prefix = if detail.bit_depth != 8 {
+        format!("{}-bit · ", detail.bit_depth)
+    } else {
+        String::new()
+    };
     let tech_spec = format!(
-        "{} · {} · {} {}{}",
+        "{depth_prefix}{} · {} · {} {}{}",
         order.short_code(),
         detail.finding.channel_spec,
         detail.finding.bit_spec,
@@ -5052,17 +5716,1260 @@ fn collect_apng_findings(doc: &PngDocument, out: &mut Vec<DeepSearchFinding>) {
     }
 }
 
+struct PixelDedupState {
+    seen_flags: HashSet<String>,
+    seen_carved_crc: HashSet<u32>,
+    seen_previews: HashSet<String>,
+}
+
+impl PixelDedupState {
+    fn new() -> Self {
+        Self {
+            seen_flags: HashSet::new(),
+            seen_carved_crc: HashSet::new(),
+            seen_previews: HashSet::new(),
+        }
+    }
+}
+
+fn is_monotonic_ramp(bytes: &[u8]) -> bool {
+    if bytes.len() < 6 {
+        return false;
+    }
+    let mut deltas: HashMap<u8, usize> = HashMap::new();
+    let pairs = bytes.len() - 1;
+    for w in bytes.windows(2) {
+        let d = w[1].wrapping_sub(w[0]);
+        *deltas.entry(d).or_insert(0) += 1;
+    }
+    let max_same_delta = deltas.into_values().max().unwrap_or(0);
+    max_same_delta * 100 >= pairs * 75
+}
+
+fn build_native16_proof_steps(
+    ns: &NativeSampleBuffer,
+    buf_opt: Option<&RgbaImageBuffer>,
+    detail: &DetailedZstegFinding,
+    loc: &PixelStegoLocation,
+) -> Vec<StegoProofStep> {
+    let w = ns.width as usize;
+    let h = ns.height as usize;
+    if !native_matches_dims(ns, w, h) {
+        return Vec::new();
+    }
+    let flat_slots: Vec<(usize, u8)> = detail
+        .channel_bits
+        .iter()
+        .flat_map(|(ch, shifts)| shifts.iter().map(move |&s| (*ch, s)))
+        .collect();
+    if flat_slots.is_empty() {
+        return Vec::new();
+    }
+    let bpp = flat_slots.len();
+    let total_pixels = w.saturating_mul(h);
+    let step_count = detail.payload_byte_len.min(4);
+    let buf_pixels = buf_opt
+        .filter(|b| effective_dims(b) == Some((w, h)))
+        .map(|b| b.pixels.as_slice());
+    let is_gray = matches!(ns.color_type, ColorType::Grayscale | ColorType::GrayscaleAlpha);
+    let mut steps = Vec::with_capacity(step_count);
+
+    for byte_i in 0..step_count {
+        let byte_start_bit = (detail.payload_byte_offset + byte_i).saturating_mul(8);
+        let mut bit_samples: Vec<StegoBitSample> = Vec::new();
+        let mut assembled: u8 = 0;
+        let mut first_val16: Option<u16> = None;
+
+        for k in 0..8usize {
+            let global_bit = byte_start_bit + k;
+            let scan_px_idx = global_bit / bpp;
+            if scan_px_idx >= total_pixels {
+                break;
+            }
+            let (ch, shift) = flat_slots[global_bit % bpp];
+            if ch >= 4 || shift >= 16 {
+                break;
+            }
+            let (px_x, px_y) = scan_index_to_pixel(scan_px_idx, w, h, loc.scan_order);
+            let linear_idx = (px_y as usize) * w + (px_x as usize);
+            let buf_a = buf_pixels
+                .and_then(|p| p.get(linear_idx * 4 + 3).copied())
+                .unwrap_or(255);
+            let val16 = native_rgba16_at_linear(ns, linear_idx, buf_a)[ch];
+            if first_val16.is_none() {
+                first_val16 = Some(val16);
+            }
+            let raw_bit = ((val16 >> shift) & 1) as u8;
+            let eff_bit = raw_bit ^ u8::from(detail.invert);
+            if loc.msb_first {
+                assembled = (assembled << 1) | eff_bit;
+            } else {
+                assembled |= eff_bit << k;
+            }
+
+            let raw_byte = if shift < 8 {
+                (val16 & 0xFF) as u8
+            } else {
+                (val16 >> 8) as u8
+            };
+            let bit_char = if eff_bit != 0 { '1' } else { '0' };
+            let bit_mask = 1u8 << (shift & 7);
+            if let Some(last) = bit_samples
+                .last_mut()
+                .filter(|s| s.pixel == (px_x, px_y) && s.channel_index == ch)
+            {
+                last.bit_mask |= bit_mask;
+                last.extracted_bits.push(bit_char);
+            } else {
+                let (lbl_zh, lbl_en) = if is_gray && ch == 0 {
+                    if shift < 8 {
+                        ("灰(Gray)低字节", "Gray low")
+                    } else {
+                        ("灰(Gray)高字节", "Gray high")
+                    }
+                } else {
+                    match (ch, shift < 8) {
+                        (0, true) => ("红(R)低字节", "R low"),
+                        (1, true) => ("绿(G)低字节", "G low"),
+                        (2, true) => ("蓝(B)低字节", "B low"),
+                        (3, true) => ("透(A)低字节", "A low"),
+                        (0, false) => ("红(R)高字节", "R high"),
+                        (1, false) => ("绿(G)高字节", "G high"),
+                        (2, false) => ("蓝(B)高字节", "B high"),
+                        (3, false) => ("透(A)高字节", "A high"),
+                        _ => ("?", "?"),
+                    }
+                };
+                bit_samples.push(StegoBitSample {
+                    pixel: (px_x, px_y),
+                    channel_index: ch,
+                    channel_label_zh: lbl_zh.to_string(),
+                    channel_label_en: lbl_en.to_string(),
+                    raw_value: raw_byte,
+                    bit_mask,
+                    extracted_bits: bit_char.to_string(),
+                });
+            }
+        }
+
+        if bit_samples.is_empty() {
+            break;
+        }
+
+        let bits_str = format!("{assembled:08b}");
+        let hex_str = format!("0x{assembled:02X}");
+        let char_disp = describe_byte_char(&detail.payload_sample, byte_i);
+        let first_px = bit_samples.first().map(|s| s.pixel).unwrap_or((0, 0));
+        let last_px = bit_samples.last().map(|s| s.pixel).unwrap_or(first_px);
+        let sample16_note_zh = first_val16
+            .map(|v| format!("（首样本 0x{v:04X}，低字节 0x{:02X}）", v & 0xFF))
+            .unwrap_or_default();
+        let sample16_note_en = first_val16
+            .map(|v| format!(" (first sample 0x{v:04X}, low byte 0x{:02X})", v & 0xFF))
+            .unwrap_or_default();
+
+        let pack_note_zh = match (loc.msb_first, detail.invert) {
+            (true, false) => "按高位优先依次拼得",
+            (false, false) => "按低位优先反序拼得",
+            (true, true) => "按位取反后依次拼得",
+            (false, true) => "按位取反并低位优先拼得",
+        };
+        let pack_note_en = match (loc.msb_first, detail.invert) {
+            (true, false) => "MSB-first ->",
+            (false, false) => "LSB-first reversed ->",
+            (true, true) => "Inverted MSB-first ->",
+            (false, true) => "Inverted LSB-first ->",
+        };
+
+        let px_span_zh = if first_px == last_px {
+            format!("像素 ({},{})", first_px.0, first_px.1)
+        } else {
+            format!(
+                "像素 ({},{})..({},{})",
+                first_px.0, first_px.1, last_px.0, last_px.1
+            )
+        };
+        let px_span_en = if first_px == last_px {
+            format!("pixel ({},{})", first_px.0, first_px.1)
+        } else {
+            format!(
+                "pixels ({},{})..({},{})",
+                first_px.0, first_px.1, last_px.0, last_px.1
+            )
+        };
+
+        steps.push(StegoProofStep {
+            title_zh: format!("第 {} 字节 → {char_disp} ({hex_str})", byte_i + 1),
+            title_en: format!("Byte #{} → {char_disp} ({hex_str})", byte_i + 1),
+            detail_zh: format!(
+                "从{px_span_zh}的 16-bit 低字节抽取 8 位{sample16_note_zh}，{pack_note_zh} {bits_str} = {hex_str} ({char_disp})"
+            ),
+            detail_en: format!(
+                "Extract 8 bits from 16-bit low byte at {px_span_en}{sample16_note_en}, {pack_note_en} {bits_str} = {hex_str} ({char_disp})"
+            ),
+            bit_samples,
+            assembled_bits: Some(bits_str),
+            result_byte_hex: Some(hex_str),
+            result_char: Some(char_disp),
+        });
+    }
+
+    steps
+}
+
+fn build_native_sub8_proof_steps(
+    ns: &NativeSampleBuffer,
+    detail: &DetailedZstegFinding,
+    loc: &PixelStegoLocation,
+) -> Vec<StegoProofStep> {
+    let w = ns.width as usize;
+    let h = ns.height as usize;
+    if !native_matches_dims(ns, w, h) {
+        return Vec::new();
+    }
+    let flat_slots: Vec<(usize, u8)> = detail
+        .channel_bits
+        .iter()
+        .flat_map(|(ch, shifts)| shifts.iter().map(move |&s| (*ch, s)))
+        .collect();
+    if flat_slots.is_empty() {
+        return Vec::new();
+    }
+    let bpp = flat_slots.len();
+    let total_pixels = w.saturating_mul(h);
+    let ch_stride = ns.channels_per_pixel as usize;
+    let step_count = detail.payload_byte_len.min(4);
+    let mut steps = Vec::with_capacity(step_count);
+
+    for byte_i in 0..step_count {
+        let byte_start_bit = (detail.payload_byte_offset + byte_i).saturating_mul(8);
+        let mut bit_samples: Vec<StegoBitSample> = Vec::new();
+        let mut assembled: u8 = 0;
+
+        for k in 0..8usize {
+            let global_bit = byte_start_bit + k;
+            let scan_px_idx = global_bit / bpp;
+            if scan_px_idx >= total_pixels {
+                break;
+            }
+            let (ch, shift) = flat_slots[global_bit % bpp];
+            if shift >= ns.bit_depth {
+                break;
+            }
+            let (px_x, px_y) = scan_index_to_pixel(scan_px_idx, w, h, loc.scan_order);
+            let linear_idx = (px_y as usize) * w + (px_x as usize);
+            let raw_val = ns.samples[linear_idx * ch_stride] as u8;
+            let raw_bit = (raw_val >> shift) & 1;
+            let eff_bit = raw_bit ^ u8::from(detail.invert);
+            if loc.msb_first {
+                assembled = (assembled << 1) | eff_bit;
+            } else {
+                assembled |= eff_bit << k;
+            }
+
+            let bit_char = if eff_bit != 0 { '1' } else { '0' };
+            let bit_mask = 1u8 << shift;
+            if let Some(last) = bit_samples
+                .last_mut()
+                .filter(|s| s.pixel == (px_x, px_y) && s.channel_index == ch)
+            {
+                last.bit_mask |= bit_mask;
+                last.extracted_bits.push(bit_char);
+            } else {
+                let (lbl_zh, lbl_en) = if ns.color_type == ColorType::Indexed {
+                    ("索引(Idx)", "Idx")
+                } else {
+                    ("灰度(Gray)", "Gray")
+                };
+                bit_samples.push(StegoBitSample {
+                    pixel: (px_x, px_y),
+                    channel_index: ch,
+                    channel_label_zh: lbl_zh.to_string(),
+                    channel_label_en: lbl_en.to_string(),
+                    raw_value: raw_val,
+                    bit_mask,
+                    extracted_bits: bit_char.to_string(),
+                });
+            }
+        }
+
+        if bit_samples.is_empty() {
+            break;
+        }
+
+        let bits_str = format!("{assembled:08b}");
+        let hex_str = format!("0x{assembled:02X}");
+        let char_disp = describe_byte_char(&detail.payload_sample, byte_i);
+        let first_px = bit_samples.first().map(|s| s.pixel).unwrap_or((0, 0));
+        let last_px = bit_samples.last().map(|s| s.pixel).unwrap_or(first_px);
+        let pack_note_zh = if loc.msb_first {
+            "按高位优先依次拼得"
+        } else {
+            "按低位优先反序拼得"
+        };
+        let pack_note_en = if loc.msb_first {
+            "MSB-first ->"
+        } else {
+            "LSB-first reversed ->"
+        };
+        let px_span_zh = if first_px == last_px {
+            format!("像素 ({},{})", first_px.0, first_px.1)
+        } else {
+            format!(
+                "像素 ({},{})..({},{})",
+                first_px.0, first_px.1, last_px.0, last_px.1
+            )
+        };
+        let px_span_en = if first_px == last_px {
+            format!("pixel ({},{})", first_px.0, first_px.1)
+        } else {
+            format!(
+                "pixels ({},{})..({},{})",
+                first_px.0, first_px.1, last_px.0, last_px.1
+            )
+        };
+
+        steps.push(StegoProofStep {
+            title_zh: format!("第 {} 字节 → {char_disp} ({hex_str})", byte_i + 1),
+            title_en: format!("Byte #{} → {char_disp} ({hex_str})", byte_i + 1),
+            detail_zh: format!(
+                "从{px_span_zh}的 {}-bit 原始采样抽取 8 位，{pack_note_zh} {bits_str} = {hex_str} ({char_disp})",
+                ns.bit_depth
+            ),
+            detail_en: format!(
+                "Extract 8 bits from {}-bit native samples at {px_span_en}, {pack_note_en} {bits_str} = {hex_str} ({char_disp})",
+                ns.bit_depth
+            ),
+            bit_samples,
+            assembled_bits: Some(bits_str),
+            result_byte_hex: Some(hex_str),
+            result_char: Some(char_disp),
+        });
+    }
+
+    steps
+}
+
+fn collect_native_16bit_findings(
+    ns: &NativeSampleBuffer,
+    decoded: Option<&RgbaImageBuffer>,
+    dedup: &mut PixelDedupState,
+    out: &mut Vec<DeepSearchFinding>,
+) {
+    if ns.bit_depth != 16 {
+        return;
+    }
+    let w = ns.width as usize;
+    let h = ns.height as usize;
+    if !native_matches_dims(ns, w, h) {
+        return;
+    }
+
+    // Fast skip when low bytes are all identical (e.g. all 0x00) or exact mirrors of high bytes (hi * 257)
+    let first_low = (ns.samples[0] & 0xFF) as u8;
+    let mut all_low_const = true;
+    let mut all_mirrored = true;
+    for &s in &ns.samples {
+        let lo = (s & 0xFF) as u8;
+        let hi = (s >> 8) as u8;
+        if lo != first_low {
+            all_low_const = false;
+        }
+        if lo != hi {
+            all_mirrored = false;
+        }
+        if !all_low_const && !all_mirrored {
+            break;
+        }
+    }
+    if all_low_const || all_mirrored {
+        return;
+    }
+
+    // Check if alpha channel is constant (for GA / RGBA)
+    let alpha_constant = match ns.color_type {
+        ColorType::GrayscaleAlpha => {
+            let a0 = ns.samples[1];
+            ns.samples.chunks_exact(2).all(|px| px[1] == a0)
+        }
+        ColorType::Rgba => {
+            let a0 = ns.samples[3];
+            ns.samples.chunks_exact(4).all(|px| px[3] == a0)
+        }
+        _ => true,
+    };
+
+    let channel_combos: Vec<(&str, &[usize], bool)> = match ns.color_type {
+        ColorType::Grayscale | ColorType::Indexed => vec![("Gray", &[0usize][..], true)],
+        ColorType::GrayscaleAlpha => {
+            let mut v = vec![("Gray", &[0usize][..], true)];
+            if !alpha_constant {
+                v.push(("A", &[3usize][..], false));
+                v.push(("GrayA", &[0usize, 3usize][..], false));
+            }
+            v
+        }
+        ColorType::Rgb => vec![
+            ("R", &[0usize][..], true),
+            ("G", &[1usize][..], true),
+            ("B", &[2usize][..], true),
+            ("RGB", &[0usize, 1, 2][..], true),
+            ("BGR", &[2usize, 1, 0][..], false),
+        ],
+        ColorType::Rgba => {
+            let mut v = vec![
+                ("R", &[0usize][..], true),
+                ("G", &[1usize][..], true),
+                ("B", &[2usize][..], true),
+                ("RGB", &[0usize, 1, 2][..], true),
+                ("BGR", &[2usize, 1, 0][..], false),
+            ];
+            if !alpha_constant {
+                v.push(("A", &[3usize][..], false));
+                v.push(("RGBA", &[0usize, 1, 2, 3][..], false));
+            }
+            v
+        }
+    };
+
+    let mut raw_findings: Vec<DetailedZstegFinding> = Vec::new();
+    let run_16_plan = |hits_out: &mut Vec<DetailedZstegFinding>,
+                       order: ZstegScanOrder,
+                       channel_spec: &str,
+                       bit_spec: &str,
+                       channel_bits: &[(usize, &[u8])],
+                       check_invert: bool,
+                       filter_monotonic: bool| {
+        let (msb_bytes, lsb_bytes) =
+            extract_native16_msb_lsb(ns, order, channel_bits, ZSTEG_PREFIX_BYTES);
+        let (channel_masks, channel_order, channel_count) = channel_layout_from_bits(channel_bits);
+        let owned_plan: Vec<(usize, Vec<u8>)> = channel_bits
+            .iter()
+            .map(|&(ch, bits)| (ch, bits.to_vec()))
+            .collect();
+
+        for (msb_first, prefix) in [(true, &msb_bytes), (false, &lsb_bytes)] {
+            if filter_monotonic && !msb_first {
+                // Full low-byte extraction only uses MSB-first natural byte order
+                continue;
+            }
+            let spec = ZstegStreamSpec {
+                scan_order: order,
+                channel_spec,
+                bit_spec,
+                msb_first,
+                invert: false,
+            };
+            if let Some(hit) = evaluate_zsteg_stream(prefix, &spec, || {
+                extract_native16_single(
+                    ns,
+                    decoded,
+                    order,
+                    channel_bits,
+                    msb_first,
+                    false,
+                    ZSTEG_MAX_CARVE_BYTES,
+                )
+            }) {
+                if filter_monotonic
+                    && hit.finding.payload_kind == ZstegPayloadKind::ReadableText
+                    && is_monotonic_ramp(hit.finding.preview.as_bytes())
+                {
+                    continue;
+                }
+                hits_out.push(DetailedZstegFinding {
+                    finding: hit.finding,
+                    bit_depth: 16,
+                    channel_masks,
+                    channel_masks_high: [0; 4],
+                    channel_order,
+                    channel_count,
+                    channel_bits: owned_plan.clone(),
+                    invert: false,
+                    is_palette_index: false,
+                    payload_byte_offset: hit.payload_byte_offset,
+                    payload_byte_len: hit.payload_byte_len,
+                    payload_sample: hit.payload_sample,
+                });
+            }
+
+            if check_invert {
+                let inv_prefix: Vec<u8> = prefix.iter().map(|&b| !b).collect();
+                let inv_spec = ZstegStreamSpec {
+                    scan_order: order,
+                    channel_spec,
+                    bit_spec,
+                    msb_first,
+                    invert: true,
+                };
+                if let Some(hit) = evaluate_zsteg_stream(&inv_prefix, &inv_spec, || {
+                    extract_native16_single(
+                        ns,
+                        decoded,
+                        order,
+                        channel_bits,
+                        msb_first,
+                        true,
+                        ZSTEG_MAX_CARVE_BYTES,
+                    )
+                }) {
+                    hits_out.push(DetailedZstegFinding {
+                        finding: hit.finding,
+                        bit_depth: 16,
+                        channel_masks,
+                        channel_masks_high: [0; 4],
+                        channel_order,
+                        channel_count,
+                        channel_bits: owned_plan.clone(),
+                        invert: true,
+                        is_palette_index: false,
+                        payload_byte_offset: hit.payload_byte_offset,
+                        payload_byte_len: hit.payload_byte_len,
+                        payload_sample: hit.payload_sample,
+                    });
+                }
+            }
+        }
+    };
+
+    const ORDERS_16: [ZstegScanOrder; 3] = [
+        ZstegScanOrder::Xy,
+        ZstegScanOrder::Yx,
+        ZstegScanOrder::YxBottomUp,
+    ];
+
+    // 1. Low-byte Bit 0 (16-bit LSB) across Xy, Yx, YxBottomUp
+    for &order in &ORDERS_16 {
+        for &(ch_name, ch_list, check_inv) in &channel_combos {
+            let plan: Vec<(usize, &[u8])> = ch_list.iter().map(|&c| (c, &[0u8][..])).collect();
+            run_16_plan(&mut raw_findings, order, ch_name, "b1", &plan, check_inv, false);
+        }
+    }
+
+    // 2. Low-byte Bit 1, b2 (bits 1..0), b4 (bits 3..0), and full low-byte b8 (bits 7..0) on Xy & Yx
+    for &order in &[ZstegScanOrder::Xy, ZstegScanOrder::Yx] {
+        for &(ch_name, ch_list, _) in &channel_combos {
+            if ch_name == "BGR" {
+                continue;
+            }
+            let p_bit1: Vec<(usize, &[u8])> = ch_list.iter().map(|&c| (c, &[1u8][..])).collect();
+            run_16_plan(&mut raw_findings, order, ch_name, "b1@bit1", &p_bit1, false, false);
+
+            let p_b2: Vec<(usize, &[u8])> = ch_list.iter().map(|&c| (c, &[1u8, 0][..])).collect();
+            run_16_plan(&mut raw_findings, order, ch_name, "b2", &p_b2, false, false);
+
+            let p_b4: Vec<(usize, &[u8])> =
+                ch_list.iter().map(|&c| (c, &[3u8, 2, 1, 0][..])).collect();
+            run_16_plan(&mut raw_findings, order, ch_name, "b4", &p_b4, false, false);
+
+            let p_b8: Vec<(usize, &[u8])> = ch_list
+                .iter()
+                .map(|&c| (c, &[7u8, 6, 5, 4, 3, 2, 1, 0][..]))
+                .collect();
+            run_16_plan(&mut raw_findings, order, ch_name, "b8low", &p_b8, false, true);
+        }
+    }
+
+    if raw_findings.is_empty() {
+        return;
+    }
+
+    // Deduplicate & rank best-first
+    let mut best_by_key: HashMap<(ZstegPayloadKind, String), DetailedZstegFinding> = HashMap::new();
+    for detailed in raw_findings {
+        let key = finding_dedup_key(&detailed.finding);
+        let new_rank = finding_rank_score(&detailed.finding);
+        match best_by_key.get(&key) {
+            Some(existing) if finding_rank_score(&existing.finding) >= new_rank => {}
+            _ => {
+                best_by_key.insert(key, detailed);
+            }
+        }
+    }
+    let mut sorted: Vec<DetailedZstegFinding> = best_by_key.into_values().collect();
+    sorted.sort_by(|a, b| {
+        finding_rank_score(&b.finding)
+            .cmp(&finding_rank_score(&a.finding))
+            .then_with(|| a.finding.label.cmp(&b.finding.label))
+    });
+
+    let mut emitted = 0usize;
+    for detail in sorted {
+        if emitted >= 4 {
+            break;
+        }
+        let flag_opt = find_flag_substring(detail.finding.preview.as_bytes())
+            .map(|(_, fl)| fl)
+            .or_else(|| {
+                detail
+                    .finding
+                    .zip_entries
+                    .iter()
+                    .find_map(|(_, bytes)| find_flag_substring(bytes).map(|(_, fl)| fl))
+            });
+        if let Some(ref fl) = flag_opt {
+            if !dedup.seen_flags.insert(fl.clone()) {
+                continue;
+            }
+        }
+        if let Some(ref carved) = detail.finding.carved_bytes {
+            let h32 = crc32fast::hash(carved);
+            if !dedup.seen_carved_crc.insert(h32) {
+                continue;
+            }
+        }
+        let trimmed_preview = detail.finding.preview.trim().to_string();
+        if detail.finding.payload_kind == ZstegPayloadKind::ReadableText
+            && (dedup.seen_flags.iter().any(|fl| fl.contains(&trimmed_preview))
+                || !dedup.seen_previews.insert(trimmed_preview))
+        {
+            continue;
+        }
+
+        let loc = compute_pixel_stego_location(w, h, &detail);
+        let (where_zh, where_en) = format_pixel_where(&loc);
+        let (method_zh, method_en, tech_spec) = format_pixel_method(&detail);
+        let proof_steps = build_native16_proof_steps(ns, decoded, &detail, &loc);
+
+        let openable_png_bytes = match detail.finding.payload_kind {
+            ZstegPayloadKind::PngImage => detail
+                .finding
+                .carved_bytes
+                .clone()
+                .filter(|b| PngDocument::from_bytes(b).is_ok()),
+            ZstegPayloadKind::ZipArchive => detail.finding.zip_entries.iter().find_map(|(_, b)| {
+                if b.starts_with(&PNG_SIGNATURE) && PngDocument::from_bytes(b).is_ok() {
+                    Some(b.clone())
+                } else {
+                    None
+                }
+            }),
+            ZstegPayloadKind::GzipArchive => detail
+                .finding
+                .carved_bytes
+                .as_deref()
+                .and_then(try_inflate_gzip)
+                .and_then(|(inflated, _)| carve_embedded_png(&inflated)),
+            ZstegPayloadKind::ZlibStream => detail
+                .finding
+                .carved_bytes
+                .as_deref()
+                .and_then(try_inflate_zlib)
+                .and_then(|(inflated, _)| carve_embedded_png(&inflated)),
+            _ => None,
+        };
+
+        let (headline_zh, headline_en, carved_ext) = match detail.finding.payload_kind {
+            ZstegPayloadKind::FlagText => (
+                "16-bit 低字节藏匿 Flag 文本".to_string(),
+                "16-bit Low Byte Hides Flag Text".to_string(),
+                Some("txt".to_string()),
+            ),
+            ZstegPayloadKind::ReadableText => (
+                "16-bit 低字节藏匿可读文本".to_string(),
+                "16-bit Low Byte Hides Readable Text".to_string(),
+                Some("txt".to_string()),
+            ),
+            ZstegPayloadKind::ZipArchive => {
+                if flag_opt.is_some() {
+                    (
+                        "16-bit 低字节藏匿 ZIP 压缩包 (含 Flag)".to_string(),
+                        "16-bit Low Byte Hides ZIP Archive (with Flag)".to_string(),
+                        Some("zip".to_string()),
+                    )
+                } else {
+                    (
+                        "16-bit 低字节藏匿 ZIP 压缩包".to_string(),
+                        "16-bit Low Byte Hides ZIP Archive".to_string(),
+                        Some("zip".to_string()),
+                    )
+                }
+            }
+            ZstegPayloadKind::PngImage => {
+                let dims_suffix = openable_png_bytes
+                    .as_deref()
+                    .and_then(png_dims_from_bytes)
+                    .map(|(pw, ph)| format!(" {pw}×{ph}"))
+                    .unwrap_or_default();
+                (
+                    format!("16-bit 低字节内嵌{dims_suffix} PNG 图片"),
+                    format!("16-bit Low Byte Hides{dims_suffix} PNG Image"),
+                    Some("png".to_string()),
+                )
+            }
+            ZstegPayloadKind::GzipArchive => (
+                "16-bit 低字节藏匿 GZIP 压缩流".to_string(),
+                "16-bit Low Byte Hides GZIP Stream".to_string(),
+                Some("gz".to_string()),
+            ),
+            ZstegPayloadKind::Bzip2Archive => (
+                "16-bit 低字节藏匿 BZip2 压缩流".to_string(),
+                "16-bit Low Byte Hides BZip2 Stream".to_string(),
+                Some("bz2".to_string()),
+            ),
+            ZstegPayloadKind::ZlibStream => (
+                "16-bit 低字节藏匿 Zlib 压缩流".to_string(),
+                "16-bit Low Byte Hides Zlib Stream".to_string(),
+                Some("zlib".to_string()),
+            ),
+        };
+
+        let copy_text = flag_opt.or_else(|| {
+            matches!(
+                detail.finding.payload_kind,
+                ZstegPayloadKind::FlagText | ZstegPayloadKind::ReadableText
+            )
+            .then(|| detail.finding.preview.clone())
+        });
+
+        let mut confidence = (detail.finding.confidence * 100.0).clamp(0.0, 100.0);
+        if detail.finding.payload_kind == ZstegPayloadKind::ZipArchive
+            && detail
+                .finding
+                .zip_entries
+                .iter()
+                .any(|(_, b)| find_flag_substring(b).is_some())
+        {
+            confidence = 100.0;
+        }
+
+        out.push(DeepSearchFinding {
+            id: 0,
+            category: DeepSearchCategory::PixelBits,
+            confidence,
+            headline_zh,
+            headline_en,
+            where_zh,
+            where_en,
+            method_zh,
+            method_en,
+            tech_spec,
+            explain_zh: "16-bit PNG 每个颜色通道有 65536 级精度，把秘密藏在低字节 (Bit 0..7) 中，人眼和普通 8-bit 看图软件完全察觉不到。".to_string(),
+            explain_en: "16-bit PNG stores 65,536 levels per color channel. Hiding data in the low byte (Bits 0..7) is invisible to human eyes and standard 8-bit image viewers.".to_string(),
+            preview_text: detail.finding.preview,
+            copy_text,
+            proof_steps,
+            target: DeepSearchTarget::PixelRegion(loc),
+            carved_bytes: detail.finding.carved_bytes,
+            carved_extension: carved_ext,
+            zip_entries: detail.finding.zip_entries,
+            openable_png_bytes,
+        });
+        emitted += 1;
+    }
+}
+
+fn collect_native_sub8bit_findings(
+    ns: &NativeSampleBuffer,
+    dedup: &mut PixelDedupState,
+    out: &mut Vec<DeepSearchFinding>,
+) {
+    if ns.bit_depth == 0 || ns.bit_depth >= 8 {
+        return;
+    }
+    if !matches!(ns.color_type, ColorType::Grayscale | ColorType::Indexed) {
+        return;
+    }
+    let w = ns.width as usize;
+    let h = ns.height as usize;
+    if !native_matches_dims(ns, w, h) {
+        return;
+    }
+
+    let is_indexed = ns.color_type == ColorType::Indexed;
+    let channel_spec = if is_indexed { "PaletteIndex" } else { "Gray" };
+    let mut bit_plans: Vec<(&str, &[u8])> = vec![("b1", &[0u8][..])];
+    if ns.bit_depth >= 2 {
+        bit_plans.push(("b2", &[1u8, 0][..]));
+    }
+    if ns.bit_depth >= 4 {
+        bit_plans.push(("b4", &[3u8, 2, 1, 0][..]));
+    }
+
+    const SUB8_ORDERS: [ZstegScanOrder; 3] = [
+        ZstegScanOrder::Xy,
+        ZstegScanOrder::Yx,
+        ZstegScanOrder::YxBottomUp,
+    ];
+
+    let mut raw_findings: Vec<DetailedZstegFinding> = Vec::new();
+    for &order in &SUB8_ORDERS {
+        for &(bit_spec, bits) in &bit_plans {
+            let (msb_bytes, lsb_bytes) =
+                extract_native_sub8_msb_lsb(ns, order, bits, ZSTEG_PREFIX_BYTES);
+            let mut mask = 0u8;
+            for &b in bits {
+                mask |= 1u8 << b;
+            }
+            for (msb_first, prefix) in [(true, &msb_bytes), (false, &lsb_bytes)] {
+                let spec = ZstegStreamSpec {
+                    scan_order: order,
+                    channel_spec,
+                    bit_spec,
+                    msb_first,
+                    invert: false,
+                };
+                let plan_single = [(0usize, bits)];
+                if let Some(hit) = evaluate_zsteg_stream(prefix, &spec, || {
+                    extract_native_sub8_single(
+                        ns,
+                        None,
+                        order,
+                        &plan_single,
+                        msb_first,
+                        false,
+                        ZSTEG_MAX_CARVE_BYTES,
+                    )
+                }) {
+                    raw_findings.push(DetailedZstegFinding {
+                        finding: hit.finding,
+                        bit_depth: ns.bit_depth,
+                        channel_masks: [mask, 0, 0, 0],
+                        channel_masks_high: [0; 4],
+                        channel_order: [0, 1, 2, 3],
+                        channel_count: 1,
+                        channel_bits: vec![(0, bits.to_vec())],
+                        invert: false,
+                        is_palette_index: is_indexed,
+                        payload_byte_offset: hit.payload_byte_offset,
+                        payload_byte_len: hit.payload_byte_len,
+                        payload_sample: hit.payload_sample,
+                    });
+                }
+            }
+        }
+    }
+
+    if raw_findings.is_empty() {
+        return;
+    }
+
+    let mut best_by_key: HashMap<(ZstegPayloadKind, String), DetailedZstegFinding> = HashMap::new();
+    for detailed in raw_findings {
+        let key = finding_dedup_key(&detailed.finding);
+        let new_rank = finding_rank_score(&detailed.finding);
+        match best_by_key.get(&key) {
+            Some(existing) if finding_rank_score(&existing.finding) >= new_rank => {}
+            _ => {
+                best_by_key.insert(key, detailed);
+            }
+        }
+    }
+    let mut sorted: Vec<DetailedZstegFinding> = best_by_key.into_values().collect();
+    sorted.sort_by(|a, b| {
+        finding_rank_score(&b.finding)
+            .cmp(&finding_rank_score(&a.finding))
+            .then_with(|| a.finding.label.cmp(&b.finding.label))
+    });
+
+    let mut emitted = 0usize;
+    for detail in sorted {
+        if emitted >= 3 {
+            break;
+        }
+        let flag_opt = find_flag_substring(detail.finding.preview.as_bytes())
+            .map(|(_, fl)| fl)
+            .or_else(|| {
+                detail
+                    .finding
+                    .zip_entries
+                    .iter()
+                    .find_map(|(_, bytes)| find_flag_substring(bytes).map(|(_, fl)| fl))
+            });
+        if let Some(ref fl) = flag_opt {
+            if !dedup.seen_flags.insert(fl.clone()) {
+                continue;
+            }
+        }
+        if let Some(ref carved) = detail.finding.carved_bytes {
+            let h32 = crc32fast::hash(carved);
+            if !dedup.seen_carved_crc.insert(h32) {
+                continue;
+            }
+        }
+        let trimmed_preview = detail.finding.preview.trim().to_string();
+        if detail.finding.payload_kind == ZstegPayloadKind::ReadableText
+            && (dedup.seen_flags.iter().any(|fl| fl.contains(&trimmed_preview))
+                || !dedup.seen_previews.insert(trimmed_preview))
+        {
+            continue;
+        }
+
+        let loc = compute_pixel_stego_location(w, h, &detail);
+        let (where_zh, where_en) = format_pixel_where(&loc);
+        let (method_zh, method_en, tech_spec) = format_pixel_method(&detail);
+        let proof_steps = build_native_sub8_proof_steps(ns, &detail, &loc);
+        let bd = ns.bit_depth;
+
+        let openable_png_bytes = match detail.finding.payload_kind {
+            ZstegPayloadKind::PngImage => detail
+                .finding
+                .carved_bytes
+                .clone()
+                .filter(|b| PngDocument::from_bytes(b).is_ok()),
+            ZstegPayloadKind::ZipArchive => detail.finding.zip_entries.iter().find_map(|(_, b)| {
+                if b.starts_with(&PNG_SIGNATURE) && PngDocument::from_bytes(b).is_ok() {
+                    Some(b.clone())
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+
+        let (headline_zh, headline_en, carved_ext) = match detail.finding.payload_kind {
+            ZstegPayloadKind::FlagText => (
+                format!("{bd}-bit 原生像素位藏匿 Flag 文本"),
+                format!("{bd}-bit Native Pixel Bits Hide Flag Text"),
+                Some("txt".to_string()),
+            ),
+            ZstegPayloadKind::ReadableText => (
+                format!("{bd}-bit 原生像素位藏匿可读文本"),
+                format!("{bd}-bit Native Pixel Bits Hide Readable Text"),
+                Some("txt".to_string()),
+            ),
+            ZstegPayloadKind::ZipArchive => (
+                format!("{bd}-bit 原生像素位藏匿 ZIP 压缩包"),
+                format!("{bd}-bit Native Pixel Bits Hide ZIP Archive"),
+                Some("zip".to_string()),
+            ),
+            ZstegPayloadKind::PngImage => (
+                format!("{bd}-bit 原生像素位内嵌 PNG 图片"),
+                format!("{bd}-bit Native Pixel Bits Hide PNG Image"),
+                Some("png".to_string()),
+            ),
+            ZstegPayloadKind::GzipArchive => (
+                format!("{bd}-bit 原生像素位藏匿 GZIP 压缩流"),
+                format!("{bd}-bit Native Pixel Bits Hide GZIP Stream"),
+                Some("gz".to_string()),
+            ),
+            ZstegPayloadKind::Bzip2Archive => (
+                format!("{bd}-bit 原生像素位藏匿 BZip2 压缩流"),
+                format!("{bd}-bit Native Pixel Bits Hide BZip2 Stream"),
+                Some("bz2".to_string()),
+            ),
+            ZstegPayloadKind::ZlibStream => (
+                format!("{bd}-bit 原生像素位藏匿 Zlib 压缩流"),
+                format!("{bd}-bit Native Pixel Bits Hide Zlib Stream"),
+                Some("zlib".to_string()),
+            ),
+        };
+
+        let (explain_zh, explain_en) = if is_indexed {
+            (
+                format!("{bd}-bit 索引色 PNG 每个像素仅占 {bd} 位调色板编号，把编号的低位替换成 0/1 比特流即可在有限色表中隐蔽藏匿数据。"),
+                format!("A {bd}-bit indexed PNG stores a {bd}-bit palette index per pixel; replacing its low bits hides a payload bitstream within the palette table."),
+            )
+        } else {
+            (
+                format!("{bd}-bit 灰度 PNG 直接按 {bd} 位原始亮度采样存储像素，从原始位平面依次抽取低位比特即可还原隐藏数据。"),
+                format!("A {bd}-bit grayscale PNG stores raw {bd}-bit sample values per pixel; extracting low bits from the native sample plane recovers the hidden stream."),
+            )
+        };
+
+        let copy_text = flag_opt.or_else(|| {
+            matches!(
+                detail.finding.payload_kind,
+                ZstegPayloadKind::FlagText | ZstegPayloadKind::ReadableText
+            )
+            .then(|| detail.finding.preview.clone())
+        });
+
+        out.push(DeepSearchFinding {
+            id: 0,
+            category: DeepSearchCategory::PixelBits,
+            confidence: (detail.finding.confidence * 100.0).clamp(0.0, 100.0),
+            headline_zh,
+            headline_en,
+            where_zh,
+            where_en,
+            method_zh,
+            method_en,
+            tech_spec,
+            explain_zh,
+            explain_en,
+            preview_text: detail.finding.preview,
+            copy_text,
+            proof_steps,
+            target: DeepSearchTarget::PixelRegion(loc),
+            carved_bytes: detail.finding.carved_bytes,
+            carved_extension: carved_ext,
+            zip_entries: detail.finding.zip_entries,
+            openable_png_bytes,
+        });
+        emitted += 1;
+    }
+}
+
+fn collect_scanline_padding_findings(
+    doc: &PngDocument,
+    chunk_offsets: &[usize],
+    out: &mut Vec<DeepSearchFinding>,
+) {
+    let Some(ihdr) = doc.parse_ihdr() else {
+        return;
+    };
+    if ihdr.bit_depth == 0 || ihdr.bit_depth >= 8 {
+        return;
+    }
+    let Ok(rep) = inspect_scanlines(doc) else {
+        return;
+    };
+    if rep.nonzero_padding_rows == 0 {
+        return;
+    }
+
+    let rows_with_padding = rep.rows.iter().filter(|r| r.padding_bit_count > 0).count();
+    let mut distinct_pad_counts: Vec<u8> = rep
+        .rows
+        .iter()
+        .filter(|r| r.padding_bit_count > 0)
+        .map(|r| r.padding_bit_count)
+        .collect();
+    distinct_pad_counts.sort_unstable();
+    distinct_pad_counts.dedup();
+    let pad_bits_desc_zh = if distinct_pad_counts.len() == 1 {
+        format!("{} 位", distinct_pad_counts[0])
+    } else {
+        distinct_pad_counts
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join("/")
+            + " 位"
+    };
+    let pad_bits_desc_en = if distinct_pad_counts.len() == 1 {
+        format!("{} bit(s)", distinct_pad_counts[0])
+    } else {
+        distinct_pad_counts
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join("/")
+            + " bits"
+    };
+
+    // Check MSB-first preview from ScanlineReport, plus LSB-first fallback if MSB preview is empty
+    let mut decoded_text = rep.padding_ascii_preview.clone();
+    let mut packed_bytes = rep.padding_bitstream_bytes.clone();
+    let mut bit_order_zh = "MSB 顺序";
+    let mut bit_order_en = "MSB-first";
+
+    if decoded_text.is_empty() {
+        let mut pad_bits_all = Vec::new();
+        for row in &rep.rows {
+            if row.padding_bit_count > 0 {
+                for shift in (0..row.padding_bit_count).rev() {
+                    pad_bits_all.push((row.trailing_padding_bits >> shift) & 1);
+                }
+            }
+        }
+        let lsb_bytes = pack_bits_lsb_first(&pad_bits_all);
+        let lsb_analysis = analyze_lsb_bytes(&lsb_bytes);
+        if lsb_analysis.suspicious && !lsb_analysis.best_run.is_empty() {
+            decoded_text = lsb_analysis.best_run;
+            packed_bytes = lsb_bytes;
+            bit_order_zh = "LSB 顺序";
+            bit_order_en = "LSB-first";
+        }
+    }
+
+    let flag_opt = find_flag_substring(decoded_text.as_bytes())
+        .or_else(|| find_flag_substring(&packed_bytes))
+        .map(|(_, fl)| fl);
+
+    let zip_entries = if packed_bytes.starts_with(b"PK\x03\x04") {
+        parse_zip_archive(&packed_bytes).0
+    } else {
+        Vec::new()
+    };
+    let openable_png_bytes = carve_embedded_png(&packed_bytes)
+        .filter(|b| PngDocument::from_bytes(b).is_ok());
+
+    let idat_indices: Vec<usize> = doc
+        .chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.chunk_type == crate::types::ChunkType::IDAT)
+        .map(|(idx, _)| idx)
+        .collect();
+    let first_idat_offset = idat_indices
+        .first()
+        .and_then(|&i| chunk_offsets.get(i).copied());
+
+    // Build concrete row-by-row proof steps (up to 4 non-zero padding rows + 1 summary step)
+    let mut proof_steps: Vec<StegoProofStep> = Vec::new();
+    for row in rep
+        .rows
+        .iter()
+        .filter(|r| r.padding_bit_count > 0 && r.trailing_padding_bits != 0)
+        .take(4)
+    {
+        let last_byte = row.unfiltered_bytes.last().copied().unwrap_or(0);
+        let pad_cnt = row.padding_bit_count as usize;
+        let pad_val = row.trailing_padding_bits;
+        let pad_bits_str = format!("{pad_val:0width$b}", width = pad_cnt);
+        let byte_bits_str = format!("{last_byte:08b}");
+        let row_label_zh = match row.pass {
+            Some(p) => format!("Pass {p} 第 {} 行 (总行 #{})", row.pass_row + 1, row.row_index + 1),
+            None => format!("第 {} 行 (y={})", row.pass_row + 1, row.pass_row),
+        };
+        let row_label_en = match row.pass {
+            Some(p) => format!("Pass {p} Row #{} (scanline #{})", row.pass_row + 1, row.row_index + 1),
+            None => format!("Row #{} (y={})", row.pass_row + 1, row.pass_row),
+        };
+        proof_steps.push(StegoProofStep {
+            title_zh: format!("{row_label_zh} · 尾字节 0x{last_byte:02X} → 填充位 {pad_bits_str}"),
+            title_en: format!("{row_label_en} · Tail byte 0x{last_byte:02X} → pad {pad_bits_str}"),
+            detail_zh: format!(
+                "未滤波扫描行尾字节 0x{last_byte:02X} ({byte_bits_str}) 的低 {pad_cnt} 位本应为 0，实测为 {pad_bits_str} (0x{pad_val:X})"
+            ),
+            detail_en: format!(
+                "Unfiltered scanline tail byte 0x{last_byte:02X} ({byte_bits_str}) low {pad_cnt} padding bit(s) should be 0, found {pad_bits_str} (0x{pad_val:X})"
+            ),
+            bit_samples: Vec::new(),
+            assembled_bits: Some(pad_bits_str.clone()),
+            result_byte_hex: Some(format!("0x{last_byte:02X}")),
+            result_char: Some(format!("pad={pad_bits_str}")),
+        });
+    }
+
+    if !packed_bytes.is_empty() {
+        let hex_short = format_hex_short(&packed_bytes, 16);
+        let summary_char = flag_opt
+            .clone()
+            .or_else(|| (!decoded_text.is_empty()).then(|| decoded_text.chars().take(24).collect()));
+        let detail_zh = if !decoded_text.is_empty() {
+            format!(
+                "按{bit_order_zh}拼接全部填充位共 {} 字节 [{hex_short}] → {}",
+                packed_bytes.len(),
+                decoded_text
+            )
+        } else {
+            format!(
+                "按{bit_order_zh}拼接全部填充位共 {} 字节 [{hex_short}]",
+                packed_bytes.len()
+            )
+        };
+        let detail_en = if !decoded_text.is_empty() {
+            format!(
+                "Concatenating all padding bits ({bit_order_en}) yields {} bytes [{hex_short}] → {}",
+                packed_bytes.len(),
+                decoded_text
+            )
+        } else {
+            format!(
+                "Concatenating all padding bits ({bit_order_en}) yields {} bytes [{hex_short}]",
+                packed_bytes.len()
+            )
+        };
+        proof_steps.push(StegoProofStep {
+            title_zh: format!("汇总 · 拼接 {} 条非零行尾填充位", rep.nonzero_padding_rows),
+            title_en: format!("Summary · Pack {} non-zero padding rows", rep.nonzero_padding_rows),
+            detail_zh,
+            detail_en,
+            bit_samples: Vec::new(),
+            assembled_bits: None,
+            result_byte_hex: Some(format_hex_short(&packed_bytes, 4)),
+            result_char: summary_char,
+        });
+    }
+
+    let preview_text = if let Some(ref fl) = flag_opt {
+        fl.clone()
+    } else if !decoded_text.is_empty() {
+        decoded_text.clone()
+    } else {
+        format!("Hex: {}", format_hex_short(&packed_bytes, 32))
+    };
+
+    let copy_text = flag_opt
+        .clone()
+        .or_else(|| (!decoded_text.is_empty()).then(|| decoded_text.clone()));
+
+    let confidence = if flag_opt.is_some() {
+        98.0
+    } else if !decoded_text.is_empty() || openable_png_bytes.is_some() || !zip_entries.is_empty() {
+        93.0
+    } else {
+        86.0
+    };
+
+    let carved_extension = if openable_png_bytes.is_some() {
+        Some("png".to_string())
+    } else if !zip_entries.is_empty() {
+        Some("zip".to_string())
+    } else if !decoded_text.is_empty() {
+        Some("txt".to_string())
+    } else {
+        Some("bin".to_string())
+    };
+
+    out.push(DeepSearchFinding {
+        id: 0,
+        category: DeepSearchCategory::PixelBits,
+        confidence,
+        headline_zh: "非 8-bit 扫描行尾填充位藏匿数据".to_string(),
+        headline_en: "Sub-8-bit Scanline Trailing Padding Bits Hide Data".to_string(),
+        where_zh: format!(
+            "共 {} / {} 条 {}-bit 扫描行尾含非零填充位（每行 {} 未使用尾位）",
+            rep.nonzero_padding_rows, rows_with_padding, rep.bit_depth, pad_bits_desc_zh
+        ),
+        where_en: format!(
+            "{} / {} {}-bit scanlines have non-zero trailing padding ({} unused/row)",
+            rep.nonzero_padding_rows, rows_with_padding, rep.bit_depth, pad_bits_desc_en
+        ),
+        method_zh: format!(
+            "{}-bit 扫描行每行末尾 {} 填充区（{bit_order_zh}拼接）",
+            rep.bit_depth, pad_bits_desc_zh
+        ),
+        method_en: format!(
+            "{}-bit scanline trailing {} padding region ({bit_order_en})",
+            rep.bit_depth, pad_bits_desc_en
+        ),
+        tech_spec: format!(
+            "{}-bit Scanline Padding · {} rows · {} B",
+            rep.bit_depth,
+            rep.nonzero_padding_rows,
+            packed_bytes.len()
+        ),
+        explain_zh: "在 1/2/4-bit PNG 中，每条扫描行最后一个字节里未填满像素的低位属于填充位，规范要求置 0 且看图软件会直接忽略它们，因此把秘密写进这些尾位不会改变任何可见像素。".to_string(),
+        explain_en: "In 1/2/4-bit PNGs, unused low bits at the end of each scanline's final byte are padding bits ignored by image viewers, allowing hidden data without altering any visible pixel.".to_string(),
+        preview_text,
+        copy_text,
+        proof_steps,
+        target: DeepSearchTarget::ChunkStructure {
+            chunk_indices: idat_indices,
+            highlight_label_zh: format!("扫描行尾填充位 ({} 行)", rep.nonzero_padding_rows),
+            highlight_label_en: format!("Scanline Padding Bits ({} rows)", rep.nonzero_padding_rows),
+            file_offset: first_idat_offset,
+            byte_len: packed_bytes.len(),
+            preview_png_bytes: openable_png_bytes.clone(),
+        },
+        carved_bytes: (!packed_bytes.is_empty()).then_some(packed_bytes),
+        carved_extension,
+        zip_entries,
+        openable_png_bytes,
+    });
+}
+
 fn collect_pixel_bits_findings(
     doc: &PngDocument,
     buf: &RgbaImageBuffer,
+    native: Option<&NativeSampleBuffer>,
+    dedup: &mut PixelDedupState,
     out: &mut Vec<DeepSearchFinding>,
 ) {
     let Some((w, h)) = effective_dims(buf) else {
         return;
     };
 
-    // Recover palette indices for indexed PNGs (bounded size) so PaletteIndex stego is also found
-    let palette_indices = if doc
+    // Recover palette indices for indexed PNGs (preferring native samples to avoid re-decoding)
+    let palette_indices = if let Some(ns) = native.filter(|n| {
+        n.color_type == ColorType::Indexed && native_matches_dims(n, w, h)
+    }) {
+        Some(ns.samples.iter().take(w * h).map(|&v| v as u8).collect::<Vec<u8>>())
+    } else if doc
         .parse_ihdr()
         .is_some_and(|ih| ih.color_type == ColorType::Indexed)
         && (w as u64).saturating_mul(h as u64) <= 4_000_000
@@ -5079,8 +6986,6 @@ fn collect_pixel_bits_findings(
         return;
     }
 
-    let mut seen_flags: HashSet<String> = HashSet::new();
-    let mut seen_carved_crc: HashSet<u32> = HashSet::new();
     let mut emitted_pixel = 0usize;
 
     for detail in detailed_hits {
@@ -5100,21 +7005,24 @@ fn collect_pixel_bits_findings(
 
         // Deduplicate near-identical pixel hits sharing the same flag or carved binary hash
         if let Some(ref fl) = flag_opt {
-            if !seen_flags.insert(fl.clone()) {
+            if !dedup.seen_flags.insert(fl.clone()) {
                 continue;
             }
         }
         if let Some(ref carved) = detail.finding.carved_bytes {
             let h32 = crc32fast::hash(carved);
-            if !seen_carved_crc.insert(h32) {
+            if !dedup.seen_carved_crc.insert(h32) {
                 continue;
             }
         }
         // If we already found a high-confidence flag, skip weaker ReadableText fragments that are substrings of it
+        let trimmed_preview = detail.finding.preview.trim().to_string();
         if detail.finding.payload_kind == ZstegPayloadKind::ReadableText
-            && seen_flags
+            && (dedup
+                .seen_flags
                 .iter()
-                .any(|fl| fl.contains(detail.finding.preview.trim()))
+                .any(|fl| fl.contains(&trimmed_preview))
+                || !dedup.seen_previews.insert(trimmed_preview))
         {
             continue;
         }
@@ -5482,23 +7390,27 @@ fn deep_finding_priority_tier(f: &DeepSearchFinding) -> u8 {
     }
 }
 
-/// Runs the unified **深度搜索 (Deep Search)** steganography engine across all 6 forensic axes:
+/// Runs the unified **深度搜索 (Deep Search)** steganography engine across all forensic axes,
+/// including full native 1/2/4/8/16-bit depth inspection:
 /// 1. Chunk metadata side-channels (`IDAT` lengths, `IDAT` CRC-32 bytes, `IDAT` CRC validity bits)
 /// 2. Unused post-zlib `IDAT` streams & non-empty `IEND` pointers/payloads
 /// 3. `IEND` trailing appended data
 /// 4. APNG animation forensics (flash frames, `fcTL` delay text/bits, `(x, y)` coordinate scatter)
-/// 5. Deep pixel bit-plane / LSB / sparse-bitmask / palette-index search (when `decoded` is `Some`)
-/// 6. Decoded pixel-buffer raw BMP/RGB file-signature carving (when `decoded` is `Some`)
+/// 5. 1/2/4-bit scanline trailing padding-bit steganography (via [`inspect_scanlines`])
+/// 6. Native 16-bit low-byte (`Bit 0..7`) & 1/2/4-bit native sample LSB search (when `native` is `Some`)
+/// 7. Deep 8-bit pixel bit-plane / LSB / sparse-bitmask / palette-index & pixel-buffer carving (when `decoded` is `Some`)
 ///
 /// Deduplicates overlapping hits, ranks high-confidence flags and carved artifacts first,
 /// assigns stable 1-based finding IDs, and builds concrete real-image `StegoProofStep` walkthroughs.
-pub fn run_deep_search(
+pub fn run_deep_search_native(
     doc: &PngDocument,
     decoded: Option<&RgbaImageBuffer>,
+    native: Option<&NativeSampleBuffer>,
 ) -> DeepSearchReport {
     let mut findings: Vec<DeepSearchFinding> = Vec::new();
     let mut unused_idat_stride_noise: Vec<(usize, String)> = Vec::new();
     let chunk_offsets = compute_chunk_file_offsets(doc);
+    let mut pixel_dedup = PixelDedupState::new();
 
     // 1. Chunk metadata side-channels (misc42, misc43, misc44)
     collect_chunk_side_channel_findings(doc, &chunk_offsets, &mut findings);
@@ -5512,9 +7424,21 @@ pub fn run_deep_search(
     // 4. APNG animation stego (misc38, misc40, misc47)
     collect_apng_findings(doc, &mut findings);
 
-    // 5 & 6. Pixel-domain bit-plane/LSB & raw pixel-buffer carving (misc45, misc53-56)
+    // 5. Sub-8-bit (1/2/4-bit) scanline trailing padding-bit stego
+    collect_scanline_padding_findings(doc, &chunk_offsets, &mut findings);
+
+    // 6. Native 16-bit low-byte & 1/2/4-bit native sample LSB stego
+    if let Some(ns) = native {
+        if ns.bit_depth == 16 {
+            collect_native_16bit_findings(ns, decoded, &mut pixel_dedup, &mut findings);
+        } else if ns.bit_depth < 8 {
+            collect_native_sub8bit_findings(ns, &mut pixel_dedup, &mut findings);
+        }
+    }
+
+    // 7. 8-bit pixel-domain bit-plane/LSB & raw pixel-buffer carving (misc45, misc53-56)
     if let Some(buf) = decoded {
-        collect_pixel_bits_findings(doc, buf, &mut findings);
+        collect_pixel_bits_findings(doc, buf, native, &mut pixel_dedup, &mut findings);
         collect_pixel_buffer_findings(buf, &mut findings);
     }
 
@@ -5531,18 +7455,29 @@ pub fn run_deep_search(
         finding.id = (idx + 1) as u64;
     }
 
-    let (scanned_axes_zh, scanned_axes_en) = if decoded.is_some() {
+    let (scanned_axes_zh, scanned_axes_en) = if let Some(ns) = native.filter(|n| n.bit_depth != 8) {
         (
-            "已扫描像素位平面、像素缓冲区、PNG 数据块侧信道、未使用 IDAT、文件尾与 APNG 帧特征"
+            format!(
+                "已扫描 {}-bit 原生位平面、扫描行尾填充位、像素缓冲区、PNG 数据块侧信道、未使用 IDAT、文件尾与 APNG 帧特征",
+                ns.bit_depth
+            ),
+            format!(
+                "Scanned {}-bit native bit-planes, scanline padding bits, pixel buffers, PNG chunk side-channels, unused IDAT, EOF trailer & APNG headers",
+                ns.bit_depth
+            ),
+        )
+    } else if decoded.is_some() {
+        (
+            "已扫描像素位平面、扫描行尾填充位、像素缓冲区、PNG 数据块侧信道、未使用 IDAT、文件尾与 APNG 帧特征"
                 .to_string(),
-            "Scanned pixel bit-planes, pixel buffers, PNG chunk side-channels, unused IDAT, EOF trailer & APNG headers"
+            "Scanned pixel bit-planes, scanline padding bits, pixel buffers, PNG chunk side-channels, unused IDAT, EOF trailer & APNG headers"
                 .to_string(),
         )
     } else {
         (
-            "已扫描 PNG 数据块侧信道、未使用 IDAT、文件尾与 APNG 帧特征（像素解码不可用）"
+            "已扫描 PNG 数据块侧信道、扫描行尾填充位、未使用 IDAT、文件尾与 APNG 帧特征（像素解码不可用）"
                 .to_string(),
-            "Scanned PNG chunk side-channels, unused IDAT, EOF trailer & APNG headers (pixel decode unavailable)"
+            "Scanned PNG chunk side-channels, scanline padding bits, unused IDAT, EOF trailer & APNG headers (pixel decode unavailable)"
                 .to_string(),
         )
     };
@@ -5552,6 +7487,31 @@ pub fn run_deep_search(
         scanned_axes_zh,
         scanned_axes_en,
         unused_idat_stride_noise,
+    }
+}
+
+/// Runs the unified **深度搜索 (Deep Search)** steganography engine (backward-compatible wrapper
+/// delegating to [`run_deep_search_native`] with `native = None`).
+pub fn run_deep_search(
+    doc: &PngDocument,
+    decoded: Option<&RgbaImageBuffer>,
+) -> DeepSearchReport {
+    run_deep_search_native(doc, decoded, None)
+}
+
+/// Renders an in-image spotlight overlay for a discovered [`PixelStegoLocation`] with native
+/// bit-depth support (so `BitPlaneXray` renders exact 16-bit low-byte or 1/2/4-bit bit planes
+/// when `native` is supplied).
+pub fn render_stego_spotlight_overlay_native(
+    buf: &RgbaImageBuffer,
+    native: Option<&NativeSampleBuffer>,
+    loc: &PixelStegoLocation,
+    mode: StegoOverlayVisualMode,
+) -> RgbaImageBuffer {
+    match mode {
+        StegoOverlayVisualMode::SubtleAmplify => render_subtle_diff_overlay(buf),
+        StegoOverlayVisualMode::RegionSpotlight => render_region_spotlight(buf, loc),
+        StegoOverlayVisualMode::BitPlaneXray => render_bitplane_mask_xray_native(buf, native, loc),
     }
 }
 
@@ -5567,11 +7527,7 @@ pub fn render_stego_spotlight_overlay(
     loc: &PixelStegoLocation,
     mode: StegoOverlayVisualMode,
 ) -> RgbaImageBuffer {
-    match mode {
-        StegoOverlayVisualMode::SubtleAmplify => render_subtle_diff_overlay(buf),
-        StegoOverlayVisualMode::RegionSpotlight => render_region_spotlight(buf, loc),
-        StegoOverlayVisualMode::BitPlaneXray => render_bitplane_mask_xray(buf, loc),
-    }
+    render_stego_spotlight_overlay_native(buf, None, loc, mode)
 }
 
 fn render_region_spotlight(
@@ -5693,8 +7649,9 @@ fn render_region_spotlight(
     }
 }
 
-fn render_bitplane_mask_xray(
+fn render_bitplane_mask_xray_native(
     buf: &RgbaImageBuffer,
+    native: Option<&NativeSampleBuffer>,
     loc: &PixelStegoLocation,
 ) -> RgbaImageBuffer {
     let Some((w, h)) = effective_dims(buf) else {
@@ -5702,9 +7659,28 @@ fn render_bitplane_mask_xray(
     };
 
     let count = loc.channel_count.clamp(1, 4);
+    let use_native_16 = (loc.bit_depth == 16 || loc.channel_masks_high != [0; 4])
+        && native.is_some_and(|ns| ns.bit_depth == 16 && native_matches_dims(ns, w, h));
+    let use_native_sub8 = loc.bit_depth > 0
+        && loc.bit_depth < 8
+        && native.is_some_and(|ns| {
+            ns.bit_depth == loc.bit_depth
+                && matches!(ns.color_type, ColorType::Grayscale | ColorType::Indexed)
+                && native_matches_dims(ns, w, h)
+        });
+
     let mut active_slots: Vec<(usize, Vec<u8>)> = Vec::with_capacity(count);
     for &ch in &loc.channel_order[..count] {
-        if ch < 4 && loc.channel_masks[ch] != 0 {
+        if ch >= 4 {
+            continue;
+        }
+        if use_native_16 {
+            let mask16 =
+                (loc.channel_masks[ch] as u16) | ((loc.channel_masks_high[ch] as u16) << 8);
+            if mask16 != 0 {
+                active_slots.push((ch, bits_from_mask16(mask16, true)));
+            }
+        } else if loc.channel_masks[ch] != 0 {
             active_slots.push((ch, bits_from_mask(loc.channel_masks[ch], true)));
         }
     }
@@ -5721,14 +7697,47 @@ fn render_bitplane_mask_xray(
         let off = lin * 4;
         let mut packed: u32 = 0;
         let mut set_bits: u32 = 0;
-        for (ch, shifts) in &active_slots {
-            let val = buf.pixels[off + *ch];
-            for &shift in shifts {
-                let bit = u32::from((val >> shift) & 1);
-                if total_bits <= 16 {
-                    packed = (packed << 1) | bit;
+
+        if use_native_16 {
+            let ns = native.unwrap();
+            let rgba16 = native_rgba16_at_linear(ns, lin, buf.pixels[off + 3]);
+            for (ch, shifts) in &active_slots {
+                let val = rgba16[*ch];
+                for &shift in shifts {
+                    let bit = u32::from((val >> shift) & 1);
+                    if total_bits <= 16 {
+                        packed = (packed << 1) | bit;
+                    }
+                    set_bits += bit;
                 }
-                set_bits += bit;
+            }
+        } else if use_native_sub8 {
+            let ns = native.unwrap();
+            let raw = ns.samples[lin * ns.channels_per_pixel as usize];
+            for (ch, shifts) in &active_slots {
+                let val = if *ch == 3 {
+                    u16::from(buf.pixels[off + 3])
+                } else {
+                    raw
+                };
+                for &shift in shifts {
+                    let bit = u32::from((val >> shift) & 1);
+                    if total_bits <= 16 {
+                        packed = (packed << 1) | bit;
+                    }
+                    set_bits += bit;
+                }
+            }
+        } else {
+            for (ch, shifts) in &active_slots {
+                let val = buf.pixels[off + *ch];
+                for &shift in shifts {
+                    let bit = u32::from((val >> shift) & 1);
+                    if total_bits <= 16 {
+                        packed = (packed << 1) | bit;
+                    }
+                    set_bits += bit;
+                }
             }
         }
 
@@ -6160,6 +8169,7 @@ mod tests {
             &img_mask,
             &CustomLsbConfig {
                 channel_masks: [0b0001_0110, 0b0001_0110, 0, 0],
+                channel_masks_high: [0; 4],
                 channel_order: [0, 1, 2, 3],
                 channel_count: 2,
                 scan_order: ZstegScanOrder::Xy,
@@ -6221,6 +8231,7 @@ mod tests {
             &img,
             &CustomLsbConfig {
                 channel_masks: [1, 1, 1, 0],
+                channel_masks_high: [0; 4],
                 channel_order: [0, 1, 2, 3],
                 channel_count: 3,
                 scan_order: ZstegScanOrder::YxBottomUp,
@@ -6356,6 +8367,7 @@ mod tests {
                 &inv_img,
                 &CustomLsbConfig {
                     channel_masks: [1, 0, 0, 0],
+                    channel_masks_high: [0; 4],
                     channel_order: [0, 1, 2, 3],
                     channel_count: 1,
                     scan_order: ZstegScanOrder::Xy,
@@ -6564,6 +8576,7 @@ mod tests {
                 &dec.image,
                 &CustomLsbConfig {
                     channel_masks: [0b0001_0110, 0b0001_0110, 0, 0],
+                    channel_masks_high: [0; 4],
                     channel_order: [0, 1, 2, 3],
                     channel_count: 2,
                     scan_order: ZstegScanOrder::Xy,
@@ -6912,7 +8925,9 @@ mod tests {
             image_width: 64,
             image_height: 32,
             scan_order: ZstegScanOrder::Xy,
+            bit_depth: 8,
             channel_masks: [0x01, 0, 0, 0],
+            channel_masks_high: [0; 4],
             channel_order: [0, 1, 2, 3],
             channel_count: 1,
             msb_first: true,
@@ -7263,6 +9278,512 @@ mod tests {
                     "unexpected exclamation mark in user-facing string: {field:?}"
                 );
             }
+        }
+    }
+
+    fn build_synthetic_raw_png(
+        ihdr: crate::types::IhdrInfo,
+        raw_scanlines: &[u8],
+        plte: Option<&[u8]>,
+    ) -> PngDocument {
+        use crate::types::ChunkType;
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw_scanlines).unwrap();
+        let idat = enc.finish().unwrap();
+
+        let mut doc = PngDocument::new_empty();
+        let mut idx = 0;
+        doc.insert_chunk(idx, ChunkType::IHDR, ihdr.to_bytes().to_vec())
+            .unwrap();
+        idx += 1;
+        if let Some(pal) = plte {
+            doc.insert_chunk(idx, ChunkType::PLTE, pal.to_vec())
+                .unwrap();
+            idx += 1;
+        }
+        doc.insert_chunk(idx, ChunkType::IDAT, idat).unwrap();
+        idx += 1;
+        doc.insert_chunk(idx, ChunkType::IEND, Vec::new()).unwrap();
+        doc
+    }
+
+    fn assert_finding_has_no_exclamations(f: &DeepSearchFinding) {
+        for field in [
+            &f.headline_zh,
+            &f.headline_en,
+            &f.where_zh,
+            &f.where_en,
+            &f.method_zh,
+            &f.method_en,
+            &f.explain_zh,
+            &f.explain_en,
+        ] {
+            assert!(
+                !field.contains('!') && !field.contains('！'),
+                "unexpected exclamation mark in finding field: {field:?}"
+            );
+        }
+        for step in &f.proof_steps {
+            for field in [&step.title_zh, &step.title_en, &step.detail_zh, &step.detail_en] {
+                assert!(
+                    !field.contains('!') && !field.contains('！'),
+                    "unexpected exclamation mark in proof step: {field:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_16bit_low_byte_bit_plane_custom_extract_deep_search_and_xray() {
+        use crate::types::IhdrInfo;
+
+        let w = 64u32;
+        let h = 16u32;
+        let ihdr = IhdrInfo {
+            width: w,
+            height: h,
+            bit_depth: 16,
+            color_type: ColorType::Rgb,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+
+        // Hide ctfshow flag exclusively in 16-bit Red low-byte Bit 0 (high byte stays constant 0x80!)
+        let flag = b"ctfshow{16bit_low_byte_lsb_secret}\0";
+        let mut flag_bits = Vec::with_capacity(flag.len() * 8);
+        for &b in flag {
+            for shift in (0..8).rev() {
+                flag_bits.push((b >> shift) & 1);
+            }
+        }
+
+        let mut raw = Vec::new();
+        for y in 0..h {
+            raw.push(0); // Filter None
+            for x in 0..w {
+                let px_idx = (y * w + x) as usize;
+                let r_lo = flag_bits.get(px_idx).copied().unwrap_or(0);
+                // High byte is always 0x80 (even -> Bit 8 = 0 everywhere!)
+                let r16: u16 = (0x80u16 << 8) | u16::from(r_lo);
+                let g16: u16 = 0x6000;
+                let b16: u16 = 0x4000;
+                raw.extend_from_slice(&r16.to_be_bytes());
+                raw.extend_from_slice(&g16.to_be_bytes());
+                raw.extend_from_slice(&b16.to_be_bytes());
+            }
+        }
+
+        let doc = build_synthetic_raw_png(ihdr, &raw, None);
+        let dec = decode_document(&doc, &PreviewOptions::default()).unwrap();
+        let ns = dec
+            .native_samples
+            .as_ref()
+            .expect("16-bit decode must populate native_samples");
+        assert_eq!(ns.bit_depth, 16);
+
+        // 1. render_bit_plane_native(..., bit 0) reveals exact low-byte signal while bit 8 is completely clean
+        let bp0 = render_bit_plane_native(&dec.image, Some(ns), BitPlaneChannel::Red, 0);
+        let bp8 = render_bit_plane_native(&dec.image, Some(ns), BitPlaneChannel::Red, 8);
+        let bp15 = render_bit_plane_native(&dec.image, Some(ns), BitPlaneChannel::Red, 15);
+        // 'c' = 0x63 = 0b0110_0011 -> pixel 0 is 0 (12), pixel 1 is 1 (255), pixel 2 is 1 (255)
+        assert_eq!(bp0.get_pixel(0, 0).unwrap(), [12, 12, 12, 255]);
+        assert_eq!(bp0.get_pixel(1, 0).unwrap(), [255, 255, 255, 255]);
+        assert_eq!(bp0.get_pixel(2, 0).unwrap(), [255, 255, 255, 255]);
+        // High byte is 0x80 everywhere: bit 8 = 0 (clean uniform dark), bit 15 = 1 (clean uniform white)
+        for x in 0..16u32 {
+            assert_eq!(bp8.get_pixel(x, 0).unwrap(), [12, 12, 12, 255]);
+            assert_eq!(bp15.get_pixel(x, 0).unwrap(), [255, 255, 255, 255]);
+        }
+
+        // 2. CustomLsbConfig 16-bit helpers & extract_custom_lsb_native
+        let mut cfg = CustomLsbConfig {
+            channel_masks: [0; 4],
+            channel_masks_high: [0; 4],
+            channel_order: [0, 1, 2, 3],
+            channel_count: 1,
+            scan_order: ZstegScanOrder::Xy,
+            msb_first: true,
+            invert: false,
+            max_bytes: 64,
+        };
+        cfg.set_bit(0, 0, true);
+        assert!(cfg.has_bit(0, 0));
+        assert!(!cfg.has_bit(0, 8));
+        assert_eq!(cfg.mask16(0), 0x0001);
+        let res_lo = extract_custom_lsb_native(&dec.image, Some(ns), &cfg);
+        assert!(res_lo
+            .ascii_preview
+            .starts_with("ctfshow{16bit_low_byte_lsb_secret}"));
+
+        // Switching to bit 8 (high-byte LSB) yields all zeros
+        cfg.set_bit(0, 0, false);
+        cfg.set_bit(0, 8, true);
+        assert_eq!(cfg.mask16(0), 0x0100);
+        assert!(cfg.has_bit(0, 8));
+        let res_hi = extract_custom_lsb_native(&dec.image, Some(ns), &cfg);
+        assert!(res_hi.bytes.iter().all(|&b| b == 0));
+
+        // 3. run_deep_search (8-bit only) misses the low-byte secret; run_deep_search_native finds it
+        let rep_8 = run_deep_search(&doc, Some(&dec.image));
+        assert!(
+            rep_8.findings.is_empty(),
+            "8-bit deep search must not see 16-bit low-byte stego"
+        );
+
+        let rep_16 = run_deep_search_native(&doc, Some(&dec.image), Some(ns));
+        let top = rep_16
+            .findings
+            .first()
+            .expect("run_deep_search_native must detect 16-bit low-byte flag");
+        assert_eq!(top.category, DeepSearchCategory::PixelBits);
+        assert_eq!(
+            top.copy_text.as_deref(),
+            Some("ctfshow{16bit_low_byte_lsb_secret}")
+        );
+        assert!(top.explain_zh.contains("65536"));
+        assert_finding_has_no_exclamations(top);
+
+        let DeepSearchTarget::PixelRegion(ref loc) = top.target else {
+            panic!("expected PixelRegion target for 16-bit finding");
+        };
+        assert_eq!(loc.bit_depth, 16);
+        assert_eq!(loc.channel_masks, [1, 0, 0, 0]);
+        assert_eq!(loc.channel_masks_high, [0; 4]);
+        assert_eq!(top.proof_steps.len(), 4);
+        assert_eq!(top.proof_steps[0].result_char.as_deref(), Some("'c'"));
+        assert_eq!(top.proof_steps[1].result_char.as_deref(), Some("'t'"));
+        assert_eq!(top.proof_steps[2].result_char.as_deref(), Some("'f'"));
+        assert_eq!(top.proof_steps[3].result_char.as_deref(), Some("'s'"));
+
+        // 4. to_custom_lsb_config & BitPlaneXray overlay reproduce the exact 16-bit signal
+        let replay = extract_custom_lsb_native(&dec.image, Some(ns), &loc.to_custom_lsb_config());
+        assert!(replay
+            .ascii_preview
+            .starts_with("ctfshow{16bit_low_byte_lsb_secret}"));
+
+        let xray = render_stego_spotlight_overlay_native(
+            &dec.image,
+            Some(ns),
+            loc,
+            StegoOverlayVisualMode::BitPlaneXray,
+        );
+        assert_eq!(xray.get_pixel(0, 0).unwrap(), [12, 18, 30, 255]); // bit 0 = 0
+        assert_eq!(xray.get_pixel(1, 0).unwrap(), [240, 248, 255, 255]); // bit 0 = 1
+    }
+
+    #[test]
+    fn sub8bit_scanline_padding_stego_detected_for_1bit_and_4bit_with_proof_steps() {
+        use crate::types::IhdrInfo;
+
+        // 1. 1-bit Grayscale PNG, width=5 -> 3 trailing padding bits per row
+        // Hide "ctfshow{pad1}" (13 bytes = 104 bits -> needs ceil(104/3) = 35 rows)
+        {
+            let msg = b"ctfshow{pad1}";
+            let mut bits = Vec::new();
+            for &b in msg {
+                for s in (0..8).rev() {
+                    bits.push((b >> s) & 1);
+                }
+            }
+            let h = 40u32;
+            let ihdr = IhdrInfo {
+                width: 5,
+                height: h,
+                bit_depth: 1,
+                color_type: ColorType::Grayscale,
+                compression: 0,
+                filter: 0,
+                interlace: 0,
+            };
+            let mut raw = Vec::new();
+            let mut bit_pos = 0usize;
+            for _y in 0..h {
+                raw.push(0); // Filter None
+                let mut pad = 0u8;
+                for _ in 0..3 {
+                    let b = bits.get(bit_pos).copied().unwrap_or(0);
+                    pad = (pad << 1) | b;
+                    bit_pos += 1;
+                }
+                // Top 5 bits = visible pixels (10101), bottom 3 bits = hidden padding
+                raw.push(0b1010_1000 | pad);
+            }
+
+            let doc = build_synthetic_raw_png(ihdr, &raw, None);
+            let dec = decode_document(&doc, &PreviewOptions::default()).unwrap();
+            let rep =
+                run_deep_search_native(&doc, Some(&dec.image), dec.native_samples.as_ref());
+            let hit = rep
+                .findings
+                .iter()
+                .find(|f| f.headline_zh == "非 8-bit 扫描行尾填充位藏匿数据")
+                .expect("must detect 1-bit scanline trailing padding-bit stego");
+            assert_eq!(hit.copy_text.as_deref(), Some("ctfshow{pad1}"));
+            assert!(hit.where_zh.contains("3 位"));
+            assert!(hit.proof_steps.len() >= 4);
+            assert_finding_has_no_exclamations(hit);
+        }
+
+        // 2. 4-bit Indexed PNG, width=3 -> 4 trailing padding bits per row (nibble/row)
+        // Hide "ctfshow{pad4_nibble}" (20 bytes = 40 nibbles = 40 rows)
+        {
+            let msg = b"ctfshow{pad4_nibble}";
+            let h = (msg.len() * 2) as u32;
+            let ihdr = IhdrInfo {
+                width: 3,
+                height: h,
+                bit_depth: 4,
+                color_type: ColorType::Indexed,
+                compression: 0,
+                filter: 0,
+                interlace: 0,
+            };
+            let plte = [0u8, 0, 0, 255, 255, 255, 120, 180, 240, 240, 120, 80];
+            let mut raw = Vec::new();
+            for (row_idx, nibble) in msg
+                .iter()
+                .flat_map(|&b| [(b >> 4) & 0x0F, b & 0x0F])
+                .enumerate()
+            {
+                raw.push(0); // Filter None
+                let b0 = ((row_idx as u8 & 1) << 4) | 0x02; // pixels 0 & 1
+                let b1 = 0x30 | nibble; // pixel 2 = 3, trailing 4-bit pad = nibble
+                raw.push(b0);
+                raw.push(b1);
+            }
+
+            let doc = build_synthetic_raw_png(ihdr, &raw, Some(&plte));
+            let dec = decode_document(&doc, &PreviewOptions::default()).unwrap();
+            let rep =
+                run_deep_search_native(&doc, Some(&dec.image), dec.native_samples.as_ref());
+            let hit = rep
+                .findings
+                .iter()
+                .find(|f| f.headline_zh == "非 8-bit 扫描行尾填充位藏匿数据")
+                .expect("must detect 4-bit scanline trailing padding-bit stego");
+            assert_eq!(hit.copy_text.as_deref(), Some("ctfshow{pad4_nibble}"));
+            assert!(hit.where_zh.contains("4 位"));
+            assert!(hit.proof_steps.len() >= 4);
+            assert_finding_has_no_exclamations(hit);
+        }
+    }
+
+    #[test]
+    fn native_sub8bit_bitplane_extraction_and_deep_search_work() {
+        use crate::types::IhdrInfo;
+
+        // 4-bit Grayscale PNG hiding flag in native bit 0
+        let w = 64u32;
+        let h = 8u32;
+        let flag = b"ctfshow{gray4_native_lsb}\0";
+        let mut bits = Vec::new();
+        for &b in flag {
+            for s in (0..8).rev() {
+                bits.push((b >> s) & 1);
+            }
+        }
+        let ihdr = IhdrInfo {
+            width: w,
+            height: h,
+            bit_depth: 4,
+            color_type: ColorType::Grayscale,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        let mut raw = Vec::new();
+        for y in 0..h {
+            raw.push(0);
+            for x_pair in 0..(w / 2) {
+                let p0 = (y * w + x_pair * 2) as usize;
+                let p1 = p0 + 1;
+                let s0 = 0b1010 | bits.get(p0).copied().unwrap_or(0);
+                let s1 = 0b1010 | bits.get(p1).copied().unwrap_or(0);
+                raw.push((s0 << 4) | s1);
+            }
+        }
+        let doc = build_synthetic_raw_png(ihdr, &raw, None);
+        let dec = decode_document(&doc, &PreviewOptions::default()).unwrap();
+        let ns = dec.native_samples.as_ref().unwrap();
+
+        // Bit 0 reflects embedded flag, bit 3 is constant 1 (0b1010)
+        let bp0 = render_bit_plane_native(&dec.image, Some(ns), BitPlaneChannel::Red, 0);
+        let bp3 = render_bit_plane_native(&dec.image, Some(ns), BitPlaneChannel::Red, 3);
+        assert_eq!(bp0.get_pixel(0, 0).unwrap(), [12, 12, 12, 255]); // 'c' MSB = 0
+        assert_eq!(bp0.get_pixel(1, 0).unwrap(), [255, 255, 255, 255]); // 'c' bit 6 = 1
+        assert_eq!(bp3.get_pixel(0, 0).unwrap(), [255, 255, 255, 255]);
+
+        let rep = run_deep_search_native(&doc, Some(&dec.image), Some(ns));
+        let top = rep.findings.first().expect("must find 4-bit native LSB flag");
+        assert_eq!(top.copy_text.as_deref(), Some("ctfshow{gray4_native_lsb}"));
+        let DeepSearchTarget::PixelRegion(ref loc) = top.target else {
+            panic!("expected PixelRegion");
+        };
+        assert_eq!(loc.bit_depth, 4);
+        assert_finding_has_no_exclamations(top);
+
+        let extracted = extract_custom_lsb_native(&dec.image, Some(ns), &loc.to_custom_lsb_config());
+        assert!(extracted
+            .ascii_preview
+            .starts_with("ctfshow{gray4_native_lsb}"));
+    }
+
+    #[test]
+    fn clean_1_2_4_8_16bit_synthetic_pngs_produce_zero_false_positives() {
+        use crate::samples::generate_sample_png;
+        use crate::types::IhdrInfo;
+
+        // 1. Clean 1-bit Grayscale (odd width=13 with zeroed trailing padding bits)
+        {
+            let ihdr = IhdrInfo {
+                width: 13,
+                height: 24,
+                bit_depth: 1,
+                color_type: ColorType::Grayscale,
+                compression: 0,
+                filter: 0,
+                interlace: 0,
+            };
+            let mut raw = Vec::new();
+            for y in 0..24u32 {
+                raw.push(0);
+                let byte0 = if y % 2 == 0 { 0xAA } else { 0x55 };
+                let byte1 = if y % 2 == 0 { 0xA8 } else { 0x50 }; // low 3 padding bits strictly 0
+                raw.push(byte0);
+                raw.push(byte1);
+            }
+            let doc = build_synthetic_raw_png(ihdr, &raw, None);
+            let dec = decode_document(&doc, &PreviewOptions::default()).unwrap();
+            let rep =
+                run_deep_search_native(&doc, Some(&dec.image), dec.native_samples.as_ref());
+            assert!(
+                rep.findings.is_empty(),
+                "clean 1-bit PNG produced false positive(s): {:?}",
+                rep.findings.iter().map(|f| (&f.headline_en, &f.preview_text)).collect::<Vec<_>>()
+            );
+        }
+
+        // 2. Clean 2-bit Grayscale (width=11 -> 2 trailing padding bits, all 0)
+        {
+            let ihdr = IhdrInfo {
+                width: 11,
+                height: 24,
+                bit_depth: 2,
+                color_type: ColorType::Grayscale,
+                compression: 0,
+                filter: 0,
+                interlace: 0,
+            };
+            let mut raw = Vec::new();
+            for y in 0..24u32 {
+                raw.push(0);
+                raw.push(0x1B ^ ((y & 1) as u8 * 0x55));
+                raw.push(0xE4);
+                raw.push(0xD8); // low 2 padding bits = 00
+            }
+            let doc = build_synthetic_raw_png(ihdr, &raw, None);
+            let dec = decode_document(&doc, &PreviewOptions::default()).unwrap();
+            let rep =
+                run_deep_search_native(&doc, Some(&dec.image), dec.native_samples.as_ref());
+            assert!(
+                rep.findings.is_empty(),
+                "clean 2-bit PNG produced false positive(s): {:?}",
+                rep.findings.iter().map(|f| (&f.headline_en, &f.preview_text)).collect::<Vec<_>>()
+            );
+        }
+
+        // 3. Clean 4-bit Indexed (width=15 -> 4 trailing padding bits, all 0)
+        {
+            let ihdr = IhdrInfo {
+                width: 15,
+                height: 24,
+                bit_depth: 4,
+                color_type: ColorType::Indexed,
+                compression: 0,
+                filter: 0,
+                interlace: 0,
+            };
+            let mut plte = Vec::new();
+            for i in 0..16u8 {
+                plte.extend_from_slice(&[i * 16, 255 - i * 16, i.wrapping_mul(37)]);
+            }
+            let mut raw = Vec::new();
+            for y in 0..24u32 {
+                raw.push(0);
+                for x_pair in 0..7u32 {
+                    let i0 = ((x_pair * 2 + y) & 0x0F) as u8;
+                    let i1 = ((x_pair * 2 + 1 + y) & 0x0F) as u8;
+                    raw.push((i0 << 4) | i1);
+                }
+                let last_px = ((14 + y) & 0x0F) as u8;
+                raw.push(last_px << 4); // low 4 padding bits strictly 0
+            }
+            let doc = build_synthetic_raw_png(ihdr, &raw, Some(&plte));
+            let dec = decode_document(&doc, &PreviewOptions::default()).unwrap();
+            let rep =
+                run_deep_search_native(&doc, Some(&dec.image), dec.native_samples.as_ref());
+            assert!(
+                rep.findings.is_empty(),
+                "clean 4-bit PNG produced false positive(s): {:?}",
+                rep.findings.iter().map(|f| (&f.headline_en, &f.preview_text)).collect::<Vec<_>>()
+            );
+        }
+
+        // 4. Clean 16-bit RGBA linear gradient & PRNG noise (both must have 0 false positives)
+        {
+            let w = 256u32;
+            let h = 16u32;
+            let ihdr = IhdrInfo {
+                width: w,
+                height: h,
+                bit_depth: 16,
+                color_type: ColorType::Rgba,
+                compression: 0,
+                filter: 0,
+                interlace: 0,
+            };
+            // Smooth 16-bit ramp where low byte traverses 0..=255 (including 65..=90 'A'..'Z')!
+            let mut raw = Vec::new();
+            for y in 0..h {
+                raw.push(0);
+                for x in 0..w {
+                    let r = ((y * 256) + x) as u16;
+                    let g = (x * 257) as u16;
+                    let b = ((255 - x) * 257) as u16;
+                    let a = 0xFFFFu16;
+                    raw.extend_from_slice(&r.to_be_bytes());
+                    raw.extend_from_slice(&g.to_be_bytes());
+                    raw.extend_from_slice(&b.to_be_bytes());
+                    raw.extend_from_slice(&a.to_be_bytes());
+                }
+            }
+            let doc = build_synthetic_raw_png(ihdr, &raw, None);
+            let dec = decode_document(&doc, &PreviewOptions::default()).unwrap();
+            let rep =
+                run_deep_search_native(&doc, Some(&dec.image), dec.native_samples.as_ref());
+            assert!(
+                rep.findings.is_empty(),
+                "clean 16-bit gradient PNG produced false positive(s): {:?}",
+                rep.findings.iter().map(|f| (&f.headline_en, &f.preview_text)).collect::<Vec<_>>()
+            );
+        }
+
+        // 5. Built-in clean samples via run_deep_search_native
+        for clean_id in ["studio_demo", "pixel_palette", "ai_artwork", "bouncing_apng"] {
+            let doc = generate_sample_png(clean_id).unwrap();
+            let dec = decode_document(&doc, &PreviewOptions::default()).unwrap();
+            let rep =
+                run_deep_search_native(&doc, Some(&dec.image), dec.native_samples.as_ref());
+            assert!(
+                rep.findings.is_empty(),
+                "clean sample '{clean_id}' produced false positive(s): {:?}",
+                rep.findings.iter().map(|f| (&f.headline_en, &f.preview_text)).collect::<Vec<_>>()
+            );
         }
     }
 }

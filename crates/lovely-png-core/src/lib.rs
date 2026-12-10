@@ -9,6 +9,7 @@ pub mod parser;
 pub mod preset_blocks;
 pub mod repair;
 pub mod samples;
+pub mod scanline;
 pub mod types;
 pub mod validator;
 
@@ -28,6 +29,11 @@ pub use parser::compute_crc;
 pub use preset_blocks::*;
 pub use repair::*;
 pub use samples::{generate_sample_png, list_sample_presets};
+pub use scanline::{
+    export_raw_unfiltered_scanlines, format_scanline_hex_lines, inspect_scanlines,
+    patch_scanline_filter_bytes, reencode_idat_with_filter, zero_scanline_padding_bits,
+    FilterReencodeResult, ScanlineReport, ScanlineRowInfo,
+};
 pub use types::*;
 pub use validator::{evaluate_chunk_drop, validate_document};
 

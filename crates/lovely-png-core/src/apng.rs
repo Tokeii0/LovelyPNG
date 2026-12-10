@@ -1,6 +1,9 @@
-use crate::decoder::decode_idat_stream;
+use crate::decoder::{apply_preview_options, decode_idat_stream_for_apng, parse_bkgd};
 use crate::optimize::refresh_chunk_crc;
-use crate::types::{ChunkId, ChunkType, CoreError, IhdrInfo, PngChunk, PngDocument, RgbaImageBuffer};
+use crate::types::{
+    ChunkId, ChunkType, ColorType, CoreError, IhdrInfo, PngChunk, PngDocument, PreviewOptions,
+    RgbaImageBuffer,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -116,6 +119,16 @@ impl ApngFrameInfo {
     }
 }
 
+/// Single composited APNG animation frame with timing and per-frame decode diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApngDecodedFrame {
+    pub frame_index: usize,
+    pub image: RgbaImageBuffer,
+    pub delay_ms: u32,
+    pub warnings: Vec<String>,
+    pub truncated: bool,
+}
+
 /// Complete structural summary of an Animated PNG (`acTL` + `fcTL` + `IDAT`/`fdAT`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApngAnimation {
@@ -169,7 +182,17 @@ fn parse_fctl_chunk(
 /// Parses APNG animation headers and frame chunk mappings from a `PngDocument`.
 /// Returns `None` if the document is not an APNG (missing valid 8-byte `acTL`).
 pub fn parse_apng_info(doc: &PngDocument) -> Option<ApngAnimation> {
-    let actl = doc.first_chunk(ChunkType::ACTL)?;
+    parse_apng_info_with_disabled(doc, &[])
+}
+
+fn parse_apng_info_with_disabled(
+    doc: &PngDocument,
+    disabled_chunk_ids: &[ChunkId],
+) -> Option<ApngAnimation> {
+    let actl = doc
+        .chunks
+        .iter()
+        .find(|c| c.chunk_type == ChunkType::ACTL && !disabled_chunk_ids.contains(&c.id))?;
     if actl.data.len() != 8 {
         return None;
     }
@@ -180,42 +203,65 @@ pub fn parse_apng_info(doc: &PngDocument) -> Option<ApngAnimation> {
         .chunks
         .iter()
         .position(|c| c.chunk_type == ChunkType::IDAT);
-    let first_fctl_idx = doc
-        .chunks
-        .iter()
-        .position(|c| c.chunk_type == ChunkType::FCTL);
+    let first_valid_fctl_idx = doc.chunks.iter().position(|c| {
+        c.chunk_type == ChunkType::FCTL
+            && !disabled_chunk_ids.contains(&c.id)
+            && c.data.len() == 26
+    });
 
-    let default_image_is_frame_0 = match (first_fctl_idx, first_idat_idx) {
+    let default_image_is_frame_0 = match (first_valid_fctl_idx, first_idat_idx) {
         (Some(fctl_i), Some(idat_i)) => fctl_i < idat_i,
         _ => false,
     };
 
     let mut frames: Vec<ApngFrameInfo> = Vec::new();
     let mut seen_idat = false;
+    // Tracks whether the most recent fcTL was valid and active; if a malformed or muted fcTL
+    // appears, we break frame ownership so subsequent fdAT chunks are NEVER merged into the
+    // previous valid frame.
+    let mut current_frame_valid = false;
 
     for chunk in &doc.chunks {
+        let is_disabled = disabled_chunk_ids.contains(&chunk.id);
         match chunk.chunk_type {
+            ChunkType::IEND => {
+                if !is_disabled {
+                    break;
+                }
+            }
             ChunkType::FCTL => {
+                if is_disabled {
+                    current_frame_valid = false;
+                    continue;
+                }
                 let uses_idat = !seen_idat && default_image_is_frame_0 && frames.is_empty();
                 let frame_idx = frames.len();
                 if let Some(info) = parse_fctl_chunk(chunk, frame_idx, uses_idat) {
                     frames.push(info);
+                    current_frame_valid = true;
+                } else {
+                    // Malformed fcTL (data.len() != 26): isolate following fdAT/IDAT chunks.
+                    current_frame_valid = false;
                 }
             }
             ChunkType::IDAT => {
                 seen_idat = true;
-                if let Some(last) = frames.last_mut() {
-                    if last.uses_idat {
-                        last.data_chunk_ids.push(chunk.id);
-                        last.payload_bytes += chunk.data.len();
+                if !is_disabled && current_frame_valid {
+                    if let Some(last) = frames.last_mut() {
+                        if last.uses_idat {
+                            last.data_chunk_ids.push(chunk.id);
+                            last.payload_bytes += chunk.data.len();
+                        }
                     }
                 }
             }
             ChunkType::FDAT => {
-                if let Some(last) = frames.last_mut() {
-                    if !last.uses_idat {
-                        last.data_chunk_ids.push(chunk.id);
-                        last.payload_bytes += chunk.data.len().saturating_sub(4);
+                if !is_disabled && current_frame_valid {
+                    if let Some(last) = frames.last_mut() {
+                        if !last.uses_idat {
+                            last.data_chunk_ids.push(chunk.id);
+                            last.payload_bytes += chunk.data.len().saturating_sub(4);
+                        }
                     }
                 }
             }
@@ -271,6 +317,42 @@ fn blend_over(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
     ]
 }
 
+#[inline]
+fn blend_over_u16(src: [u16; 4], dst: [u16; 4]) -> [u16; 4] {
+    let sa = src[3];
+    if sa == u16::MAX {
+        return src;
+    }
+    if sa == 0 {
+        return dst;
+    }
+    let da = dst[3];
+    if da == 0 {
+        return src;
+    }
+
+    let sa_f = sa as f64 / 65535.0;
+    let da_f = da as f64 / 65535.0;
+    let inv_sa = 1.0 - sa_f;
+    let out_a = sa_f + da_f * inv_sa;
+    if out_a <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+
+    let mix = |sc: u16, dc: u16| -> u16 {
+        ((sc as f64 * sa_f + dc as f64 * da_f * inv_sa) / out_a)
+            .round()
+            .clamp(0.0, 65535.0) as u16
+    };
+
+    [
+        mix(src[0], dst[0]),
+        mix(src[1], dst[1]),
+        mix(src[2], dst[2]),
+        (out_a * 65535.0).round().clamp(0.0, 65535.0) as u16,
+    ]
+}
+
 fn clear_rect(canvas: &mut RgbaImageBuffer, x_off: u32, y_off: u32, width: u32, height: u32) {
     let cw = canvas.width;
     let ch = canvas.height;
@@ -283,16 +365,75 @@ fn clear_rect(canvas: &mut RgbaImageBuffer, x_off: u32, y_off: u32, width: u32, 
     }
 }
 
+fn clear_rect_u16(
+    canvas16: &mut [u16],
+    cw: u32,
+    ch: u32,
+    x_off: u32,
+    y_off: u32,
+    width: u32,
+    height: u32,
+) {
+    let x_end = x_off.saturating_add(width).min(cw);
+    let y_end = y_off.saturating_add(height).min(ch);
+    let cw_usize = cw as usize;
+    for y in y_off.min(ch)..y_end {
+        let row_base = (y as usize) * cw_usize;
+        for x in x_off.min(cw)..x_end {
+            let off = (row_base + (x as usize)) * 4;
+            if off + 4 <= canvas16.len() {
+                canvas16[off..off + 4].fill(0);
+            }
+        }
+    }
+}
+
+fn canvas16_to_rgba8(canvas16: &[u16], width: u32, height: u32) -> RgbaImageBuffer {
+    let mut pixels = Vec::with_capacity(canvas16.len());
+    for &sample in canvas16 {
+        pixels.push((sample >> 8) as u8);
+    }
+    RgbaImageBuffer {
+        width,
+        height,
+        pixels,
+    }
+}
+
+fn build_apng_grayscale_fallback_palette(bit_depth: u8) -> Vec<[u8; 3]> {
+    let count = match bit_depth {
+        1 => 2,
+        2 => 4,
+        4 => 16,
+        _ => 256,
+    };
+    let mut pal = Vec::with_capacity(256);
+    for i in 0..256usize {
+        let v = if i < count {
+            ((i * 255) / (count - 1).max(1)) as u8
+        } else {
+            i as u8
+        };
+        pal.push([v, v, v]);
+    }
+    pal
+}
+
 const MAX_APNG_CANVAS_PIXELS: u64 = 64_000_000;
 const MAX_APNG_TOTAL_RGBA_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap across all decoded frames
 
 /// Decodes and composites every APNG frame over the `IHDR` canvas, applying `x_offset`,
-/// `y_offset`, `ApngBlendOp` (`Source`/`Over`), and `ApngDisposeOp` (`None`/`Background`/`Previous`).
-///
-/// Returns `Vec<(composited_rgba_frame, delay_ms)>`.
-pub fn decode_apng_frames(doc: &PngDocument) -> Result<Vec<(RgbaImageBuffer, u32)>, CoreError> {
+/// `y_offset`, `ApngBlendOp` (`Source`/`Over`), `ApngDisposeOp` (`None`/`Background`/`Previous`),
+/// exact 16-bit Porter-Duff compositing when `ihdr.bit_depth == 16`, and all `PreviewOptions`
+/// (including `disabled_chunk_ids`, `apply_trns`, `gAMA`, `bKGD`, and channel views).
+pub fn decode_apng_frames_with_options(
+    doc: &PngDocument,
+    opts: &PreviewOptions,
+) -> Result<Vec<ApngDecodedFrame>, CoreError> {
     let ihdr_chunk = doc
-        .first_chunk(ChunkType::IHDR)
+        .chunks
+        .iter()
+        .find(|c| c.chunk_type == ChunkType::IHDR && !opts.disabled_chunk_ids.contains(&c.id))
         .ok_or(CoreError::MissingIhdr)?;
     let ihdr = IhdrInfo::from_bytes(&ihdr_chunk.data)?;
 
@@ -322,7 +463,7 @@ pub fn decode_apng_frames(doc: &PngDocument) -> Result<Vec<(RgbaImageBuffer, u32
         )));
     }
 
-    let anim = parse_apng_info(doc).ok_or_else(|| {
+    let anim = parse_apng_info_with_disabled(doc, &opts.disabled_chunk_ids).ok_or_else(|| {
         CoreError::InvalidChunkData("Document does not contain a valid APNG acTL chunk".to_string())
     })?;
 
@@ -342,36 +483,134 @@ pub fn decode_apng_frames(doc: &PngDocument) -> Result<Vec<(RgbaImageBuffer, u32
         });
     }
 
-    let palette_rgb: Option<Vec<[u8; 3]>> = doc.first_chunk(ChunkType::PLTE).map(|plte| {
-        plte.data
-            .chunks_exact(3)
-            .map(|c| [c[0], c[1], c[2]])
-            .collect()
-    });
-    if ihdr.color_type == crate::types::ColorType::Indexed
+    // Collect pre-IDAT active ancillary chunks respecting chunk order and `disabled_chunk_ids`.
+    let mut palette_rgb: Option<Vec<[u8; 3]>> = None;
+    let mut plte_muted = false;
+    let mut trns_raw: Option<Vec<u8>> = None;
+    let mut file_gamma: Option<f32> = None;
+    let mut file_bkgd: Option<[u8; 3]> = None;
+
+    for chunk in &doc.chunks {
+        let is_disabled = opts.disabled_chunk_ids.contains(&chunk.id);
+        if is_disabled {
+            if chunk.chunk_type == ChunkType::PLTE {
+                plte_muted = true;
+            }
+            continue;
+        }
+        if matches!(chunk.chunk_type, ChunkType::IDAT | ChunkType::IEND) {
+            break;
+        }
+        match chunk.chunk_type {
+            ChunkType::PLTE => {
+                if palette_rgb.is_none() {
+                    palette_rgb = Some(
+                        chunk
+                            .data
+                            .chunks_exact(3)
+                            .map(|c| [c[0], c[1], c[2]])
+                            .collect(),
+                    );
+                }
+            }
+            ChunkType::TRNS => {
+                if trns_raw.is_none()
+                    && (ihdr.color_type != ColorType::Indexed || palette_rgb.is_some())
+                {
+                    trns_raw = Some(chunk.data.clone());
+                }
+            }
+            ChunkType::GAMA => {
+                if file_gamma.is_none() && chunk.data.len() == 4 {
+                    let raw = u32::from_be_bytes([
+                        chunk.data[0],
+                        chunk.data[1],
+                        chunk.data[2],
+                        chunk.data[3],
+                    ]);
+                    if raw > 0 {
+                        file_gamma = Some(raw as f32 / 100_000.0);
+                    }
+                }
+            }
+            ChunkType::BKGD => {
+                if file_bkgd.is_none()
+                    && (ihdr.color_type != ColorType::Indexed || palette_rgb.is_some())
+                {
+                    file_bkgd = parse_bkgd(&ihdr, &chunk.data, palette_rgb.as_deref());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let fallback_palette = if ihdr.color_type == ColorType::Indexed
         && palette_rgb.as_ref().is_none_or(|p| p.is_empty())
     {
-        return Err(CoreError::MissingPlte);
-    }
-    let trns_raw: Option<&[u8]> = doc.first_chunk(ChunkType::TRNS).map(|c| c.data.as_slice());
+        if plte_muted {
+            Some(build_apng_grayscale_fallback_palette(ihdr.bit_depth))
+        } else {
+            return Err(CoreError::MissingPlte);
+        }
+    } else {
+        None
+    };
+    let active_palette = palette_rgb.as_deref().or(fallback_palette.as_deref());
+    let active_trns = if opts.apply_trns {
+        trns_raw.as_deref()
+    } else {
+        None
+    };
 
-    let mut canvas = RgbaImageBuffer::new_transparent(ihdr.width, ihdr.height);
-    let mut output: Vec<(RgbaImageBuffer, u32)> = Vec::with_capacity(anim.frames.len());
+    let use_16bit = ihdr.bit_depth == 16;
+    let cw = ihdr.width;
+    let ch = ihdr.height;
+    let mut canvas8 = if use_16bit {
+        RgbaImageBuffer::new_transparent(0, 0)
+    } else {
+        RgbaImageBuffer::new_transparent(cw, ch)
+    };
+    let mut canvas16: Vec<u16> = if use_16bit {
+        vec![0u16; (cw as usize).saturating_mul(ch as usize).saturating_mul(4)]
+    } else {
+        Vec::new()
+    };
+
+    let mut output: Vec<ApngDecodedFrame> = Vec::with_capacity(anim.frames.len());
+
+    let snapshot_display = |use_16: bool, c16: &[u16], c8: &RgbaImageBuffer| -> RgbaImageBuffer {
+        let mut img = if use_16 {
+            canvas16_to_rgba8(c16, cw, ch)
+        } else {
+            c8.clone()
+        };
+        apply_preview_options(&mut img, opts, file_gamma, file_bkgd, None);
+        img
+    };
 
     for (idx, frame) in anim.frames.iter().enumerate() {
-        if frame.width == 0 || frame.height == 0 {
-            return Err(CoreError::InvalidChunkData(format!(
-                "APNG frame {} has zero dimension ({}x{})",
-                frame.frame_index, frame.width, frame.height
-            )));
-        }
         if (frame.width as u64).saturating_mul(frame.height as u64) > MAX_APNG_CANVAS_PIXELS {
             return Err(CoreError::ImageTooLarge {
                 width: frame.width,
                 height: frame.height,
             });
         }
-        // Assemble zlib stream from this frame's IDAT or fdAT chunks
+
+        if frame.width == 0 || frame.height == 0 {
+            output.push(ApngDecodedFrame {
+                frame_index: frame.frame_index,
+                image: snapshot_display(use_16bit, &canvas16, &canvas8),
+                delay_ms: frame.delay_ms(),
+                warnings: vec![format!(
+                    "APNG frame {} has zero dimension ({}x{}); preserving previous canvas.",
+                    frame.frame_index, frame.width, frame.height
+                )],
+                truncated: true,
+            });
+            continue;
+        }
+
+        // Assemble zlib stream from this frame's active IDAT or fdAT chunks
         let mut compressed = Vec::with_capacity(frame.payload_bytes);
         for &cid in &frame.data_chunk_ids {
             if let Some(chunk) = doc.chunk_by_id(cid) {
@@ -384,10 +623,17 @@ pub fn decode_apng_frames(doc: &PngDocument) -> Result<Vec<(RgbaImageBuffer, u32
         }
 
         if compressed.is_empty() {
-            return Err(CoreError::InvalidChunkData(format!(
-                "APNG frame {} has no pixel data chunks",
-                frame.frame_index
-            )));
+            output.push(ApngDecodedFrame {
+                frame_index: frame.frame_index,
+                image: snapshot_display(use_16bit, &canvas16, &canvas8),
+                delay_ms: frame.delay_ms(),
+                warnings: vec![format!(
+                    "APNG frame {} has no active pixel data chunks; preserving previous canvas.",
+                    frame.frame_index
+                )],
+                truncated: true,
+            });
+            continue;
         }
 
         let frame_ihdr = IhdrInfo {
@@ -395,14 +641,28 @@ pub fn decode_apng_frames(doc: &PngDocument) -> Result<Vec<(RgbaImageBuffer, u32
             height: frame.height,
             ..ihdr
         };
-        let sub_raw = decode_idat_stream(
+        let outcome = match decode_idat_stream_for_apng(
             &frame_ihdr,
             &compressed,
-            palette_rgb.as_deref(),
-            trns_raw,
-            true,
-        )?;
-        let sub_img = sub_raw.image;
+            active_palette,
+            trns_raw.as_deref(),
+            opts.apply_trns,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                output.push(ApngDecodedFrame {
+                    frame_index: frame.frame_index,
+                    image: snapshot_display(use_16bit, &canvas16, &canvas8),
+                    delay_ms: frame.delay_ms(),
+                    warnings: vec![format!(
+                        "APNG frame {} decode failed ({err}); preserving previous canvas.",
+                        frame.frame_index
+                    )],
+                    truncated: true,
+                });
+                continue;
+            }
+        };
 
         // Per APNG spec: if frame 0 specifies DisposeOp::Previous, treat it as Background
         let effective_dispose = if idx == 0 && frame.dispose_op == ApngDisposeOp::Previous {
@@ -411,16 +671,27 @@ pub fn decode_apng_frames(doc: &PngDocument) -> Result<Vec<(RgbaImageBuffer, u32
             frame.dispose_op
         };
 
-        let prev_snapshot = if effective_dispose == ApngDisposeOp::Previous {
-            Some(canvas.clone())
+        let prev_snapshot8 = if !use_16bit && effective_dispose == ApngDisposeOp::Previous {
+            Some(canvas8.clone())
+        } else {
+            None
+        };
+        let prev_snapshot16 = if use_16bit && effective_dispose == ApngDisposeOp::Previous {
+            Some(canvas16.clone())
         } else {
             None
         };
 
-        // Composite sub-frame onto canvas
-        let cw = canvas.width;
-        let ch = canvas.height;
-        for fy in 0..sub_img.height {
+        let sub_img = &outcome.raw.image;
+        let sub_native = outcome.raw.native_samples.as_ref();
+        let max_valid_y = outcome.valid_rows.unwrap_or(sub_img.height).min(sub_img.height);
+        let pixel_mask = outcome.decoded_pixel_mask.as_deref();
+        let sub_w_usize = sub_img.width as usize;
+        let cw_usize = cw as usize;
+
+        // Composite only validly decoded rows/pixels onto canvas (never overwrite canvas with
+        // zero-padded rows when an fdAT stream was truncated!).
+        for fy in 0..max_valid_y {
             let cy = frame.y_offset.saturating_add(fy);
             if cy >= ch {
                 break;
@@ -430,41 +701,106 @@ pub fn decode_apng_frames(doc: &PngDocument) -> Result<Vec<(RgbaImageBuffer, u32
                 if cx >= cw {
                     break;
                 }
-                let src = sub_img.get_pixel(fx, fy).unwrap_or([0, 0, 0, 0]);
-                let out_px = match frame.blend_op {
-                    ApngBlendOp::Source => src,
-                    ApngBlendOp::Over => {
-                        let dst = canvas.get_pixel(cx, cy).unwrap_or([0, 0, 0, 0]);
-                        blend_over(src, dst)
+                if let Some(mask) = pixel_mask {
+                    let sub_idx = (fy as usize) * sub_w_usize + (fx as usize);
+                    if !mask.get(sub_idx).copied().unwrap_or(false) {
+                        continue;
                     }
-                };
-                canvas.set_pixel(cx, cy, out_px);
+                }
+                if use_16bit {
+                    let src16 = sub_native
+                        .and_then(|ns| ns.rgba16_at(fx, fy, active_palette, active_trns))
+                        .unwrap_or_else(|| {
+                            let p = sub_img.get_pixel(fx, fy).unwrap_or([0, 0, 0, 0]);
+                            [
+                                (p[0] as u16) * 257,
+                                (p[1] as u16) * 257,
+                                (p[2] as u16) * 257,
+                                (p[3] as u16) * 257,
+                            ]
+                        });
+                    let off = ((cy as usize) * cw_usize + (cx as usize)) * 4;
+                    let out16 = match frame.blend_op {
+                        ApngBlendOp::Source => src16,
+                        ApngBlendOp::Over => {
+                            let dst16 = [
+                                canvas16[off],
+                                canvas16[off + 1],
+                                canvas16[off + 2],
+                                canvas16[off + 3],
+                            ];
+                            blend_over_u16(src16, dst16)
+                        }
+                    };
+                    canvas16[off..off + 4].copy_from_slice(&out16);
+                } else {
+                    let src = sub_img.get_pixel(fx, fy).unwrap_or([0, 0, 0, 0]);
+                    let out_px = match frame.blend_op {
+                        ApngBlendOp::Source => src,
+                        ApngBlendOp::Over => {
+                            let dst = canvas8.get_pixel(cx, cy).unwrap_or([0, 0, 0, 0]);
+                            blend_over(src, dst)
+                        }
+                    };
+                    canvas8.set_pixel(cx, cy, out_px);
+                }
             }
         }
 
-        output.push((canvas.clone(), frame.delay_ms()));
+        output.push(ApngDecodedFrame {
+            frame_index: frame.frame_index,
+            image: snapshot_display(use_16bit, &canvas16, &canvas8),
+            delay_ms: frame.delay_ms(),
+            warnings: outcome.raw.warnings,
+            truncated: outcome.truncated,
+        });
 
         // Apply disposal operation before rendering the next frame
         match effective_dispose {
             ApngDisposeOp::None => {}
             ApngDisposeOp::Background => {
-                clear_rect(
-                    &mut canvas,
-                    frame.x_offset,
-                    frame.y_offset,
-                    frame.width,
-                    frame.height,
-                );
+                if use_16bit {
+                    clear_rect_u16(
+                        &mut canvas16,
+                        cw,
+                        ch,
+                        frame.x_offset,
+                        frame.y_offset,
+                        frame.width,
+                        frame.height,
+                    );
+                } else {
+                    clear_rect(
+                        &mut canvas8,
+                        frame.x_offset,
+                        frame.y_offset,
+                        frame.width,
+                        frame.height,
+                    );
+                }
             }
             ApngDisposeOp::Previous => {
-                if let Some(prev) = prev_snapshot {
-                    canvas = prev;
+                if use_16bit {
+                    if let Some(prev) = prev_snapshot16 {
+                        canvas16 = prev;
+                    }
+                } else if let Some(prev) = prev_snapshot8 {
+                    canvas8 = prev;
                 }
             }
         }
     }
 
     Ok(output)
+}
+
+/// Decodes and composites every APNG frame over the `IHDR` canvas, applying `x_offset`,
+/// `y_offset`, `ApngBlendOp` (`Source`/`Over`), and `ApngDisposeOp` (`None`/`Background`/`Previous`).
+///
+/// Returns `Vec<(composited_rgba_frame, delay_ms)>`.
+pub fn decode_apng_frames(doc: &PngDocument) -> Result<Vec<(RgbaImageBuffer, u32)>, CoreError> {
+    let frames = decode_apng_frames_with_options(doc, &PreviewOptions::default())?;
+    Ok(frames.into_iter().map(|f| (f.image, f.delay_ms)).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -2077,5 +2413,396 @@ mod tests {
             "CTFshow APNG forensics timings: misc38={:?}, misc40={:?}, misc47={:?}, zoomed47={}x{}",
             dt38, dt40, dt47, zoomed47.width, zoomed47.height
         );
+    }
+
+    #[test]
+    fn malformed_fctl_isolates_subsequent_fdat_from_previous_frame() {
+        use crate::optimize::{build_chunk, zlib_compress};
+
+        let mut doc = PngDocument::new_empty();
+        let ihdr = IhdrInfo {
+            width: 2,
+            height: 2,
+            bit_depth: 8,
+            color_type: ColorType::Rgba,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        let c = build_chunk(&mut doc, ChunkType::IHDR, ihdr.to_bytes().to_vec());
+        doc.chunks.push(c);
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&3u32.to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        let c = build_chunk(&mut doc, ChunkType::ACTL, actl);
+        doc.chunks.push(c);
+
+        let make_fctl = |seq: u32| -> Vec<u8> {
+            let mut b = Vec::with_capacity(26);
+            b.extend_from_slice(&seq.to_be_bytes());
+            b.extend_from_slice(&2u32.to_be_bytes());
+            b.extend_from_slice(&2u32.to_be_bytes());
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(&50u16.to_be_bytes());
+            b.extend_from_slice(&1000u16.to_be_bytes());
+            b.push(0);
+            b.push(0);
+            b
+        };
+        let solid_zlib = |px: [u8; 4]| -> Vec<u8> {
+            let mut raw = Vec::new();
+            for _ in 0..2 {
+                raw.push(0);
+                raw.extend_from_slice(&px);
+                raw.extend_from_slice(&px);
+            }
+            zlib_compress(&raw, 6).unwrap()
+        };
+
+        // Frame 0 (valid, uses IDAT)
+        let c = build_chunk(&mut doc, ChunkType::FCTL, make_fctl(0));
+        doc.chunks.push(c);
+        let c = build_chunk(&mut doc, ChunkType::IDAT, solid_zlib([255, 0, 0, 255]));
+        doc.chunks.push(c);
+
+        // Frame 1 (valid, uses fdAT#2)
+        let c = build_chunk(&mut doc, ChunkType::FCTL, make_fctl(1));
+        doc.chunks.push(c);
+        let mut fdat1 = 2u32.to_be_bytes().to_vec();
+        fdat1.extend_from_slice(&solid_zlib([0, 255, 0, 255]));
+        let fdat1_chunk = build_chunk(&mut doc, ChunkType::FDAT, fdat1);
+        let fdat1_id = fdat1_chunk.id;
+        doc.chunks.push(fdat1_chunk);
+
+        // Malformed fcTL (only 10 bytes != 26) followed by its fdAT#4 — MUST NOT merge into Frame 1!
+        let c = build_chunk(&mut doc, ChunkType::FCTL, vec![0u8; 10]);
+        doc.chunks.push(c);
+        let mut orphan_fdat = 4u32.to_be_bytes().to_vec();
+        orphan_fdat.extend_from_slice(&solid_zlib([0, 0, 255, 255]));
+        let c = build_chunk(&mut doc, ChunkType::FDAT, orphan_fdat);
+        doc.chunks.push(c);
+
+        let c = build_chunk(&mut doc, ChunkType::IEND, Vec::new());
+        doc.chunks.push(c);
+
+        let anim = parse_apng_info(&doc).unwrap();
+        assert_eq!(anim.frames.len(), 2);
+        assert_eq!(anim.frames[1].data_chunk_ids, vec![fdat1_id]);
+
+        let frames = decode_apng_frames_with_options(&doc, &PreviewOptions::default()).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].image.get_pixel(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(frames[1].image.get_pixel(0, 0), Some([0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn truncated_and_corrupt_fdat_preserve_previous_canvas_without_wiping() {
+        use crate::optimize::{build_chunk, zlib_compress};
+
+        let mut doc = PngDocument::new_empty();
+        let ihdr = IhdrInfo {
+            width: 2,
+            height: 4,
+            bit_depth: 8,
+            color_type: ColorType::Rgba,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        let c = build_chunk(&mut doc, ChunkType::IHDR, ihdr.to_bytes().to_vec());
+        doc.chunks.push(c);
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&3u32.to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        let c = build_chunk(&mut doc, ChunkType::ACTL, actl);
+        doc.chunks.push(c);
+
+        let make_fctl = |seq: u32| -> Vec<u8> {
+            let mut b = Vec::with_capacity(26);
+            b.extend_from_slice(&seq.to_be_bytes());
+            b.extend_from_slice(&2u32.to_be_bytes());
+            b.extend_from_slice(&4u32.to_be_bytes());
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(&50u16.to_be_bytes());
+            b.extend_from_slice(&1000u16.to_be_bytes());
+            b.push(0); // DisposeOp::None
+            b.push(0); // BlendOp::Source
+            b
+        };
+
+        // Frame 0: solid blue 2x4
+        let mut raw0 = Vec::new();
+        for _ in 0..4 {
+            raw0.push(0);
+            raw0.extend_from_slice(&[0, 0, 220, 255, 0, 0, 220, 255]);
+        }
+        let c = build_chunk(&mut doc, ChunkType::FCTL, make_fctl(0));
+        doc.chunks.push(c);
+        let c = build_chunk(&mut doc, ChunkType::IDAT, zlib_compress(&raw0, 6).unwrap());
+        doc.chunks.push(c);
+
+        // Frame 1: truncated zlib stream containing ONLY 2 rows of green (rows 2..4 missing!)
+        // Under BlendOp::Source, rows 0..2 become green while rows 2..4 MUST keep blue from Frame 0!
+        let mut raw1_short = Vec::new();
+        for _ in 0..2 {
+            raw1_short.push(0);
+            raw1_short.extend_from_slice(&[0, 200, 0, 255, 0, 200, 0, 255]);
+        }
+        let mut fdat1 = 2u32.to_be_bytes().to_vec();
+        fdat1.extend_from_slice(&zlib_compress(&raw1_short, 6).unwrap());
+        let c = build_chunk(&mut doc, ChunkType::FCTL, make_fctl(1));
+        doc.chunks.push(c);
+        let c = build_chunk(&mut doc, ChunkType::FDAT, fdat1);
+        doc.chunks.push(c);
+
+        // Frame 2: completely corrupt zlib bytes — MUST NOT error out or wipe canvas!
+        let mut fdat2 = 4u32.to_be_bytes().to_vec();
+        fdat2.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11]);
+        let c = build_chunk(&mut doc, ChunkType::FCTL, make_fctl(3));
+        doc.chunks.push(c);
+        let c = build_chunk(&mut doc, ChunkType::FDAT, fdat2);
+        doc.chunks.push(c);
+
+        let c = build_chunk(&mut doc, ChunkType::IEND, Vec::new());
+        doc.chunks.push(c);
+
+        let frames = decode_apng_frames_with_options(&doc, &PreviewOptions::default()).unwrap();
+        assert_eq!(frames.len(), 3);
+        assert!(!frames[0].truncated);
+        assert!(frames[1].truncated);
+        assert!(!frames[1].warnings.is_empty());
+        // Row 0 updated to green, Row 3 preserved blue from frame 0!
+        assert_eq!(frames[1].image.get_pixel(0, 0), Some([0, 200, 0, 255]));
+        assert_eq!(frames[1].image.get_pixel(0, 3), Some([0, 0, 220, 255]));
+        // Frame 2 preserved frame 1's canvas instead of blanking out!
+        assert!(frames[2].truncated);
+        assert!(!frames[2].warnings.is_empty());
+        assert_eq!(frames[2].image.get_pixel(0, 0), Some([0, 200, 0, 255]));
+        assert_eq!(frames[2].image.get_pixel(0, 3), Some([0, 0, 220, 255]));
+    }
+
+    #[test]
+    fn apng_16bit_compositing_precision_dispose_and_non_default_image() {
+        use crate::optimize::{build_chunk, zlib_compress};
+
+        let encode_rgba16 = |px: [u16; 4]| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(9);
+            raw.push(0); // Filter None
+            for ch in px {
+                raw.extend_from_slice(&ch.to_be_bytes());
+            }
+            zlib_compress(&raw, 6).unwrap()
+        };
+
+        let make_fctl = |seq: u32, w: u32, h: u32, x: u32, y: u32, disp: u8, blend: u8| -> Vec<u8> {
+            let mut b = Vec::with_capacity(26);
+            b.extend_from_slice(&seq.to_be_bytes());
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&h.to_be_bytes());
+            b.extend_from_slice(&x.to_be_bytes());
+            b.extend_from_slice(&y.to_be_bytes());
+            b.extend_from_slice(&40u16.to_be_bytes());
+            b.extend_from_slice(&1000u16.to_be_bytes());
+            b.push(disp);
+            b.push(blend);
+            b
+        };
+
+        // 1. 16-bit RGBA APNG with 25 repeated BlendOp::Over layers each having alpha = 0x00FF (255/65535).
+        //    If truncated to 8-bit before blending, alpha>>8 == 0 so red would stay 0!
+        //    With exact 16-bit Porter-Duff compositing, red accumulates visibly (> 20 in 8-bit).
+        let mut doc16 = PngDocument::new_empty();
+        let ihdr16 = IhdrInfo {
+            width: 1,
+            height: 1,
+            bit_depth: 16,
+            color_type: ColorType::Rgba,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        let c = build_chunk(&mut doc16, ChunkType::IHDR, ihdr16.to_bytes().to_vec());
+        doc16.chunks.push(c);
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&28u32.to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        let c = build_chunk(&mut doc16, ChunkType::ACTL, actl);
+        doc16.chunks.push(c);
+
+        // Frame 0: opaque black [0, 0, 0, 65535]
+        let c = build_chunk(&mut doc16, ChunkType::FCTL, make_fctl(0, 1, 1, 0, 0, 0, 0));
+        doc16.chunks.push(c);
+        let c = build_chunk(&mut doc16, ChunkType::IDAT, encode_rgba16([0, 0, 0, 65535]));
+        doc16.chunks.push(c);
+
+        let mut seq = 1u32;
+        for _ in 0..25 {
+            let c = build_chunk(&mut doc16, ChunkType::FCTL, make_fctl(seq, 1, 1, 0, 0, 0, 1));
+            doc16.chunks.push(c);
+            seq += 1;
+            let mut fdat = seq.to_be_bytes().to_vec();
+            fdat.extend_from_slice(&encode_rgba16([65535, 0, 0, 0x00FF]));
+            let c = build_chunk(&mut doc16, ChunkType::FDAT, fdat);
+            doc16.chunks.push(c);
+            seq += 1;
+        }
+        // Frame 26: green with DisposeOp::Previous (2) so Frame 27 sees accumulated red again
+        let c = build_chunk(&mut doc16, ChunkType::FCTL, make_fctl(seq, 1, 1, 0, 0, 2, 0));
+        doc16.chunks.push(c);
+        seq += 1;
+        let mut fdat_prev = seq.to_be_bytes().to_vec();
+        fdat_prev.extend_from_slice(&encode_rgba16([0, 65535, 0, 65535]));
+        let c = build_chunk(&mut doc16, ChunkType::FDAT, fdat_prev);
+        doc16.chunks.push(c);
+        seq += 1;
+
+        // Frame 27: transparent overlay (alpha=0) reveals restored 16-bit canvas from before Frame 26
+        let c = build_chunk(&mut doc16, ChunkType::FCTL, make_fctl(seq, 1, 1, 0, 0, 1, 1));
+        doc16.chunks.push(c);
+        seq += 1;
+        let mut fdat_check = seq.to_be_bytes().to_vec();
+        fdat_check.extend_from_slice(&encode_rgba16([0, 0, 0, 0]));
+        let c = build_chunk(&mut doc16, ChunkType::FDAT, fdat_check);
+        doc16.chunks.push(c);
+
+        let c = build_chunk(&mut doc16, ChunkType::IEND, Vec::new());
+        doc16.chunks.push(c);
+
+        let frames16 = decode_apng_frames_with_options(&doc16, &PreviewOptions::default()).unwrap();
+        assert_eq!(frames16.len(), 28);
+        let accumulated = frames16[25].image.get_pixel(0, 0).unwrap();
+        assert!(
+            accumulated[0] >= 20,
+            "16-bit BlendOp::Over must accumulate 0x00FF alpha layers, got {:?}",
+            accumulated
+        );
+        assert_eq!(frames16[26].image.get_pixel(0, 0), Some([0, 255, 0, 255]));
+        assert_eq!(frames16[27].image.get_pixel(0, 0), Some(accumulated));
+
+        // 2. Non-default-image APNG (IDAT is NOT part of animation!) + frame 0 DisposeOp::Previous -> Background
+        //    + sub-rectangle clipping out of canvas bounds
+        let mut non_def = PngDocument::new_empty();
+        let ihdr8 = IhdrInfo {
+            width: 2,
+            height: 2,
+            bit_depth: 8,
+            color_type: ColorType::Rgba,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        let encode_2x2 = |px: [u8; 4]| -> Vec<u8> {
+            let mut raw = Vec::new();
+            for _ in 0..2 {
+                raw.push(0);
+                raw.extend_from_slice(&px);
+                raw.extend_from_slice(&px);
+            }
+            zlib_compress(&raw, 6).unwrap()
+        };
+        let c = build_chunk(&mut non_def, ChunkType::IHDR, ihdr8.to_bytes().to_vec());
+        non_def.chunks.push(c);
+        let mut actl2 = Vec::new();
+        actl2.extend_from_slice(&2u32.to_be_bytes());
+        actl2.extend_from_slice(&0u32.to_be_bytes());
+        let c = build_chunk(&mut non_def, ChunkType::ACTL, actl2);
+        non_def.chunks.push(c);
+        // Static fallback IDAT (solid white) BEFORE any fcTL!
+        let c = build_chunk(
+            &mut non_def,
+            ChunkType::IDAT,
+            encode_2x2([255, 255, 255, 255]),
+        );
+        non_def.chunks.push(c);
+        // Frame 0: 1x1 red at (0,0), DisposeOp::Previous (must behave as Background on frame 0!)
+        let c = build_chunk(&mut non_def, ChunkType::FCTL, make_fctl(0, 1, 1, 0, 0, 2, 0));
+        non_def.chunks.push(c);
+        let mut f0 = 1u32.to_be_bytes().to_vec();
+        f0.extend_from_slice(&zlib_compress(&[0, 255, 0, 0, 255], 6).unwrap());
+        let c = build_chunk(&mut non_def, ChunkType::FDAT, f0);
+        non_def.chunks.push(c);
+        // Frame 1: 2x2 blue at offset (1,1) (clips to (1,1) only!)
+        let c = build_chunk(&mut non_def, ChunkType::FCTL, make_fctl(2, 2, 2, 1, 1, 0, 0));
+        non_def.chunks.push(c);
+        let mut f1 = 3u32.to_be_bytes().to_vec();
+        f1.extend_from_slice(&encode_2x2([0, 0, 255, 255]));
+        let c = build_chunk(&mut non_def, ChunkType::FDAT, f1);
+        non_def.chunks.push(c);
+        let c = build_chunk(&mut non_def, ChunkType::IEND, Vec::new());
+        non_def.chunks.push(c);
+
+        let info = parse_apng_info(&non_def).unwrap();
+        assert!(!info.default_image_is_frame_0);
+        let decoded = decode_apng_frames_with_options(&non_def, &PreviewOptions::default()).unwrap();
+        assert_eq!(decoded.len(), 2);
+        // Static white IDAT must NOT appear on animation canvas: (1,1) is transparent on frame 0!
+        assert_eq!(decoded[0].image.get_pixel(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(decoded[0].image.get_pixel(1, 1), Some([0, 0, 0, 0]));
+        // Frame 0 Previous->Background cleared (0,0); Frame 1 drew clipped blue at (1,1)!
+        assert_eq!(decoded[1].image.get_pixel(0, 0), Some([0, 0, 0, 0]));
+        assert_eq!(decoded[1].image.get_pixel(1, 1), Some([0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn decode_apng_frames_with_options_honors_muting_gamma_and_bkgd() {
+        let mut doc = generate_sample_png("bouncing_apng").unwrap();
+        // Add bKGD + gAMA chunks via color_lab so we can test PreviewOptions on APNG
+        crate::color_lab::set_bkgd_rgb(&mut doc, [240, 200, 160]);
+        crate::color_lab::set_gamma(&mut doc, 0.85);
+
+        let baseline = decode_apng_frames_with_options(&doc, &PreviewOptions::default()).unwrap();
+        assert_eq!(baseline.len(), 8);
+
+        // 1. Muting gAMA changes brightness
+        let gama_id = doc.first_chunk(ChunkType::GAMA).unwrap().id;
+        let muted_gama = decode_apng_frames_with_options(
+            &doc,
+            &PreviewOptions {
+                disabled_chunk_ids: vec![gama_id],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(baseline[0].image.pixels, muted_gama[0].image.pixels);
+
+        // 2. Applying bKGD composites transparent pixels onto [240, 200, 160]
+        let with_bkgd = decode_apng_frames_with_options(
+            &doc,
+            &PreviewOptions {
+                apply_bkgd: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(baseline[0].image.pixels, with_bkgd[0].image.pixels);
+        assert!(with_bkgd[0].image.pixels.chunks_exact(4).all(|p| p[3] == 255));
+
+        // 3. Muting a specific fcTL removes that frame from playback cleanly
+        let fctl2_id = doc.chunks_of_type(ChunkType::FCTL).nth(2).unwrap().id;
+        let muted_fctl = decode_apng_frames_with_options(
+            &doc,
+            &PreviewOptions {
+                disabled_chunk_ids: vec![fctl2_id],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(muted_fctl.len(), 7);
+
+        // 4. Muting a specific fdAT marks that frame truncated & preserves prior canvas
+        let fdat1_id = doc.first_chunk(ChunkType::FDAT).unwrap().id;
+        let muted_fdat = decode_apng_frames_with_options(
+            &doc,
+            &PreviewOptions {
+                disabled_chunk_ids: vec![fdat1_id],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(muted_fdat.len(), 8);
+        assert!(muted_fdat[1].truncated);
+        assert!(!muted_fdat[1].warnings.is_empty());
     }
 }

@@ -1,100 +1,42 @@
-use std::cell::RefCell;
 use std::collections::HashSet;
-use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{
-    ClipboardItem, Context, Div, Entity, FontWeight, Hsla, MouseButton, Render, RenderImage,
-    ScrollHandle, SharedString, Window, div, px, relative, rgb,
+    ClipboardItem, Context, Div, Entity, FontWeight, Hsla, Render, RenderImage, ScrollHandle,
+    SharedString, Window, div, px, relative, rgb,
 };
-use lovely_png_core::apng::{self, ApngBlendOp, ApngDisposeOp, ApngFrameInfo};
-use lovely_png_core::color_lab;
 use lovely_png_core::forensics::{
     self, CustomLsbConfig, CustomLsbResult, DeepSearchCategory, DeepSearchFinding,
-    DeepSearchReport, DeepSearchTarget, PixelStegoLocation, StegoBitSample, StegoProofStep,
-    ZstegScanOrder,
+    DeepSearchTarget, PixelStegoLocation, StegoBitSample, StegoProofStep, ZstegScanOrder,
 };
-use lovely_png_core::metadata;
 use lovely_png_core::repair::{
     self, CandidateSource, DimensionCandidate, RepairActionLog, RepairDiagnosis, RepairIssueKind,
     SalvageMode,
 };
+use lovely_png_core::scanline;
 use lovely_png_core::{
-    ChunkId, ChunkType, ColorType, EditSafetyMode, IhdrInfo, PngChunk, PngDocument,
-    ValidationIssue, ValidationSeverity, compute_crc, validate_document,
+    ChunkType, ColorType, IhdrInfo, PngDocument, ValidationIssue, ValidationSeverity, compute_crc,
+    validate_document,
 };
 
 use crate::components::bento::{drawer_section, drawer_section_header, drawer_section_last};
 use crate::components::{
-    BentoTextInput, ButtonVariant, IconName, InlineSliderState, TextInputEvent, ToastLevel,
-    bento_divider, chunk_tag_pill, color_swatch_chip, compact_button, compact_button_with_icon,
-    icon, icon_label, key_value_row, pill_badge, render_checker_thumbnail, render_inline_slider,
-    rgba_to_render_image, rounded_button, rounded_button_with_icon, segmented_pill_container,
-    segmented_pill_item, status_dot,
+    ButtonVariant, IconName, InlineSliderState, ToastLevel, bento_divider, chunk_tag_pill,
+    compact_button, compact_button_with_icon, icon, icon_label, pill_badge,
+    render_checker_thumbnail, render_inline_slider, rgba_to_render_image, rounded_button_with_icon,
+    segmented_pill_container, segmented_pill_item, status_dot,
 };
-use crate::i18n::{
-    Lang, chunk_plain_desc, chunk_plain_name, color_type_label, filter_label, format_bytes, tr,
-};
+use crate::i18n::{Lang, color_type_label, filter_label, format_bytes, tr};
 use crate::state::{
-    ActiveStegoSpotlight, AppStore, CanvasOverlayMode, CompareMode, DocumentTab,
-    DraggedPaletteEntry, ExpertInspectorTab, HoverPreviewEffect, LIVE_ALIGN_MAX_DIM,
-    LiveDimensionAlign, ToolRailTab,
+    ActiveStegoSpotlight, AppStore, CanvasOverlayMode, CompareMode, DeepSearchTabCache,
+    DocumentTab, HoverPreviewEffect, LIVE_ALIGN_MAX_DIM, LiveDimensionAlign, ToolRailTab,
 };
-use crate::theme::{
-    RADIUS_PILL, RADIUS_SUBCARD, ThemeColors, mono_font, ui_font_medium, ui_font_semibold,
-};
-
-const HEX_ROWS_PER_PAGE: usize = 32;
-const HEX_BYTES_PER_PAGE: usize = HEX_ROWS_PER_PAGE * 16;
+use crate::theme::{RADIUS_PILL, ThemeColors, mono_font, ui_font_medium, ui_font_semibold};
 
 // ---------------------------------------------------------------------------
 // Pure Helpers
 // ---------------------------------------------------------------------------
-
-/// Computes current UTC `(year, month, day, hour, minute, second)` using Howard Hinnant's
-/// civil-from-days algorithm (zero external crate dependencies, exact across all leap years).
-fn utc_now_ymd_hms() -> (u16, u8, u8, u8, u8, u8) {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let sod = secs % 86_400;
-    let hour = (sod / 3_600) as u8;
-    let minute = ((sod % 3_600) / 60) as u8;
-    let second = (sod % 60) as u8;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = (y + if m <= 2 { 1 } else { 0 }).clamp(1970, 9999) as u16;
-    (year, m as u8, d as u8, hour, minute, second)
-}
-
-/// Parses an offset entered in decimal (`24`) or hexadecimal (`0x18` / `0X18`).
-fn parse_offset_input(raw: &str) -> Option<usize> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Some(0);
-    }
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        usize::from_str_radix(hex.trim(), 16).ok()
-    } else {
-        s.parse::<usize>().ok()
-    }
-}
-
-fn format_rgb_hex(c: [u8; 3]) -> String {
-    format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
-}
 
 fn rgb_to_hsla(c: [u8; 3]) -> Hsla {
     let hex = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
@@ -103,21 +45,6 @@ fn rgb_to_hsla(c: [u8; 3]) -> Hsla {
 
 fn filter_hsla(filter: u8) -> Hsla {
     rgb_to_hsla(forensics::filter_color_rgb(filter))
-}
-
-fn ascii_snippet(data: &[u8], max_bytes: usize) -> String {
-    if data.is_empty() {
-        return String::new();
-    }
-    let mut out: String = data
-        .iter()
-        .take(max_bytes)
-        .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
-        .collect();
-    if data.len() > max_bytes {
-        out.push_str(" ...");
-    }
-    out
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -196,12 +123,12 @@ fn format_proof_step_footer(step: &StegoProofStep, lang: Lang) -> Option<String>
     }
 }
 
-/// Resolves the best `(ChunkId, chunk_tag, payload_relative_offset)` for a Deep Search Hex jump.
+/// Resolves the best `(chunk_index, chunk_tag, payload_relative_offset)` for a Deep Search Hex jump.
 fn resolve_hex_jump_target(
     doc: &PngDocument,
     chunk_indices: &[usize],
     file_offset: Option<usize>,
-) -> Option<(ChunkId, String, usize)> {
+) -> Option<(usize, String, usize)> {
     let offsets = doc.current_chunk_offsets();
     if let Some(off) = file_offset {
         for (idx, chunk) in doc.chunks.iter().enumerate() {
@@ -212,22 +139,53 @@ fn resolve_hex_jump_target(
                 let rel = off
                     .saturating_sub(payload_start)
                     .min(chunk.data.len().saturating_sub(1));
-                return Some((chunk.id, chunk.chunk_type.display_string(), rel));
+                return Some((idx, chunk.chunk_type.display_string(), rel));
             }
         }
     }
     if let Some(&first_idx) = chunk_indices.first() {
         if let Some(chunk) = doc.chunks.get(first_idx) {
-            return Some((chunk.id, chunk.chunk_type.display_string(), 0));
+            return Some((first_idx, chunk.chunk_type.display_string(), 0));
         }
     }
     if file_offset.is_some() {
-        if let Some(chunk) = doc.chunks.last() {
+        if let Some((last_idx, chunk)) = doc.chunks.iter().enumerate().next_back() {
             let rel = chunk.data.len().saturating_sub(1);
-            return Some((chunk.id, chunk.chunk_type.display_string(), rel));
+            return Some((last_idx, chunk.chunk_type.display_string(), rel));
         }
     }
     None
+}
+
+/// Resolves the best chunk index in `doc` for a Repair diagnosis issue to support quick Hex jumps.
+fn resolve_repair_issue_chunk_index(doc: &PngDocument, kind: RepairIssueKind) -> Option<usize> {
+    match kind {
+        RepairIssueKind::TamperedDimensions | RepairIssueKind::ZeroedIhdrCrc => doc
+            .chunks
+            .iter()
+            .position(|c| c.chunk_type.0.eq_ignore_ascii_case(b"IHDR")),
+        RepairIssueKind::BadChunkCrcs => doc.chunks.iter().position(|c| !c.crc_valid),
+        RepairIssueKind::AppleCgbi => doc
+            .chunks
+            .iter()
+            .position(|c| c.chunk_type == ChunkType::CGBI),
+        RepairIssueKind::CorruptedChunkNames => doc
+            .chunks
+            .iter()
+            .position(|c| !c.chunk_type.is_valid_ascii_name()),
+        RepairIssueKind::TruncatedIdatStream
+        | RepairIssueKind::ScrambledIdatOrder
+        | RepairIssueKind::ChunkSideChannelStego => doc
+            .chunks
+            .iter()
+            .position(|c| c.chunk_type.0.eq_ignore_ascii_case(b"IDAT")),
+        RepairIssueKind::EmbeddedTrailingPng => doc
+            .chunks
+            .iter()
+            .rposition(|c| c.chunk_type.0.eq_ignore_ascii_case(b"IEND"))
+            .or_else(|| doc.chunks.len().checked_sub(1)),
+        _ => None,
+    }
 }
 
 /// Builds a clean default export filename for a Deep Search carved payload.
@@ -265,6 +223,7 @@ fn deep_search_doc_fingerprint(doc: &PngDocument) -> u64 {
 fn default_custom_lsb_config() -> CustomLsbConfig {
     CustomLsbConfig {
         channel_masks: [0b0000_0001, 0b0000_0001, 0b0000_0001, 0],
+        channel_masks_high: [0; 4],
         channel_order: [0, 1, 2, 3],
         channel_count: 4,
         scan_order: ZstegScanOrder::Xy,
@@ -274,107 +233,10 @@ fn default_custom_lsb_config() -> CustomLsbConfig {
     }
 }
 
-/// Parses a `bKGD` chunk payload into display RGB according to `IHDR` color type and bit depth.
-fn parse_bkgd_rgb_direct(doc: &PngDocument, chunk: &PngChunk) -> Option<[u8; 3]> {
-    let ihdr = doc.parse_ihdr();
-    let d = &chunk.data;
-    match ihdr.map(|h| (h.color_type, h.bit_depth)) {
-        Some((ColorType::Indexed, _)) if !d.is_empty() => {
-            let idx = d[0] as usize;
-            let plte = doc.first_chunk(ChunkType::PLTE)?;
-            let off = idx * 3;
-            if off + 3 <= plte.data.len() {
-                Some([plte.data[off], plte.data[off + 1], plte.data[off + 2]])
-            } else {
-                None
-            }
-        }
-        Some((ColorType::Grayscale | ColorType::GrayscaleAlpha, depth)) if d.len() >= 2 => {
-            let raw = u16::from_be_bytes([d[0], d[1]]);
-            let g = match depth {
-                16 => (raw >> 8) as u8,
-                8 => (raw & 0xFF) as u8,
-                4 => ((raw & 0x0F) * 17) as u8,
-                2 => ((raw & 0x03) * 85) as u8,
-                1 => {
-                    if (raw & 0x01) != 0 {
-                        255
-                    } else {
-                        0
-                    }
-                }
-                _ => (raw & 0xFF) as u8,
-            };
-            Some([g, g, g])
-        }
-        Some((ColorType::Rgb | ColorType::Rgba, 16)) if d.len() >= 6 => {
-            let r = (u16::from_be_bytes([d[0], d[1]]) >> 8) as u8;
-            let g = (u16::from_be_bytes([d[2], d[3]]) >> 8) as u8;
-            let b = (u16::from_be_bytes([d[4], d[5]]) >> 8) as u8;
-            Some([r, g, b])
-        }
-        _ if d.len() >= 6 => {
-            let r = (u16::from_be_bytes([d[0], d[1]]) & 0xFF) as u8;
-            let g = (u16::from_be_bytes([d[2], d[3]]) & 0xFF) as u8;
-            let b = (u16::from_be_bytes([d[4], d[5]]) & 0xFF) as u8;
-            Some([r, g, b])
-        }
-        _ => None,
-    }
-}
-
-fn parse_time_chunk_direct(chunk: &PngChunk) -> Option<(u16, u8, u8, u8, u8, u8)> {
-    if chunk.data.len() != 7 {
-        return None;
-    }
-    let year = u16::from_be_bytes([chunk.data[0], chunk.data[1]]);
-    Some((
-        year,
-        chunk.data[2],
-        chunk.data[3],
-        chunk.data[4],
-        chunk.data[5],
-        chunk.data[6],
-    ))
-}
-
-fn parse_fctl_direct(chunk: &PngChunk) -> Option<ApngFrameInfo> {
-    let d = &chunk.data;
-    if d.len() != 26 {
-        return None;
-    }
-    Some(ApngFrameInfo {
-        frame_index: 0,
-        fctl_chunk_id: chunk.id,
-        sequence_number: u32::from_be_bytes([d[0], d[1], d[2], d[3]]),
-        width: u32::from_be_bytes([d[4], d[5], d[6], d[7]]),
-        height: u32::from_be_bytes([d[8], d[9], d[10], d[11]]),
-        x_offset: u32::from_be_bytes([d[12], d[13], d[14], d[15]]),
-        y_offset: u32::from_be_bytes([d[16], d[17], d[18], d[19]]),
-        delay_num: u16::from_be_bytes([d[20], d[21]]),
-        delay_den: u16::from_be_bytes([d[22], d[23]]),
-        dispose_op: ApngDisposeOp::from_u8(d[24]).unwrap_or(ApngDisposeOp::None),
-        blend_op: ApngBlendOp::from_u8(d[25]).unwrap_or(ApngBlendOp::Source),
-        uses_idat: false,
-        data_chunk_ids: Vec::new(),
-        payload_bytes: 0,
-    })
-}
-
-fn insert_index_before_iend(doc: &PngDocument) -> usize {
-    doc.chunks
-        .iter()
-        .position(|c| c.chunk_type == ChunkType::IEND)
-        .unwrap_or(doc.chunks.len())
-}
-
-fn srgb_intent_label(intent: u8, lang: Lang) -> &'static str {
-    match intent {
-        0 => tr(lang, "0 · 感知 (Perceptual)", "0 · Perceptual"),
-        1 => tr(lang, "1 · 相对色度 (Relative)", "1 · Relative"),
-        2 => tr(lang, "2 · 饱和度 (Saturation)", "2 · Saturation"),
-        3 => tr(lang, "3 · 绝对色度 (Absolute)", "3 · Absolute"),
-        _ => tr(lang, "未知意图", "Unknown Intent"),
+fn normalized_png_bit_depth(doc: &PngDocument) -> u8 {
+    match doc.parse_ihdr().map(|h| h.bit_depth).unwrap_or(8) {
+        1 | 2 | 4 | 8 | 16 => doc.parse_ihdr().map(|h| h.bit_depth).unwrap_or(8),
+        _ => 8,
     }
 }
 
@@ -497,51 +359,14 @@ fn telemetry_tile(
         )
 }
 
-struct PaletteDragPreview {
-    entry: DraggedPaletteEntry,
-    theme: ThemeColors,
-}
-
-impl Render for PaletteDragPreview {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(RADIUS_SUBCARD))
-            .bg(self.theme.card_bg)
-            .border_1()
-            .border_color(self.theme.accent)
-            .shadow(self.theme.floating_shadow())
-            .child(
-                div()
-                    .size(px(18.0))
-                    .rounded(px(5.0))
-                    .bg(rgb_to_hsla(self.entry.rgb))
-                    .border_1()
-                    .border_color(self.theme.border_strong),
-            )
-            .child(
-                div()
-                    .font(mono_font())
-                    .text_xs()
-                    .text_color(self.theme.text_primary)
-                    .child(format!(
-                        "#{} {}",
-                        self.entry.index,
-                        format_rgb_hex(self.entry.rgb)
-                    )),
-            )
-    }
-}
-
-/// Active sub-view inside Forensics Section 5 (Progressive Expert Chunk & Hex Patcher).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExpertDetailSubTab {
-    Structured,
-    Hex,
+/// Lightweight cached scanline anomaly & padding-bit summary for the Forensics drawer.
+struct ScanlineSummaryCache {
+    tab_id: u64,
+    doc_fingerprint: u64,
+    bit_depth: u8,
+    anomalous_count: usize,
+    invalid_filter_count: usize,
+    nonzero_padding_rows: usize,
 }
 
 /// Cached per-revision PNG Repair Lab telemetry and GPU candidate thumbnails.
@@ -556,14 +381,11 @@ struct RepairLabCache {
 struct ActiveTabSyncSnapshot {
     tab_id: u64,
     rev: u64,
-    sel_id: Option<ChunkId>,
-    is_text_chunk: bool,
-    text_entry: Option<metadata::TextEntry>,
     overlay_bp: Option<(u8, u8)>,
     diag_issues: Option<Vec<ValidationIssue>>,
-    deep_search_still_valid: Option<bool>,
-    custom_lsb_needed: bool,
-    custom_lsb_result: Option<CustomLsbResult>,
+    invalidate_deep_search: bool,
+    custom_lsb_result_update: Option<Option<CustomLsbResult>>,
+    scanline_summary_update: Option<Option<ScanlineSummaryCache>>,
     repair_diag: Option<RepairDiagnosis>,
     live_align: Option<LiveDimensionAlign>,
 }
@@ -572,18 +394,18 @@ struct ActiveTabSyncSnapshot {
 struct RenderTabSnapshot {
     tab_id: u64,
     doc: PngDocument,
-    selected_idx: Option<usize>,
-    selected_chunk: Option<PngChunk>,
-    selected_offset: usize,
-    safety_mode: EditSafetyMode,
+    bit_depth: u8,
     overlay_mode: CanvasOverlayMode,
     apng_frame_index: usize,
     raw_filters: Vec<u8>,
-    palette_indices: Option<Vec<u8>>,
     has_decoded_image: bool,
     has_raw_bytes: bool,
     live_align: Option<LiveDimensionAlign>,
     active_spotlight_id: Option<u64>,
+    deep_search_cache: Option<DeepSearchTabCache>,
+    custom_lsb_config: CustomLsbConfig,
+    custom_lsb_result: Option<CustomLsbResult>,
+    last_repair_actions: Vec<RepairActionLog>,
 }
 
 // ===========================================================================
@@ -592,34 +414,11 @@ struct RenderTabSnapshot {
 
 /// V2 Single-Focus Studio Drawer serving the two deep technical Icon Rail panels:
 /// - `ToolRailTab::Repair`: 9-Engine (A–I) Smart PNG Repair Studio
-/// - `ToolRailTab::Forensics`: Deep Forensics, Spec Diagnostics, and Progressive Expert
-///   Chunk Inspector & 8-Byte Hex Patcher
+/// - `ToolRailTab::Forensics`: Deep Search, Native Bit-Plane Explorer, Scanline Filters & Spec Diagnostics
 pub struct ExpertInspectorView {
     store: Entity<AppStore>,
     repair_scroll_handle: ScrollHandle,
     forensics_scroll_handle: ScrollHandle,
-    palette_scroll_handle: ScrollHandle,
-
-    synced_text_key: Option<(u64, ChunkId, u64)>,
-    synced_hex_chunk: Option<(u64, ChunkId)>,
-
-    text_keyword_input: Entity<BentoTextInput>,
-    text_body_input: Entity<BentoTextInput>,
-
-    hex_page_offset: usize,
-    hex_offset_input: Entity<BentoTextInput>,
-    hex_bytes_input: Entity<BentoTextInput>,
-
-    gamma_slider: InlineSliderState,
-    gamma_drag_snapshot: Rc<RefCell<Option<PngDocument>>>,
-
-    selected_palette_idx: Option<u8>,
-    palette_remap_pixels: bool,
-    pal_r_slider: InlineSliderState,
-    pal_g_slider: InlineSliderState,
-    pal_b_slider: InlineSliderState,
-    pal_a_slider: InlineSliderState,
-    pal_drag_snapshot: Rc<RefCell<Option<PngDocument>>>,
 
     bit_plane_channel: u8,
     bit_plane_bit: u8,
@@ -627,32 +426,21 @@ pub struct ExpertInspectorView {
     cached_diag_key: Option<(u64, u64)>,
     cached_diag_issues: Vec<ValidationIssue>,
 
-    // Unified Deep Search report cache keyed by `(tab_id, doc_fingerprint, has_decoded_image)`
-    // so overlay/spotlight switches that bump `render_revision` never wipe findings.
-    cached_deep_search_key: Option<(u64, u64, bool)>,
-    cached_deep_search_seen_rev: Option<u64>,
-    cached_deep_search: Option<DeepSearchReport>,
-    expanded_proof_ids: HashSet<u64>,
-    stride_noise_expanded: bool,
+    // Tracks last `(tab_id, render_revision)` checked for Deep Search cache validity.
+    last_checked_ds_rev: Option<(u64, u64)>,
 
-    // Collapsible Custom Bit-Mask Playground state
+    // Collapsible Custom Bit-Mask Playground UI toggles (config & results live on `DocumentTab`).
     custom_lsb_open: bool,
-    custom_lsb_config: CustomLsbConfig,
-    cached_custom_lsb_key: Option<(u64, u64, CustomLsbConfig)>,
-    cached_custom_lsb_result: Option<CustomLsbResult>,
+    custom_lsb_high_byte: bool,
 
-    // V2 collapsible sections & progressive expert sub-tab state
+    // Lightweight scanline anomaly & padding-bit summary for Forensics Filters section.
+    scanline_summary_seen_rev: Option<(u64, u64)>,
+    scanline_summary: Option<ScanlineSummaryCache>,
+
+    // Repair Studio VRAM-safe thumbnail caches & live alignment controls
     align_expanded: bool,
-    expert_section_open: bool,
-    last_prefs_expert_open: bool,
-    last_inspector_tab: ExpertInspectorTab,
-    expert_sub_tab: ExpertDetailSubTab,
-
-    // Repair Studio VRAM-safe thumbnail caches
     repair_cache: Option<RepairLabCache>,
     repair_stale_images: Vec<Arc<RenderImage>>,
-    last_repair_actions: Vec<RepairActionLog>,
-    last_repair_actions_tab: Option<u64>,
     try_cross_color: bool,
     align_width_input: u32,
     align_height_input: u32,
@@ -665,68 +453,10 @@ impl ExpertInspectorView {
     pub fn new(store: Entity<AppStore>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
 
-        let (init_expert_open, init_insp_tab) = {
-            let s = store.read(cx);
-            (s.prefs.expert_details_open, s.prefs.expert_inspector_tab)
-        };
-        let init_sub_tab = match init_insp_tab {
-            ExpertInspectorTab::Hex => ExpertDetailSubTab::Hex,
-            _ => ExpertDetailSubTab::Structured,
-        };
-
-        let text_keyword_input = cx.new(|cx| {
-            BentoTextInput::new(cx).with_placeholder("Keyword (Comment, Author, parameters)")
-        });
-        let text_body_input = cx.new(|cx| {
-            BentoTextInput::new(cx)
-                .with_multiline(true)
-                .with_placeholder("Text payload...")
-        });
-        let hex_offset_input = cx.new(|cx| {
-            BentoTextInput::new(cx)
-                .with_monospace(true)
-                .with_value("0x0")
-                .with_placeholder("0x0")
-        });
-        let hex_bytes_input = cx.new(|cx| {
-            BentoTextInput::new(cx)
-                .with_monospace(true)
-                .with_placeholder("FF 00 80")
-        });
-
-        cx.subscribe(&hex_bytes_input, |this, _, ev: &TextInputEvent, cx| {
-            if matches!(ev, TextInputEvent::Submitted(_)) {
-                this.apply_hex_patch(true, cx);
-            }
-        })
-        .detach();
-
         Self {
             store,
             repair_scroll_handle: ScrollHandle::new(),
             forensics_scroll_handle: ScrollHandle::new(),
-            palette_scroll_handle: ScrollHandle::new(),
-
-            synced_text_key: None,
-            synced_hex_chunk: None,
-
-            text_keyword_input,
-            text_body_input,
-
-            hex_page_offset: 0,
-            hex_offset_input,
-            hex_bytes_input,
-
-            gamma_slider: InlineSliderState::new(),
-            gamma_drag_snapshot: Rc::new(RefCell::new(None)),
-
-            selected_palette_idx: Some(0),
-            palette_remap_pixels: false,
-            pal_r_slider: InlineSliderState::new(),
-            pal_g_slider: InlineSliderState::new(),
-            pal_b_slider: InlineSliderState::new(),
-            pal_a_slider: InlineSliderState::new(),
-            pal_drag_snapshot: Rc::new(RefCell::new(None)),
 
             bit_plane_channel: 0,
             bit_plane_bit: 0,
@@ -734,27 +464,17 @@ impl ExpertInspectorView {
             cached_diag_key: None,
             cached_diag_issues: Vec::new(),
 
-            cached_deep_search_key: None,
-            cached_deep_search_seen_rev: None,
-            cached_deep_search: None,
-            expanded_proof_ids: HashSet::new(),
-            stride_noise_expanded: false,
+            last_checked_ds_rev: None,
 
             custom_lsb_open: false,
-            custom_lsb_config: default_custom_lsb_config(),
-            cached_custom_lsb_key: None,
-            cached_custom_lsb_result: None,
+            custom_lsb_high_byte: false,
+
+            scanline_summary_seen_rev: None,
+            scanline_summary: None,
 
             align_expanded: false,
-            expert_section_open: init_expert_open,
-            last_prefs_expert_open: init_expert_open,
-            last_inspector_tab: init_insp_tab,
-            expert_sub_tab: init_sub_tab,
-
             repair_cache: None,
             repair_stale_images: Vec::new(),
-            last_repair_actions: Vec::new(),
-            last_repair_actions_tab: None,
             try_cross_color: false,
             align_width_input: 256,
             align_height_input: 256,
@@ -824,61 +544,18 @@ impl ExpertInspectorView {
         }
     }
 
-    /// Synchronizes input buffers, progressive expert flags, and VRAM-safe caches with the active tab.
+    /// Synchronizes per-tab forensics caches, scanline summary, and Repair VRAM caches with the active tab.
     fn sync_state_with_active_tab(
         &mut self,
-        theme: ThemeColors,
         active_rail_tab: ToolRailTab,
-        expert_details_open: bool,
-        inspector_tab: ExpertInspectorTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if expert_details_open != self.last_prefs_expert_open {
-            self.last_prefs_expert_open = expert_details_open;
-            self.expert_section_open = expert_details_open;
-        }
-        if inspector_tab != self.last_inspector_tab {
-            self.last_inspector_tab = inspector_tab;
-            match inspector_tab {
-                ExpertInspectorTab::Hex => {
-                    self.expert_section_open = true;
-                    self.expert_sub_tab = ExpertDetailSubTab::Hex;
-                }
-                ExpertInspectorTab::Structured => {
-                    self.expert_sub_tab = ExpertDetailSubTab::Structured;
-                }
-                _ => {}
-            }
-        }
-
-        self.text_keyword_input
-            .update(cx, |inp, _| inp.set_theme(theme));
-        self.text_body_input
-            .update(cx, |inp, _| inp.set_theme(theme));
-        self.hex_offset_input
-            .update(cx, |inp, _| inp.set_theme(theme));
-        self.hex_bytes_input
-            .update(cx, |inp, _| inp.set_theme(theme));
-
         let is_repair = active_rail_tab == ToolRailTab::Repair;
 
         let sync_info = {
             let store = self.store.read(cx);
             store.active_tab().map(|tab| {
-                let sel_chunk = tab.selected_chunk().cloned();
-                let is_text_chunk = sel_chunk.as_ref().is_some_and(|c| {
-                    matches!(c.chunk_type, ChunkType::TEXT | ChunkType::ZTXT | ChunkType::ITXT)
-                });
-                let text_entry = if is_text_chunk {
-                    sel_chunk.as_ref().and_then(|c| {
-                        metadata::extract_text_entries(&tab.doc)
-                            .into_iter()
-                            .find(|e| e.chunk_id == c.id)
-                    })
-                } else {
-                    None
-                };
                 let overlay_bp = match tab.overlay_mode {
                     CanvasOverlayMode::BitPlane { channel, bit } => Some((channel, bit)),
                     _ => None,
@@ -889,29 +566,69 @@ impl ExpertInspectorView {
                 } else {
                     None
                 };
-                let deep_search_still_valid = self.cached_deep_search_key.map(|(cid, cfp, cdec)| {
-                    if cid != tab.id {
-                        false
-                    } else if self.cached_deep_search_seen_rev == Some(tab.render_revision) {
-                        true
-                    } else {
-                        let cur_fp = deep_search_doc_fingerprint(&tab.doc);
+
+                // Compute doc fingerprint at most once per `(tab.id, render_revision)` when needed.
+                let mut cached_fp: Option<u64> = None;
+                let mut get_fp = || -> u64 {
+                    *cached_fp.get_or_insert_with(|| deep_search_doc_fingerprint(&tab.doc))
+                };
+
+                let invalidate_deep_search = if self.last_checked_ds_rev
+                    != Some((tab.id, tab.render_revision))
+                {
+                    tab.deep_search_cache.as_ref().is_some_and(|cache| {
+                        let cur_fp = get_fp();
                         let cur_dec = tab.mod_decode.is_some();
-                        cur_fp == cfp && cur_dec == cdec
-                    }
-                });
-                let custom_lsb_needed = !is_repair
+                        cur_fp != cache.doc_fingerprint || cur_dec != cache.has_decoded_image
+                    })
+                } else {
+                    false
+                };
+
+                let custom_lsb_result_update = if !is_repair
                     && self.custom_lsb_open
-                    && self.cached_custom_lsb_key.as_ref().is_none_or(|(id, r, cfg)| {
-                        *id != tab.id || *r != tab.render_revision || cfg != &self.custom_lsb_config
+                    && tab.custom_lsb_result.is_none()
+                    && tab.mod_decode.is_some()
+                {
+                    let res = tab.mod_decode.as_ref().map(|d| {
+                        forensics::extract_custom_lsb_native(
+                            &d.image,
+                            d.native_samples.as_ref(),
+                            &tab.custom_lsb_config,
+                        )
                     });
-                let custom_lsb_result = if custom_lsb_needed {
-                    tab.mod_decode
-                        .as_ref()
-                        .map(|d| forensics::extract_custom_lsb(&d.image, &self.custom_lsb_config))
+                    Some(res)
                 } else {
                     None
                 };
+
+                let scanline_summary_update = if !is_repair
+                    && self.scanline_summary_seen_rev != Some((tab.id, tab.render_revision))
+                {
+                    let cur_fp = get_fp();
+                    let already_fresh = self
+                        .scanline_summary
+                        .as_ref()
+                        .is_some_and(|s| s.tab_id == tab.id && s.doc_fingerprint == cur_fp);
+                    if already_fresh {
+                        None
+                    } else {
+                        let summary = scanline::inspect_scanlines(&tab.doc).ok().map(|rep| {
+                            ScanlineSummaryCache {
+                                tab_id: tab.id,
+                                doc_fingerprint: cur_fp,
+                                bit_depth: rep.bit_depth,
+                                anomalous_count: rep.anomalous_rows.len(),
+                                invalid_filter_count: rep.filter_counts[5],
+                                nonzero_padding_rows: rep.nonzero_padding_rows,
+                            }
+                        });
+                        Some(summary)
+                    }
+                } else {
+                    None
+                };
+
                 let repair_needed = self.repair_cache.as_ref().is_none_or(|c| {
                     c.tab_id != tab.id || c.render_revision != tab.render_revision
                 });
@@ -923,17 +640,15 @@ impl ExpertInspectorView {
                 } else {
                     None
                 };
+
                 ActiveTabSyncSnapshot {
                     tab_id: tab.id,
                     rev: tab.render_revision,
-                    sel_id: sel_chunk.map(|c| c.id),
-                    is_text_chunk,
-                    text_entry,
                     overlay_bp,
                     diag_issues,
-                    deep_search_still_valid,
-                    custom_lsb_needed,
-                    custom_lsb_result,
+                    invalidate_deep_search,
+                    custom_lsb_result_update,
+                    scanline_summary_update,
                     repair_diag,
                     live_align: tab.live_align,
                 }
@@ -943,29 +658,20 @@ impl ExpertInspectorView {
         let Some(ActiveTabSyncSnapshot {
             tab_id,
             rev,
-            sel_id,
-            is_text_chunk,
-            text_entry,
             overlay_bp,
             diag_issues,
-            deep_search_still_valid,
-            custom_lsb_needed,
-            custom_lsb_result,
+            invalidate_deep_search,
+            custom_lsb_result_update,
+            scanline_summary_update,
             repair_diag,
             live_align,
         }) = sync_info
         else {
             self.clear_repair_cache();
-            self.last_repair_actions.clear();
-            self.last_repair_actions_tab = None;
             self.align_synced_key = None;
-            self.cached_deep_search_key = None;
-            self.cached_deep_search_seen_rev = None;
-            self.cached_deep_search = None;
-            self.expanded_proof_ids.clear();
-            self.stride_noise_expanded = false;
-            self.cached_custom_lsb_key = None;
-            self.cached_custom_lsb_result = None;
+            self.last_checked_ds_rev = None;
+            self.scanline_summary_seen_rev = None;
+            self.scanline_summary = None;
             self.drain_repair_stale_images(window);
             return;
         };
@@ -980,30 +686,27 @@ impl ExpertInspectorView {
             self.cached_diag_issues = issues;
         }
 
-        if let Some(result) = custom_lsb_result {
-            self.cached_custom_lsb_key = Some((tab_id, rev, self.custom_lsb_config.clone()));
-            self.cached_custom_lsb_result = Some(result);
-        } else if custom_lsb_needed {
-            self.cached_custom_lsb_result = None;
+        self.last_checked_ds_rev = Some((tab_id, rev));
+        if !is_repair {
+            self.scanline_summary_seen_rev = Some((tab_id, rev));
+            if let Some(summary_opt) = scanline_summary_update {
+                self.scanline_summary = summary_opt;
+            }
         }
 
-        match deep_search_still_valid {
-            Some(true) => {
-                self.cached_deep_search_seen_rev = Some(rev);
-            }
-            Some(false) => {
-                self.cached_deep_search_key = None;
-                self.cached_deep_search_seen_rev = None;
-                self.cached_deep_search = None;
-                self.expanded_proof_ids.clear();
-                self.stride_noise_expanded = false;
-            }
-            None => {}
-        }
-
-        if self.last_repair_actions_tab != Some(tab_id) {
-            self.last_repair_actions.clear();
-            self.last_repair_actions_tab = Some(tab_id);
+        if invalidate_deep_search || custom_lsb_result_update.is_some() {
+            self.store.update(cx, |store, _| {
+                if let Some(tab) = store.active_tab_mut() {
+                    if tab.id == tab_id {
+                        if invalidate_deep_search {
+                            tab.deep_search_cache = None;
+                        }
+                        if let Some(res_opt) = custom_lsb_result_update {
+                            tab.custom_lsb_result = res_opt;
+                        }
+                    }
+                }
+            });
         }
 
         if let Some(diagnosis) = repair_diag {
@@ -1038,185 +741,12 @@ impl ExpertInspectorView {
             self.align_height_input = live.height.clamp(1, LIVE_ALIGN_MAX_DIM);
         }
 
-        if let Some(cid) = sel_id {
-            if self.synced_hex_chunk != Some((tab_id, cid)) {
-                self.synced_hex_chunk = Some((tab_id, cid));
-                self.hex_page_offset = 0;
-            }
-            if is_text_chunk {
-                let text_key = (tab_id, cid, rev);
-                if self.synced_text_key != Some(text_key) {
-                    self.synced_text_key = Some(text_key);
-                    let (kw, body) = match text_entry {
-                        Some(entry) => (entry.keyword, entry.text),
-                        None => (String::new(), String::new()),
-                    };
-                    self.text_keyword_input
-                        .update(cx, |inp, cx| inp.set_value(kw, cx));
-                    self.text_body_input
-                        .update(cx, |inp, cx| inp.set_value(body, cx));
-                }
-            }
-        }
-
         self.drain_repair_stale_images(window);
     }
 
     // -----------------------------------------------------------------------
-    // Actions: Hex Patcher, Trailing Data, Bit-Plane, Chunk Stepper
+    // Actions: Trailing Data, Bit-Plane, Deep Search & Custom Bit-Mask
     // -----------------------------------------------------------------------
-
-    fn step_selected_chunk(&mut self, delta: isize, cx: &mut Context<Self>) {
-        self.store.update(cx, |store, cx| {
-            let Some(tab) = store.active_tab_mut() else {
-                return;
-            };
-            let len = tab.doc.chunks.len();
-            if len == 0 {
-                return;
-            }
-            let cur = tab
-                .selected_chunk_id
-                .and_then(|id| tab.doc.chunk_index_by_id(id))
-                .unwrap_or(0);
-            let next = ((cur as isize + delta).rem_euclid(len as isize)) as usize;
-            tab.selected_chunk_id = Some(tab.doc.chunks[next].id);
-            cx.notify();
-        });
-    }
-
-    fn switch_expert_sub_tab(&mut self, sub: ExpertDetailSubTab, cx: &mut Context<Self>) {
-        self.expert_sub_tab = sub;
-        let insp = match sub {
-            ExpertDetailSubTab::Structured => ExpertInspectorTab::Structured,
-            ExpertDetailSubTab::Hex => ExpertInspectorTab::Hex,
-        };
-        self.last_inspector_tab = insp;
-        self.store.update(cx, |store, cx| {
-            store.prefs.expert_inspector_tab = insp;
-            cx.notify();
-        });
-        cx.notify();
-    }
-
-    fn apply_hex_patch(&mut self, recalc_crc: bool, cx: &mut Context<Self>) {
-        let off_raw = self.hex_offset_input.read(cx).value().to_string();
-        let bytes_raw = self.hex_bytes_input.read(cx).value().to_string();
-
-        self.store.update(cx, |store, cx| {
-            let lang = store.prefs.lang;
-            let Some(offset) = parse_offset_input(&off_raw) else {
-                store.prefs.show_toast(
-                    ToastLevel::Error,
-                    tr(
-                        lang,
-                        "偏移量格式无效（支持十进制或 0x 十六进制）",
-                        "Invalid byte offset (use decimal or 0x hex)",
-                    ),
-                );
-                cx.notify();
-                return;
-            };
-
-            let patch = match forensics::parse_hex_patch(&bytes_raw) {
-                Ok(p) if !p.is_empty() => p,
-                Ok(_) => {
-                    store.prefs.show_toast(
-                        ToastLevel::Warning,
-                        tr(lang, "请输入要写入的十六进制字节", "Enter hex bytes to patch"),
-                    );
-                    cx.notify();
-                    return;
-                }
-                Err(err) => {
-                    store.prefs.show_toast(
-                        ToastLevel::Error,
-                        match lang {
-                            Lang::Zh => format!("十六进制解析失败：{err}"),
-                            Lang::En => format!("Hex parse error: {err}"),
-                        },
-                    );
-                    cx.notify();
-                    return;
-                }
-            };
-
-            let Some(tab) = store.active_tab_mut() else {
-                return;
-            };
-            let Some(chunk) = tab.selected_chunk().cloned() else {
-                return;
-            };
-            if offset > chunk.data.len() {
-                store.prefs.show_toast(
-                    ToastLevel::Error,
-                    match lang {
-                        Lang::Zh => format!(
-                            "偏移量 0x{offset:X} 超出数据块长度（当前 {} B）",
-                            chunk.data.len()
-                        ),
-                        Lang::En => format!(
-                            "Offset 0x{offset:X} exceeds chunk length ({} B)",
-                            chunk.data.len()
-                        ),
-                    },
-                );
-                cx.notify();
-                return;
-            }
-
-            let mut new_data = chunk.data.clone();
-            let end = offset.saturating_add(patch.len());
-            if end > new_data.len() {
-                new_data.resize(end, 0);
-            }
-            new_data[offset..end].copy_from_slice(&patch);
-
-            let mut new_doc = tab.doc.clone();
-            if new_doc
-                .replace_chunk_data(chunk.id, new_data, recalc_crc)
-                .is_ok()
-            {
-                let tag = chunk.chunk_type.display_string();
-                let label = match lang {
-                    Lang::Zh => format!("Hex 写入 {tag} @0x{offset:X} ({} B)", patch.len()),
-                    Lang::En => format!("Hex patch {tag} @0x{offset:X} ({} B)", patch.len()),
-                };
-                tab.push_edit(label, new_doc);
-                let (level, msg) = if recalc_crc {
-                    (
-                        ToastLevel::Success,
-                        match lang {
-                            Lang::Zh => format!(
-                                "已写入 {} 字节到 {tag} @0x{offset:X} 并重算 CRC",
-                                patch.len()
-                            ),
-                            Lang::En => format!(
-                                "Patched {} bytes in {tag} @0x{offset:X} with fresh CRC",
-                                patch.len()
-                            ),
-                        },
-                    )
-                } else {
-                    (
-                        ToastLevel::Warning,
-                        match lang {
-                            Lang::Zh => format!(
-                                "已原始写入 {} 字节到 {tag} @0x{offset:X}（保留旧 CRC）",
-                                patch.len()
-                            ),
-                            Lang::En => format!(
-                                "Raw-patched {} bytes in {tag} @0x{offset:X} (old CRC kept)",
-                                patch.len()
-                            ),
-                        },
-                    )
-                };
-                store.prefs.show_toast(level, msg);
-                cx.notify();
-            }
-        });
-    }
 
     fn strip_trailing_data(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| {
@@ -1243,15 +773,22 @@ impl ExpertInspectorView {
         });
     }
 
-    fn activate_bit_plane(&mut self, channel: u8, bit: u8, cx: &mut Context<Self>) {
+    fn activate_bit_plane(
+        &mut self,
+        channel: u8,
+        bit: u8,
+        max_bit: u8,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped_bit = bit.min(max_bit.min(15));
         self.bit_plane_channel = channel;
-        self.bit_plane_bit = bit.min(7);
+        self.bit_plane_bit = clamped_bit;
         self.store.update(cx, |store, cx| {
             if let Some(tab) = store.active_tab_mut() {
                 tab.clear_stego_spotlight();
                 tab.overlay_mode = CanvasOverlayMode::BitPlane {
                     channel,
-                    bit: bit.min(7),
+                    bit: clamped_bit,
                 };
                 tab.mark_dirty_render();
                 cx.notify();
@@ -1401,84 +938,76 @@ impl ExpertInspectorView {
         file_offset: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        let target: Option<(u64, ChunkId, String, usize)> = {
-            let store = self.store.read(cx);
-            store.active_tab().and_then(|tab| {
-                resolve_hex_jump_target(&tab.doc, chunk_indices, file_offset)
-                    .map(|(cid, tag, rel)| (tab.id, cid, tag, rel))
-            })
-        };
-
-        let Some((tab_id, chunk_id, chunk_tag, rel_off)) = target else {
-            return;
-        };
-
-        let page_off = (rel_off / HEX_BYTES_PER_PAGE) * HEX_BYTES_PER_PAGE;
-        self.synced_hex_chunk = Some((tab_id, chunk_id));
-        self.hex_page_offset = page_off;
-        self.expert_section_open = true;
-        self.expert_sub_tab = ExpertDetailSubTab::Hex;
-        self.last_inspector_tab = ExpertInspectorTab::Hex;
-        self.hex_offset_input
-            .update(cx, |inp, cx| inp.set_value(format!("0x{rel_off:X}"), cx));
-
         self.store.update(cx, |store, cx| {
             let lang = store.prefs.lang;
-            store.prefs.expert_inspector_tab = ExpertInspectorTab::Hex;
-            if let Some(tab) = store.active_tab_mut() {
-                tab.selected_chunk_id = Some(chunk_id);
-            }
+            let target = store
+                .active_tab()
+                .and_then(|tab| resolve_hex_jump_target(&tab.doc, chunk_indices, file_offset));
+            let Some((chunk_idx, chunk_tag, rel_off)) = target else {
+                return;
+            };
+            store.open_chunk_hex_at(chunk_idx, rel_off);
             let msg = match (lang, file_offset) {
                 (Lang::Zh, Some(fo)) => format!(
-                    "已定位至 {chunk_tag} 载荷 @0x{rel_off:X}（文件偏移 0x{fo:04X}），已展开底部 Hex 补丁器"
+                    "已打开 {chunk_tag} Hex 检视器 @0x{rel_off:X}（文件偏移 0x{fo:04X}）"
                 ),
                 (Lang::En, Some(fo)) => format!(
-                    "Jumped to {chunk_tag} @0x{rel_off:X} (offset 0x{fo:04X}) in Hex Patcher below"
+                    "Opened {chunk_tag} Hex viewer @0x{rel_off:X} (file offset 0x{fo:04X})"
                 ),
-                (Lang::Zh, None) => {
-                    format!("已定位至 {chunk_tag}，已展开底部 Hex 补丁器")
-                }
-                (Lang::En, None) => format!("Jumped to {chunk_tag} in Hex Patcher below"),
+                (Lang::Zh, None) => format!("已打开 {chunk_tag} Hex 检视器"),
+                (Lang::En, None) => format!("Opened {chunk_tag} Hex viewer"),
             };
             store.prefs.show_toast(ToastLevel::Info, msg);
             cx.notify();
         });
-        cx.notify();
     }
 
-    /// Runs the unified Deep Search engine across all 6 forensic axes, caches the report for
-    /// `(tab_id, rev)`, and immediately auto-spotlights Finding #1 on the main canvas.
+    /// Runs the unified native-depth Deep Search engine across all forensic axes, caches the
+    /// report directly on the active `DocumentTab` (Bug #6 fix), and auto-spotlights Finding #1.
     fn run_deep_search_action(&mut self, cx: &mut Context<Self>) {
         let input = {
             let store = self.store.read(cx);
             store.active_tab().map(|tab| {
                 (
                     tab.id,
-                    tab.render_revision,
                     tab.doc.clone(),
                     tab.mod_decode.as_ref().map(|d| d.image.clone()),
+                    tab.mod_decode.as_ref().and_then(|d| d.native_samples.clone()),
                 )
             })
         };
 
-        let Some((tab_id, rev, doc, decoded)) = input else {
+        let Some((tab_id, doc, decoded, native)) = input else {
             return;
         };
 
         let doc_fp = deep_search_doc_fingerprint(&doc);
         let has_decoded = decoded.is_some();
-        let report = forensics::run_deep_search(&doc, decoded.as_ref());
+        let report = forensics::run_deep_search_native(&doc, decoded.as_ref(), native.as_ref());
         let found_count = report.findings.len();
         let first_finding = report.findings.first().cloned();
 
-        let mut post_rev = rev;
+        let mut post_rev = 0u64;
         self.store.update(cx, |s, cx| {
             let lang = s.prefs.lang;
-            if let Some(ref first) = first_finding {
-                if let Some(tab) = s.active_tab_mut() {
-                    tab.set_stego_spotlight(ActiveStegoSpotlight::from_finding(first));
+            if let Some(tab) = s.active_tab_mut() {
+                if tab.id == tab_id {
+                    tab.deep_search_cache = Some(DeepSearchTabCache {
+                        doc_fingerprint: doc_fp,
+                        has_decoded_image: has_decoded,
+                        report,
+                        expanded_proof_ids: HashSet::new(),
+                        stride_noise_expanded: false,
+                    });
+                    if let Some(ref first) = first_finding {
+                        tab.set_stego_spotlight(ActiveStegoSpotlight::from_finding(first));
+                    } else {
+                        tab.clear_stego_spotlight();
+                    }
                     post_rev = tab.render_revision;
                 }
+            }
+            if first_finding.is_some() {
                 let msg = match lang {
                     Lang::Zh => {
                         format!("深度搜索发现 {found_count} 处隐写线索，已在主画布定位第 1 处")
@@ -1495,10 +1024,6 @@ impl ExpertInspectorView {
                 };
                 s.prefs.show_toast(ToastLevel::Success, msg);
             } else {
-                if let Some(tab) = s.active_tab_mut() {
-                    tab.clear_stego_spotlight();
-                    post_rev = tab.render_revision;
-                }
                 s.prefs.show_toast(
                     ToastLevel::Info,
                     tr(
@@ -1511,11 +1036,7 @@ impl ExpertInspectorView {
             cx.notify();
         });
 
-        self.cached_deep_search_key = Some((tab_id, doc_fp, has_decoded));
-        self.cached_deep_search_seen_rev = Some(post_rev);
-        self.cached_deep_search = Some(report);
-        self.expanded_proof_ids.clear();
-        self.stride_noise_expanded = false;
+        self.last_checked_ds_rev = Some((tab_id, post_rev));
         cx.notify();
     }
 
@@ -1540,10 +1061,29 @@ impl ExpertInspectorView {
     }
 
     fn toggle_proof_expanded(&mut self, finding_id: u64, cx: &mut Context<Self>) {
-        if !self.expanded_proof_ids.remove(&finding_id) {
-            self.expanded_proof_ids.insert(finding_id);
-        }
-        cx.notify();
+        self.store.update(cx, |store, cx| {
+            if let Some(cache) = store
+                .active_tab_mut()
+                .and_then(|tab| tab.deep_search_cache.as_mut())
+            {
+                if !cache.expanded_proof_ids.remove(&finding_id) {
+                    cache.expanded_proof_ids.insert(finding_id);
+                }
+                cx.notify();
+            }
+        });
+    }
+
+    fn toggle_stride_noise_expanded(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            if let Some(cache) = store
+                .active_tab_mut()
+                .and_then(|tab| tab.deep_search_cache.as_mut())
+            {
+                cache.stride_noise_expanded = !cache.stride_noise_expanded;
+                cx.notify();
+            }
+        });
     }
 
     fn load_location_into_custom_lsb(
@@ -1552,32 +1092,22 @@ impl ExpertInspectorView {
         cx: &mut Context<Self>,
     ) {
         let cfg = loc.to_custom_lsb_config();
-        self.custom_lsb_config = cfg.clone();
         self.custom_lsb_open = true;
-        self.cached_custom_lsb_key = None;
-
-        // Warm the custom LSB extraction cache immediately so the playground renders live output right away.
-        let extracted = {
-            let store = self.store.read(cx);
-            store.active_tab().and_then(|tab| {
-                tab.mod_decode.as_ref().map(|dec| {
-                    (
-                        tab.id,
-                        tab.render_revision,
-                        forensics::extract_custom_lsb(&dec.image, &cfg),
-                    )
-                })
-            })
-        };
-        if let Some((tab_id, rev, result)) = extracted {
-            self.cached_custom_lsb_key = Some((tab_id, rev, cfg));
-            self.cached_custom_lsb_result = Some(result);
-        } else {
-            self.cached_custom_lsb_result = None;
-        }
+        self.custom_lsb_high_byte =
+            cfg.channel_masks == [0, 0, 0, 0] && cfg.channel_masks_high != [0, 0, 0, 0];
 
         self.store.update(cx, |s, cx| {
             let lang = s.prefs.lang;
+            if let Some(tab) = s.active_tab_mut() {
+                tab.custom_lsb_config = cfg.clone();
+                tab.custom_lsb_result = tab.mod_decode.as_ref().map(|dec| {
+                    forensics::extract_custom_lsb_native(
+                        &dec.image,
+                        dec.native_samples.as_ref(),
+                        &tab.custom_lsb_config,
+                    )
+                });
+            }
             s.prefs.show_toast(
                 ToastLevel::Success,
                 tr(
@@ -1602,39 +1132,70 @@ impl ExpertInspectorView {
     }
 
     fn toggle_custom_lsb_bit(&mut self, channel: usize, bit: u8, cx: &mut Context<Self>) {
-        if channel < 4 && bit < 8 {
-            self.custom_lsb_config.channel_masks[channel] ^= 1u8 << bit;
-            self.cached_custom_lsb_key = None;
-            cx.notify();
+        if channel >= 4 || bit >= 16 {
+            return;
         }
+        self.store.update(cx, |store, cx| {
+            if let Some(tab) = store.active_tab_mut() {
+                let next_on = !tab.custom_lsb_config.has_bit(channel, bit);
+                tab.custom_lsb_config.set_bit(channel, bit, next_on);
+                // Ensure the toggled channel is visited by `channel_order[..channel_count]`.
+                if next_on {
+                    let count = tab.custom_lsb_config.channel_count.min(4);
+                    if !tab.custom_lsb_config.channel_order[..count].contains(&channel) {
+                        tab.custom_lsb_config.channel_order = [0, 1, 2, 3];
+                        tab.custom_lsb_config.channel_count = 4;
+                    }
+                }
+                tab.custom_lsb_result = None;
+                cx.notify();
+            }
+        });
     }
 
     fn set_custom_lsb_order(&mut self, order: ZstegScanOrder, cx: &mut Context<Self>) {
-        if self.custom_lsb_config.scan_order != order {
-            self.custom_lsb_config.scan_order = order;
-            self.cached_custom_lsb_key = None;
-            cx.notify();
-        }
+        self.store.update(cx, |store, cx| {
+            if let Some(tab) = store.active_tab_mut() {
+                if tab.custom_lsb_config.scan_order != order {
+                    tab.custom_lsb_config.scan_order = order;
+                    tab.custom_lsb_result = None;
+                    cx.notify();
+                }
+            }
+        });
     }
 
     fn set_custom_lsb_msb(&mut self, msb_first: bool, cx: &mut Context<Self>) {
-        if self.custom_lsb_config.msb_first != msb_first {
-            self.custom_lsb_config.msb_first = msb_first;
-            self.cached_custom_lsb_key = None;
-            cx.notify();
-        }
+        self.store.update(cx, |store, cx| {
+            if let Some(tab) = store.active_tab_mut() {
+                if tab.custom_lsb_config.msb_first != msb_first {
+                    tab.custom_lsb_config.msb_first = msb_first;
+                    tab.custom_lsb_result = None;
+                    cx.notify();
+                }
+            }
+        });
     }
 
     fn toggle_custom_lsb_invert(&mut self, cx: &mut Context<Self>) {
-        self.custom_lsb_config.invert = !self.custom_lsb_config.invert;
-        self.cached_custom_lsb_key = None;
-        cx.notify();
+        self.store.update(cx, |store, cx| {
+            if let Some(tab) = store.active_tab_mut() {
+                tab.custom_lsb_config.invert = !tab.custom_lsb_config.invert;
+                tab.custom_lsb_result = None;
+                cx.notify();
+            }
+        });
     }
 
     fn reset_custom_lsb_config(&mut self, cx: &mut Context<Self>) {
-        self.custom_lsb_config = default_custom_lsb_config();
-        self.cached_custom_lsb_key = None;
-        cx.notify();
+        self.custom_lsb_high_byte = false;
+        self.store.update(cx, |store, cx| {
+            if let Some(tab) = store.active_tab_mut() {
+                tab.custom_lsb_config = default_custom_lsb_config();
+                tab.custom_lsb_result = None;
+                cx.notify();
+            }
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -1642,14 +1203,11 @@ impl ExpertInspectorView {
     // -----------------------------------------------------------------------
 
     fn run_auto_repair(&mut self, cx: &mut Context<Self>) {
-        let mut recorded_actions: Option<(u64, Vec<RepairActionLog>)> = None;
-
         self.store.update(cx, |store, cx| {
             let lang = store.prefs.lang;
             let Some(tab) = store.active_tab_mut() else {
                 return;
             };
-            let tab_id = tab.id;
             let old_dims = tab.doc.parse_ihdr().map(|h| (h.width, h.height));
             match repair::auto_repair_png(effective_raw_source_bytes(tab), &tab.doc) {
                 Ok(res) => {
@@ -1670,7 +1228,7 @@ impl ExpertInspectorView {
                             tab.compare_mode = CompareMode::SingleModified;
                             tab.hold_original = false;
                         }
-                        recorded_actions = Some((tab_id, res.actions));
+                        tab.last_repair_actions = res.actions;
                         let msg = match lang {
                             Lang::Zh => {
                                 if remaining == 0 {
@@ -1701,7 +1259,7 @@ impl ExpertInspectorView {
                         store.prefs.show_toast(level, msg);
                     } else {
                         if !res.actions.is_empty() {
-                            recorded_actions = Some((tab_id, res.actions));
+                            tab.last_repair_actions = res.actions;
                         }
                         store.prefs.show_toast(
                             ToastLevel::Info,
@@ -1725,12 +1283,6 @@ impl ExpertInspectorView {
             }
             cx.notify();
         });
-
-        if let Some((tab_id, actions)) = recorded_actions {
-            self.last_repair_actions_tab = Some(tab_id);
-            self.last_repair_actions = actions;
-            cx.notify();
-        }
     }
 
     fn run_engine_a_crc(&mut self, cx: &mut Context<Self>) {
@@ -1934,13 +1486,11 @@ impl ExpertInspectorView {
     }
 
     fn apply_candidate(&mut self, cand: DimensionCandidate, cx: &mut Context<Self>) {
-        let mut logged: Option<(u64, RepairActionLog)> = None;
         self.store.update(cx, |store, cx| {
             let lang = store.prefs.lang;
             let Some(tab) = store.active_tab_mut() else {
                 return;
             };
-            let tab_id = tab.id;
             let old_dims = tab.doc.parse_ihdr().map(|h| (h.width, h.height));
             match repair::apply_dimension_candidate(&tab.doc, &cand) {
                 Ok(new_doc) => {
@@ -1957,29 +1507,26 @@ impl ExpertInspectorView {
                         tab.hold_original = false;
                     }
                     let (ow, oh) = old_dims.unwrap_or((0, 0));
-                    logged = Some((
-                        tab_id,
-                        RepairActionLog {
-                            title_zh: format!("写入候选尺寸 {}×{}", cand.width, cand.height),
-                            title_en: format!("Applied candidate {}×{}", cand.width, cand.height),
-                            detail_zh: format!(
-                                "通过{}将 IHDR 由 {ow}×{oh} 更新为 {}×{}（{} {}bit），并已重算 CRC-32。",
-                                cand.source.label_zh(),
-                                cand.width,
-                                cand.height,
-                                color_type_label(cand.color_type, Lang::Zh),
-                                cand.bit_depth,
-                            ),
-                            detail_en: format!(
-                                "Updated IHDR from {ow}×{oh} to {}×{} ({} {}b) via {} and recalculated CRC-32.",
-                                cand.width,
-                                cand.height,
-                                color_type_label(cand.color_type, Lang::En),
-                                cand.bit_depth,
-                                cand.source.label_en(),
-                            ),
-                        },
-                    ));
+                    tab.last_repair_actions = vec![RepairActionLog {
+                        title_zh: format!("写入候选尺寸 {}×{}", cand.width, cand.height),
+                        title_en: format!("Applied candidate {}×{}", cand.width, cand.height),
+                        detail_zh: format!(
+                            "通过{}将 IHDR 由 {ow}×{oh} 更新为 {}×{}（{} {}bit），并已重算 CRC-32。",
+                            cand.source.label_zh(),
+                            cand.width,
+                            cand.height,
+                            color_type_label(cand.color_type, Lang::Zh),
+                            cand.bit_depth,
+                        ),
+                        detail_en: format!(
+                            "Updated IHDR from {ow}×{oh} to {}×{} ({} {}b) via {} and recalculated CRC-32.",
+                            cand.width,
+                            cand.height,
+                            color_type_label(cand.color_type, Lang::En),
+                            cand.bit_depth,
+                            cand.source.label_en(),
+                        ),
+                    }];
                     store.prefs.show_toast(
                         ToastLevel::Success,
                         match lang {
@@ -2004,23 +1551,15 @@ impl ExpertInspectorView {
             }
             cx.notify();
         });
-
-        if let Some((tab_id, entry)) = logged {
-            self.last_repair_actions_tab = Some(tab_id);
-            self.last_repair_actions = vec![entry];
-            cx.notify();
-        }
     }
 
     fn apply_manual_dimensions(&mut self, cx: &mut Context<Self>) {
         let w = self.align_width_input.clamp(1, LIVE_ALIGN_MAX_DIM);
         let h = self.align_height_input.clamp(1, LIVE_ALIGN_MAX_DIM);
-        let mut logged: Option<(u64, RepairActionLog)> = None;
 
         self.store.update(cx, |store, cx| {
-            let before = store.active_tab().map(|tab| {
-                let old_dims = tab
-                    .doc
+            let old_dims = store.active_tab().and_then(|tab| {
+                tab.doc
                     .parse_ihdr()
                     .or_else(|| {
                         tab.doc
@@ -2029,48 +1568,36 @@ impl ExpertInspectorView {
                             .find(|c| c.chunk_type.0.eq_ignore_ascii_case(b"IHDR"))
                             .and_then(|c| IhdrInfo::from_bytes(&c.data).ok())
                     })
-                    .map(|ih| (ih.width, ih.height));
-                (tab.id, old_dims)
+                    .map(|ih| (ih.width, ih.height))
             });
 
             if store.commit_manual_dimensions(w, h) {
-                if let Some((tab_id, old_dims)) = before {
+                if let Some(tab) = store.active_tab_mut() {
                     let (ow, oh) = old_dims.unwrap_or((0, 0));
-                    logged = Some((
-                        tab_id,
-                        RepairActionLog {
-                            title_zh: format!("写入手动尺寸 {w}×{h}"),
-                            title_en: format!("Wrote manual dims {w}×{h}"),
-                            detail_zh: format!(
-                                "通过{}将 IHDR 由 {ow}×{oh} 更新为 {w}×{h}，并已重算 CRC-32。",
-                                CandidateSource::ManualOverride.label_zh(),
-                            ),
-                            detail_en: format!(
-                                "Updated IHDR from {ow}×{oh} to {w}×{h} via {} and recalculated CRC-32.",
-                                CandidateSource::ManualOverride.label_en(),
-                            ),
-                        },
-                    ));
+                    tab.last_repair_actions = vec![RepairActionLog {
+                        title_zh: format!("写入手动尺寸 {w}×{h}"),
+                        title_en: format!("Wrote manual dims {w}×{h}"),
+                        detail_zh: format!(
+                            "通过{}将 IHDR 由 {ow}×{oh} 更新为 {w}×{h}，并已重算 CRC-32。",
+                            CandidateSource::ManualOverride.label_zh(),
+                        ),
+                        detail_en: format!(
+                            "Updated IHDR from {ow}×{oh} to {w}×{h} via {} and recalculated CRC-32.",
+                            CandidateSource::ManualOverride.label_en(),
+                        ),
+                    }];
                 }
             }
             cx.notify();
         });
-
-        if let Some((tab_id, entry)) = logged {
-            self.last_repair_actions_tab = Some(tab_id);
-            self.last_repair_actions = vec![entry];
-            cx.notify();
-        }
     }
 
     fn run_engine_d_salvage(&mut self, mode: SalvageMode, cx: &mut Context<Self>) {
-        let mut recorded: Option<(u64, RepairActionLog)> = None;
         self.store.update(cx, |store, cx| {
             let lang = store.prefs.lang;
             let Some(tab) = store.active_tab_mut() else {
                 return;
             };
-            let tab_id = tab.id;
             let old_dims = tab.doc.parse_ihdr().map(|h| (h.width, h.height));
             match repair::salvage_truncated_png(&tab.doc, mode) {
                 Ok((repaired, report)) => {
@@ -2095,29 +1622,26 @@ impl ExpertInspectorView {
                     let rec = report.recovered_rows;
                     let dec = report.declared_rows;
                     let bytes_str = format_bytes(report.bytes_recovered);
-                    recorded = Some((
-                        tab_id,
-                        RepairActionLog {
-                            title_zh: format!("截断抢救（恢复 {rec}/{dec} 行）"),
-                            title_en: format!("Truncated Salvage ({rec}/{dec} rows)"),
-                            detail_zh: match mode {
-                                SalvageMode::PadTransparent => format!(
-                                    "已恢复 {rec}/{dec} 行（{bytes_str}），缺失行已透明补全并重编码 IDAT 与 IEND。"
-                                ),
-                                SalvageMode::CropToRecoveredRows => format!(
-                                    "已恢复 {rec}/{dec} 行（{bytes_str}），已将 IHDR 高度裁剪至 {rec} px。"
-                                ),
-                            },
-                            detail_en: match mode {
-                                SalvageMode::PadTransparent => format!(
-                                    "Recovered {rec}/{dec} scanlines ({bytes_str}), padded missing rows transparently, and re-encoded IDAT/IEND."
-                                ),
-                                SalvageMode::CropToRecoveredRows => format!(
-                                    "Recovered {rec}/{dec} scanlines ({bytes_str}) and cropped IHDR height to {rec} px."
-                                ),
-                            },
+                    tab.last_repair_actions = vec![RepairActionLog {
+                        title_zh: format!("截断抢救（恢复 {rec}/{dec} 行）"),
+                        title_en: format!("Truncated Salvage ({rec}/{dec} rows)"),
+                        detail_zh: match mode {
+                            SalvageMode::PadTransparent => format!(
+                                "已恢复 {rec}/{dec} 行（{bytes_str}），缺失行已透明补全并重编码 IDAT 与 IEND。"
+                            ),
+                            SalvageMode::CropToRecoveredRows => format!(
+                                "已恢复 {rec}/{dec} 行（{bytes_str}），已将 IHDR 高度裁剪至 {rec} px。"
+                            ),
                         },
-                    ));
+                        detail_en: match mode {
+                            SalvageMode::PadTransparent => format!(
+                                "Recovered {rec}/{dec} scanlines ({bytes_str}), padded missing rows transparently, and re-encoded IDAT/IEND."
+                            ),
+                            SalvageMode::CropToRecoveredRows => format!(
+                                "Recovered {rec}/{dec} scanlines ({bytes_str}) and cropped IHDR height to {rec} px."
+                            ),
+                        },
+                    }];
 
                     store.prefs.show_toast(
                         ToastLevel::Success,
@@ -2139,22 +1663,14 @@ impl ExpertInspectorView {
             }
             cx.notify();
         });
-
-        if let Some((tab_id, log)) = recorded {
-            self.last_repair_actions_tab = Some(tab_id);
-            self.last_repair_actions = vec![log];
-            cx.notify();
-        }
     }
 
     fn run_engine_e_raw_resync(&mut self, cx: &mut Context<Self>) {
-        let mut recorded: Option<(u64, Vec<RepairActionLog>)> = None;
         self.store.update(cx, |store, cx| {
             let lang = store.prefs.lang;
             let Some(tab) = store.active_tab_mut() else {
                 return;
             };
-            let tab_id = tab.id;
             let Some(raw) = tab.raw_source_bytes.clone() else {
                 store.prefs.show_toast(
                     ToastLevel::Info,
@@ -2179,7 +1695,7 @@ impl ExpertInspectorView {
                             repaired,
                         );
                         tab.reset_view();
-                        recorded = Some((tab_id, actions));
+                        tab.last_repair_actions = actions;
                         store.prefs.show_toast(
                             ToastLevel::Success,
                             match lang {
@@ -2210,22 +1726,14 @@ impl ExpertInspectorView {
             }
             cx.notify();
         });
-
-        if let Some((tab_id, actions)) = recorded {
-            self.last_repair_actions_tab = Some(tab_id);
-            self.last_repair_actions = actions;
-            cx.notify();
-        }
     }
 
     fn run_engine_f_cgbi(&mut self, cx: &mut Context<Self>) {
-        let mut recorded: Option<(u64, RepairActionLog)> = None;
         self.store.update(cx, |store, cx| {
             let lang = store.prefs.lang;
             let Some(tab) = store.active_tab_mut() else {
                 return;
             };
-            let tab_id = tab.id;
             if tab.doc.first_chunk(ChunkType::CGBI).is_none() {
                 store.prefs.show_toast(
                     ToastLevel::Info,
@@ -2246,15 +1754,12 @@ impl ExpertInspectorView {
                         repaired,
                     );
                     tab.reset_view();
-                    recorded = Some((
-                        tab_id,
-                        RepairActionLog {
-                            title_zh: "还原 Apple iOS CgBI 封装".to_string(),
-                            title_en: "Uncrushed Apple iOS CgBI PNG".to_string(),
-                            detail_zh: "已剥离 CgBI/iDOT 块，解码裸 Deflate、交换 BGRA 至 RGBA 并还原非预乘 Alpha。".to_string(),
-                            detail_en: "Stripped CgBI/iDOT, inflated raw Deflate, swapped BGRA to RGBA, and un-premultiplied alpha.".to_string(),
-                        },
-                    ));
+                    tab.last_repair_actions = vec![RepairActionLog {
+                        title_zh: "还原 Apple iOS CgBI 封装".to_string(),
+                        title_en: "Uncrushed Apple iOS CgBI PNG".to_string(),
+                        detail_zh: "已剥离 CgBI/iDOT 块，解码裸 Deflate、交换 BGRA 至 RGBA 并还原非预乘 Alpha。".to_string(),
+                        detail_en: "Stripped CgBI/iDOT, inflated raw Deflate, swapped BGRA to RGBA, and un-premultiplied alpha.".to_string(),
+                    }];
                     store.prefs.show_toast(
                         ToastLevel::Success,
                         tr(
@@ -2276,22 +1781,14 @@ impl ExpertInspectorView {
             }
             cx.notify();
         });
-
-        if let Some((tab_id, log)) = recorded {
-            self.last_repair_actions_tab = Some(tab_id);
-            self.last_repair_actions = vec![log];
-            cx.notify();
-        }
     }
 
     fn run_engine_g_normalize(&mut self, cx: &mut Context<Self>) {
-        let mut recorded: Option<(u64, Vec<RepairActionLog>)> = None;
         self.store.update(cx, |store, cx| {
             let lang = store.prefs.lang;
             let Some(tab) = store.active_tab_mut() else {
                 return;
             };
-            let tab_id = tab.id;
             let (repaired, actions) = repair::fix_structure_and_crcs(&tab.doc);
             if repaired != tab.doc || !actions.is_empty() {
                 let count = actions.len();
@@ -2300,7 +1797,7 @@ impl ExpertInspectorView {
                     tr(lang, "修复结构、块序与 CRC", "Fix Structure, Order & CRCs"),
                     repaired,
                 );
-                recorded = Some((tab_id, actions));
+                tab.last_repair_actions = actions;
                 store.prefs.show_toast(
                     ToastLevel::Success,
                     match lang {
@@ -2320,12 +1817,6 @@ impl ExpertInspectorView {
             }
             cx.notify();
         });
-
-        if let Some((tab_id, actions)) = recorded {
-            self.last_repair_actions_tab = Some(tab_id);
-            self.last_repair_actions = actions;
-            cx.notify();
-        }
     }
 
     fn run_engine_h_extract(&mut self, cx: &mut Context<Self>) {
@@ -2385,13 +1876,11 @@ impl ExpertInspectorView {
     }
 
     fn run_engine_i_unscramble(&mut self, cx: &mut Context<Self>) {
-        let mut recorded: Option<(u64, RepairActionLog)> = None;
         self.store.update(cx, |store, cx| {
             let lang = store.prefs.lang;
             let Some(tab) = store.active_tab_mut() else {
                 return;
             };
-            let tab_id = tab.id;
             let idat_count = tab
                 .doc
                 .chunks
@@ -2412,19 +1901,16 @@ impl ExpertInspectorView {
                         reordered_doc,
                     );
                     tab.reset_view();
-                    recorded = Some((
-                        tab_id,
-                        RepairActionLog {
-                            title_zh: format!("还原乱序 IDAT 排列（{} 块）", perm.len()),
-                            title_en: format!("Unscrambled {} IDAT chunks", perm.len()),
-                            detail_zh: format!(
-                                "通过流式 zlib 回溯搜索恢复合法像素流顺序：{order_str}。"
-                            ),
-                            detail_en: format!(
-                                "Restored valid zlib scanline stream order via backtracking: {order_str}."
-                            ),
-                        },
-                    ));
+                    tab.last_repair_actions = vec![RepairActionLog {
+                        title_zh: format!("还原乱序 IDAT 排列（{} 块）", perm.len()),
+                        title_en: format!("Unscrambled {} IDAT chunks", perm.len()),
+                        detail_zh: format!(
+                            "通过流式 zlib 回溯搜索恢复合法像素流顺序：{order_str}。"
+                        ),
+                        detail_en: format!(
+                            "Restored valid zlib scanline stream order via backtracking: {order_str}."
+                        ),
+                    }];
                     store.prefs.show_toast(
                         ToastLevel::Success,
                         match lang {
@@ -2467,12 +1953,6 @@ impl ExpertInspectorView {
             }
             cx.notify();
         });
-
-        if let Some((tab_id, log)) = recorded {
-            self.last_repair_actions_tab = Some(tab_id);
-            self.last_repair_actions = vec![log];
-            cx.notify();
-        }
     }
 
     // =======================================================================
@@ -2498,8 +1978,14 @@ impl ExpertInspectorView {
                 );
         };
 
-        let sec1 =
-            self.render_repair_section_diagnosis(snap.tab_id, &cache.diagnosis, lang, theme, cx);
+        let sec1 = self.render_repair_section_diagnosis(
+            &snap.doc,
+            &cache.diagnosis,
+            &snap.last_repair_actions,
+            lang,
+            theme,
+            cx,
+        );
         let sec2 = self.render_repair_section_dimensions(&cache.candidates, lang, theme, cx);
         let sec3 = self.render_repair_section_align(
             &snap.doc,
@@ -2531,8 +2017,9 @@ impl ExpertInspectorView {
     /// Repair Section 1: 2×2 Telemetry + Wrapped RepairIssue List + Auto-Repair CTA + Action Log
     fn render_repair_section_diagnosis(
         &self,
-        tab_id: u64,
+        doc: &PngDocument,
         diag: &RepairDiagnosis,
+        last_repair_actions: &[RepairActionLog],
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
@@ -2829,6 +2316,7 @@ impl ExpertInspectorView {
                     ValidationSeverity::Info => (theme.info_soft, theme.info, IconName::Info),
                 };
                 let is_last = idx + 1 == total_issues;
+                let hex_chunk_idx = resolve_repair_issue_chunk_index(doc, issue.kind);
 
                 issue_col = issue_col.child(
                     div()
@@ -2867,6 +2355,26 @@ impl ExpertInspectorView {
                                             tr(lang, &issue.title_zh, &issue.title_en).to_string(),
                                         ),
                                 )
+                                .when_some(hex_chunk_idx, |el, cidx| {
+                                    el.child(
+                                        compact_button(
+                                            ("v2-repair-issue-hex", idx as u64),
+                                            tr(lang, "跳至 Hex", "Hex"),
+                                            ButtonVariant::Ghost,
+                                            false,
+                                            theme,
+                                        )
+                                        .h(px(19.0))
+                                        .px(px(5.0))
+                                        .text_size(px(10.0))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.store.update(cx, |s, cx| {
+                                                s.open_chunk_hex_at(cidx, 0);
+                                                cx.notify();
+                                            });
+                                        })),
+                                    )
+                                })
                                 .when(issue.auto_fixable, |el| {
                                     el.child(
                                         pill_badge(tr(lang, "自动", "Auto"), sev_bg, sev_fg)
@@ -2909,13 +2417,11 @@ impl ExpertInspectorView {
             })),
         );
 
-        // Compact repair action log from last run
-        let has_logs =
-            self.last_repair_actions_tab == Some(tab_id) && !self.last_repair_actions.is_empty();
-        if has_logs {
-            let log_count = self.last_repair_actions.len();
+        // Compact repair action log from last run (persisted per tab on DocumentTab)
+        if !last_repair_actions.is_empty() {
+            let log_count = last_repair_actions.len();
             let mut log_items = div().flex().flex_col().w_full().min_w_0();
-            for (idx, log) in self.last_repair_actions.iter().enumerate() {
+            for (idx, log) in last_repair_actions.iter().enumerate() {
                 let is_last = idx + 1 == log_count;
                 log_items = log_items.child(
                     div()
@@ -2998,8 +2504,12 @@ impl ExpertInspectorView {
                             .h(px(22.0))
                             .px(px(6.0))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.last_repair_actions.clear();
-                                cx.notify();
+                                this.store.update(cx, |s, cx| {
+                                    if let Some(tab) = s.active_tab_mut() {
+                                        tab.last_repair_actions.clear();
+                                        cx.notify();
+                                    }
+                                });
                             })),
                         ),
                 )
@@ -4195,58 +3705,44 @@ impl ExpertInspectorView {
     }
 
     // =======================================================================
-    // PANEL 2: ToolRailTab::Forensics (Deep Search, Bit-Plane, Filters, Diagnostics & Expert)
+    // PANEL 2: ToolRailTab::Forensics (Deep Search, Bit-Plane, Scanline Filters & Diagnostics)
     // =======================================================================
 
-    #[allow(clippy::too_many_arguments)]
     fn render_forensics_panel(
         &self,
-        tab_id: u64,
-        doc: &PngDocument,
-        selected_idx: Option<usize>,
-        selected_chunk: Option<&PngChunk>,
-        selected_offset: usize,
-        safety_mode: EditSafetyMode,
-        overlay_mode: CanvasOverlayMode,
-        apng_frame_index: usize,
-        raw_filters: &[u8],
-        palette_indices: Option<&[u8]>,
-        has_decoded_image: bool,
-        active_spotlight_id: Option<u64>,
+        snap: &RenderTabSnapshot,
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
         let sec_deep_search = self.render_forensics_section_deep_search(
-            tab_id,
-            doc,
-            apng_frame_index,
-            active_spotlight_id,
+            &snap.doc,
+            snap.deep_search_cache.as_ref(),
+            snap.apng_frame_index,
+            snap.active_spotlight_id,
             lang,
             theme,
             cx,
         );
         let sec_bitplane = self.render_forensics_section_bitplane(
-            overlay_mode,
-            has_decoded_image,
+            snap.bit_depth,
+            snap.overlay_mode,
+            snap.has_decoded_image,
+            &snap.custom_lsb_config,
+            snap.custom_lsb_result.as_ref(),
             lang,
             theme,
             cx,
         );
-        let sec_filters =
-            self.render_forensics_section_filters(raw_filters, overlay_mode, lang, theme, cx);
-        let sec_diag = self.render_forensics_section_diagnostics(doc, lang, theme, cx);
-        let sec_expert = self.render_forensics_section_expert(
-            doc,
-            selected_idx,
-            selected_chunk,
-            selected_offset,
-            safety_mode,
-            palette_indices,
+        let sec_filters = self.render_forensics_section_filters(
+            snap.tab_id,
+            &snap.raw_filters,
+            snap.overlay_mode,
             lang,
             theme,
             cx,
         );
+        let sec_diag = self.render_forensics_section_diagnostics(&snap.doc, lang, theme, cx);
 
         div()
             .flex()
@@ -4257,25 +3753,21 @@ impl ExpertInspectorView {
             .child(sec_bitplane)
             .child(sec_filters)
             .child(sec_diag)
-            .child(sec_expert)
     }
 
     /// Forensics Section 1: Unified 「深度搜索 (Deep Search)」 with auto-spotlight and teaching cards.
     #[allow(clippy::too_many_arguments)]
     fn render_forensics_section_deep_search(
         &self,
-        tab_id: u64,
         doc: &PngDocument,
+        cache_opt: Option<&DeepSearchTabCache>,
         apng_frame_index: usize,
         active_spotlight_id: Option<u64>,
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let report_opt = self
-            .cached_deep_search
-            .as_ref()
-            .filter(|_| self.cached_deep_search_key.is_some_and(|(id, _, _)| id == tab_id));
+        let report_opt = cache_opt.map(|c| &c.report);
 
         let header_meta: SharedString = match report_opt {
             Some(rep) => {
@@ -4322,7 +3814,7 @@ impl ExpertInspectorView {
             ))
             .child(trigger_btn);
 
-        let Some(report) = report_opt else {
+        let Some(cache) = cache_opt else {
             return section.child(
                 div()
                     .w_full()
@@ -4337,6 +3829,7 @@ impl ExpertInspectorView {
                     )),
             );
         };
+        let report = &cache.report;
 
         if report.findings.is_empty() {
             section = section
@@ -4395,6 +3888,7 @@ impl ExpertInspectorView {
                     doc,
                     apng_frame_index,
                     active_spotlight_id == Some(finding.id),
+                    cache.expanded_proof_ids.contains(&finding.id),
                     lang,
                     theme,
                     cx,
@@ -4406,7 +3900,7 @@ impl ExpertInspectorView {
         // Collapsible raw unused-IDAT stride fragments when noise runs are present
         if !report.unused_idat_stride_noise.is_empty() {
             let noise_count = report.unused_idat_stride_noise.len();
-            let toggle_label: SharedString = if self.stride_noise_expanded {
+            let toggle_label: SharedString = if cache.stride_noise_expanded {
                 tr(lang, "收起原始步长片段", "Hide Raw Stride Runs").into()
             } else {
                 match lang {
@@ -4426,13 +3920,12 @@ impl ExpertInspectorView {
                     .h(px(22.0))
                     .px(px(6.0))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.stride_noise_expanded = !this.stride_noise_expanded;
-                        cx.notify();
+                        this.toggle_stride_noise_expanded(cx);
                     })),
                 ),
             );
 
-            if self.stride_noise_expanded {
+            if cache.stride_noise_expanded {
                 let mut noise_col = div()
                     .flex()
                     .flex_col()
@@ -4526,6 +4019,7 @@ impl ExpertInspectorView {
         doc: &PngDocument,
         apng_frame_index: usize,
         is_spotlighted: bool,
+        proof_expanded: bool,
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
@@ -5058,7 +4552,6 @@ impl ExpertInspectorView {
         // Row 6: Collapsible step-by-step pixel / byte reconstruction demo
         let is_pixel_region = matches!(finding.target, DeepSearchTarget::PixelRegion(_));
         let has_proof_section = !finding.proof_steps.is_empty() || is_pixel_region;
-        let proof_expanded = self.expanded_proof_ids.contains(&finding_id);
         let hover_bg = theme.surface_hover;
 
         let row6_proof = has_proof_section.then(|| {
@@ -5399,9 +4892,10 @@ impl ExpertInspectorView {
             .child(bits_strip)
     }
 
-    /// Forensics Section 4: 5-Color Scanline Filter Distribution + Heatmap Toggle
+    /// Forensics Section 3: 5-Color Scanline Filter Distribution + Heatmap Toggle + Scanline Workbench CTA
     fn render_forensics_section_filters(
         &self,
+        tab_id: u64,
         raw_filters: &[u8],
         overlay_mode: CanvasOverlayMode,
         lang: Lang,
@@ -5410,6 +4904,10 @@ impl ExpertInspectorView {
     ) -> Div {
         let stats = forensics::analyze_scanline_filters(raw_filters);
         let heatmap_active = overlay_mode == CanvasOverlayMode::FilterHeatmap;
+        let summary_opt = self
+            .scanline_summary
+            .as_ref()
+            .filter(|s| s.tab_id == tab_id);
 
         let mut filter_bars = div().flex().flex_col().gap(px(6.0)).w_full().min_w_0();
         for f in 0u8..5 {
@@ -5481,6 +4979,75 @@ impl ExpertInspectorView {
             );
         }
 
+        let quick_stats_row = summary_opt.and_then(|s| {
+            let show_anom = s.anomalous_count > 0;
+            let show_invalid = s.invalid_filter_count > 0;
+            let show_pad = s.bit_depth < 8 && s.nonzero_padding_rows > 0;
+            if !show_anom && !show_invalid && !show_pad {
+                return None;
+            }
+            let mut pills = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .w_full();
+            if show_anom {
+                pills = pills.child(
+                    pill_badge(
+                        match lang {
+                            Lang::Zh => format!("异常行: {}", s.anomalous_count),
+                            Lang::En => format!("Anomalous: {}", s.anomalous_count),
+                        },
+                        theme.warning_soft,
+                        theme.warning,
+                    )
+                    .font(mono_font())
+                    .text_size(px(10.5))
+                    .px(px(6.5))
+                    .py(px(1.5)),
+                );
+            }
+            if show_invalid {
+                pills = pills.child(
+                    pill_badge(
+                        match lang {
+                            Lang::Zh => format!("无效滤波: {}", s.invalid_filter_count),
+                            Lang::En => format!("Invalid: {}", s.invalid_filter_count),
+                        },
+                        theme.danger_soft,
+                        theme.danger,
+                    )
+                    .font(mono_font())
+                    .text_size(px(10.5))
+                    .px(px(6.5))
+                    .py(px(1.5)),
+                );
+            }
+            if show_pad {
+                pills = pills.child(
+                    pill_badge(
+                        match lang {
+                            Lang::Zh => format!(
+                                "{}-bit 填充位异常: {}",
+                                s.bit_depth, s.nonzero_padding_rows
+                            ),
+                            Lang::En => {
+                                format!("{}-bit Padding: {}", s.bit_depth, s.nonzero_padding_rows)
+                            }
+                        },
+                        theme.warning_soft,
+                        theme.warning,
+                    )
+                    .font(mono_font())
+                    .text_size(px(10.5))
+                    .px(px(6.5))
+                    .py(px(1.5)),
+                );
+            }
+            Some(pills)
+        });
+
         let rows_meta: SharedString = match lang {
             Lang::Zh => format!("{} 行", stats.total_rows).into(),
             Lang::En => format!("{} rows", stats.total_rows).into(),
@@ -5492,6 +5059,7 @@ impl ExpertInspectorView {
                 Some(rows_meta),
                 theme,
             ))
+            .when_some(quick_stats_row, |el, row| el.child(row))
             .child(filter_bars)
             .child(
                 compact_button_with_icon(
@@ -5502,7 +5070,7 @@ impl ExpertInspectorView {
                     } else {
                         tr(lang, "画布滤波热力图", "Filter Heatmap Overlay")
                     },
-                    ButtonVariant::SoftAccent,
+                    ButtonVariant::Secondary,
                     heatmap_active,
                     theme,
                 )
@@ -5538,21 +5106,46 @@ impl ExpertInspectorView {
                     });
                 })),
             )
+            .child(
+                rounded_button_with_icon(
+                    "exp-for-open-scanline-workbench",
+                    IconName::Activity,
+                    tr(lang, "打开扫描线深度处理工作台", "Open Scanline Workbench"),
+                    ButtonVariant::SoftAccent,
+                    false,
+                    theme,
+                )
+                .w_full()
+                .h(px(32.0))
+                .text_xs()
+                .font(ui_font_semibold())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.store.update(cx, |s, cx| {
+                        s.open_scanline_modal();
+                        cx.notify();
+                    });
+                })),
+            )
     }
 
-    /// Forensics Section 2: Manual Bit-Plane Explorer, Subtle-Diff Highlight & Custom Bit-Mask Playground
+    /// Forensics Section 2: Native 1/2/4/8/16-bit Manual Bit-Plane Explorer, Subtle-Diff & Custom Bit-Mask Playground
+    #[allow(clippy::too_many_arguments)]
     fn render_forensics_section_bitplane(
         &self,
+        bit_depth: u8,
         overlay_mode: CanvasOverlayMode,
         has_decoded_image: bool,
+        custom_lsb_config: &CustomLsbConfig,
+        custom_lsb_result: Option<&CustomLsbResult>,
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
         let bp_active = matches!(overlay_mode, CanvasOverlayMode::BitPlane { .. });
         let subtle_active = overlay_mode == CanvasOverlayMode::SubtleDiff;
+        let max_bit = bit_depth.saturating_sub(1).min(15);
         let cur_ch = self.bit_plane_channel;
-        let cur_bit = self.bit_plane_bit;
+        let cur_bit = self.bit_plane_bit.min(max_bit);
 
         let mut ch_row = div().flex().gap(px(4.0)).w_full();
         for ch in 0u8..5 {
@@ -5574,36 +5167,113 @@ impl ExpertInspectorView {
                 .h(px(26.0))
                 .px(px(2.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.activate_bit_plane(ch, this.bit_plane_bit, cx);
+                    this.activate_bit_plane(ch, this.bit_plane_bit, max_bit, cx);
                 })),
             );
         }
 
-        let mut bit_row = div().flex().gap(px(3.0)).w_full();
-        for b in 0u8..8 {
-            let active = bp_active && cur_bit == b;
-            bit_row = bit_row.child(
-                compact_button(
-                    ("exp-bp-bit", b as u64),
-                    format!("{b}"),
-                    if active {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    active,
-                    theme,
-                )
-                .flex_1()
+        let bit_selector = if bit_depth == 16 {
+            let mut low_row = div().flex().gap(px(3.0)).w_full();
+            for b in 0u8..8 {
+                let active = bp_active && cur_bit == b;
+                low_row = low_row.child(
+                    compact_button(
+                        ("exp-bp-bit", b as u64),
+                        format!("{b}"),
+                        if active {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        active,
+                        theme,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.0))
+                    .px(px(0.0))
+                    .font(mono_font())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.activate_bit_plane(this.bit_plane_channel, b, max_bit, cx);
+                    })),
+                );
+            }
+            let mut high_row = div().flex().gap(px(3.0)).w_full();
+            for b in 8u8..16 {
+                let active = bp_active && cur_bit == b;
+                high_row = high_row.child(
+                    compact_button(
+                        ("exp-bp-bit", b as u64),
+                        format!("{b}"),
+                        if active {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        active,
+                        theme,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.0))
+                    .px(px(0.0))
+                    .font(mono_font())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.activate_bit_plane(this.bit_plane_channel, b, max_bit, cx);
+                    })),
+                );
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .w_full()
                 .min_w_0()
-                .h(px(25.0))
-                .px(px(0.0))
-                .font(mono_font())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.activate_bit_plane(this.bit_plane_channel, b, cx);
-                })),
-            );
-        }
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font(ui_font_medium())
+                        .text_color(theme.text_muted)
+                        .child(tr(lang, "低字节 0..7", "Low Byte 0..7")),
+                )
+                .child(low_row)
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font(ui_font_medium())
+                        .text_color(theme.text_muted)
+                        .child(tr(lang, "高字节 8..15", "High Byte 8..15")),
+                )
+                .child(high_row)
+        } else {
+            let bit_count = bit_depth.clamp(1, 8);
+            let mut bit_row = div().flex().gap(px(3.0)).w_full();
+            for b in 0u8..bit_count {
+                let active = bp_active && cur_bit == b;
+                bit_row = bit_row.child(
+                    compact_button(
+                        ("exp-bp-bit", b as u64),
+                        format!("{b}"),
+                        if active {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        active,
+                        theme,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(25.0))
+                    .px(px(0.0))
+                    .font(mono_font())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.activate_bit_plane(this.bit_plane_channel, b, max_bit, cx);
+                    })),
+                );
+            }
+            bit_row
+        };
 
         // 1-click Subtle-Diff Pixel Highlight toggle pill alongside Bit-Plane controls
         let subtle_diff_btn = compact_button_with_icon(
@@ -5624,23 +5294,56 @@ impl ExpertInspectorView {
             this.toggle_overlay_mode(CanvasOverlayMode::SubtleDiff, cx);
         }));
 
-        // Collapsible Custom Bit-Mask Playground sub-block
-        let custom_lsb_block =
-            self.render_forensics_custom_lsb_block(has_decoded_image, lang, theme, cx);
+        // Collapsible Custom Bit-Mask Playground sub-block (per-tab state + native 1/2/4/8/16-bit)
+        let custom_lsb_block = self.render_forensics_custom_lsb_block(
+            bit_depth,
+            has_decoded_image,
+            custom_lsb_config,
+            custom_lsb_result,
+            lang,
+            theme,
+            cx,
+        );
+
+        let range_label: SharedString = if max_bit == 0 {
+            "Bit 0".into()
+        } else {
+            format!("Bit 0..{max_bit}").into()
+        };
 
         let header = div()
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .w_full()
             .child(
                 div()
-                    .font(ui_font_medium())
-                    .text_size(px(12.0))
-                    .text_color(theme.text_secondary)
-                    .truncate()
-                    .child(tr(lang, "位平面手动探索", "Bit-Plane Explorer")),
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font(ui_font_medium())
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .truncate()
+                            .child(tr(lang, "位平面手动探索", "Bit-Plane Explorer")),
+                    )
+                    .when(bit_depth != 8, |el| {
+                        el.child(
+                            pill_badge(
+                                format!("{bit_depth}-bit"),
+                                theme.indigo_soft,
+                                theme.indigo,
+                            )
+                            .font(mono_font())
+                            .text_size(px(10.0))
+                            .px(px(5.5))
+                            .py(px(1.0)),
+                        )
+                    }),
             )
             .child(if bp_active || subtle_active {
                 compact_button(
@@ -5667,35 +5370,52 @@ impl ExpertInspectorView {
                     .font(mono_font())
                     .text_size(px(11.0))
                     .text_color(theme.text_muted)
-                    .child("Bit 0..7")
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .child(range_label)
                     .into_any_element()
             });
 
         drawer_section(theme)
             .child(header)
             .child(ch_row)
-            .child(bit_row)
+            .child(bit_selector)
             .child(subtle_diff_btn)
             .child(bento_divider(theme))
             .child(custom_lsb_block)
     }
 
-    /// Collapsible custom bit-mask playground (R/G/B/A bits 7..=0, scan order, MSB/LSB, invert).
+    /// Collapsible custom bit-mask playground (native 1/2/4/8/16-bit R/G/B/A bit grid, scan order, MSB/LSB, invert).
+    #[allow(clippy::too_many_arguments)]
     fn render_forensics_custom_lsb_block(
         &self,
+        bit_depth: u8,
         has_decoded_image: bool,
+        cfg: &CustomLsbConfig,
+        result: Option<&CustomLsbResult>,
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
         let open = self.custom_lsb_open;
-        let cfg = &self.custom_lsb_config;
+        let is_16bit = bit_depth == 16;
+        let high_byte = is_16bit && self.custom_lsb_high_byte;
         let hover_bg = theme.surface_hover;
 
-        let mask_summary = format!(
-            "{:02X}:{:02X}:{:02X}:{:02X}",
-            cfg.channel_masks[0], cfg.channel_masks[1], cfg.channel_masks[2], cfg.channel_masks[3]
-        );
+        let mask_summary = if is_16bit {
+            format!(
+                "{:04X}:{:04X}:{:04X}:{:04X}",
+                cfg.mask16(0),
+                cfg.mask16(1),
+                cfg.mask16(2),
+                cfg.mask16(3),
+            )
+        } else {
+            format!(
+                "{:02X}:{:02X}:{:02X}:{:02X}",
+                cfg.channel_masks[0], cfg.channel_masks[1], cfg.channel_masks[2], cfg.channel_masks[3]
+            )
+        };
 
         let toggle_row = div()
             .id("exp-custom-lsb-toggle")
@@ -5750,8 +5470,9 @@ impl ExpertInspectorView {
             .child(
                 div()
                     .font(mono_font())
-                    .text_size(px(10.0))
+                    .text_size(px(9.5))
                     .text_color(theme.text_muted)
+                    .whitespace_nowrap()
                     .flex_shrink_0()
                     .child(mask_summary),
             );
@@ -5760,12 +5481,51 @@ impl ExpertInspectorView {
             return div().w_full().min_w_0().child(toggle_row);
         }
 
-        // R / G / B / A rows with bit 7..=0 toggles
+        // For 16-bit PNGs, show a crisp Low Byte (0..7) | High Byte (8..15) bank switcher
+        let byte_bank_switcher = is_16bit.then(|| {
+            segmented_pill_container(theme)
+                .w_full()
+                .child(
+                    segmented_pill_item(
+                        "exp-custom-lsb-bank-low",
+                        tr(lang, "低字节 0..7", "Low 0..7"),
+                        !high_byte,
+                        theme,
+                    )
+                    .flex_1()
+                    .h(px(24.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.custom_lsb_high_byte = false;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    segmented_pill_item(
+                        "exp-custom-lsb-bank-high",
+                        tr(lang, "高字节 8..15", "High 8..15"),
+                        high_byte,
+                        theme,
+                    )
+                    .flex_1()
+                    .h(px(24.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.custom_lsb_high_byte = true;
+                        cx.notify();
+                    })),
+                )
+        });
+
+        // R / G / B / A rows adapted to active bit depth
         const CH_LABELS: [&str; 4] = ["R", "G", "B", "A"];
         let ch_colors = [theme.danger, theme.success, theme.accent, theme.text_secondary];
+        let (bit_start, bit_end): (u8, u8) = if is_16bit {
+            if high_byte { (8, 16) } else { (0, 8) }
+        } else {
+            (0, bit_depth.clamp(1, 8))
+        };
+
         let mut bit_grid = div().flex().flex_col().gap(px(4.0)).w_full().min_w_0();
         for ch in 0usize..4 {
-            let mask = cfg.channel_masks[ch];
             let mut row = div()
                 .flex()
                 .items_center()
@@ -5782,9 +5542,9 @@ impl ExpertInspectorView {
                         .text_color(ch_colors[ch])
                         .child(CH_LABELS[ch]),
                 );
-            for b in (0u8..8).rev() {
-                let active = ((mask >> b) & 1) != 0;
-                let uid = ((ch as u64) << 4) | (b as u64);
+            for b in (bit_start..bit_end).rev() {
+                let active = cfg.has_bit(ch, b);
+                let uid = ((ch as u64) << 5) | (b as u64);
                 row = row.child(
                     compact_button(
                         ("exp-custom-lsb-bit", uid),
@@ -5925,22 +5685,25 @@ impl ExpertInspectorView {
                 })),
             );
 
+        let any_mask_active =
+            cfg.mask16(0) != 0 || cfg.mask16(1) != 0 || cfg.mask16(2) != 0 || cfg.mask16(3) != 0;
+
         // Live extraction output
         let output_view = if !has_decoded_image {
             div()
                 .text_xs()
                 .text_color(theme.text_muted)
                 .child(tr(lang, "当前无已解码像素缓冲", "No decoded pixel buffer"))
-        } else if cfg.channel_masks == [0, 0, 0, 0] {
+        } else if !any_mask_active {
+            let max_b = bit_depth.saturating_sub(1).min(15);
             div()
                 .text_xs()
                 .text_color(theme.text_muted)
-                .child(tr(
-                    lang,
-                    "请至少勾选一个通道位（bit 7..0）",
-                    "Select at least one channel bit (7..0)",
-                ))
-        } else if let Some(ref res) = self.cached_custom_lsb_result {
+                .child(match lang {
+                    Lang::Zh => format!("请至少勾选一个通道位（bit 0..{max_b}）"),
+                    Lang::En => format!("Select at least one channel bit (0..{max_b})"),
+                })
+        } else if let Some(res) = result {
             let copy_text = utf8_printable_text(&res.bytes)
                 .unwrap_or_else(|| res.ascii_preview.clone());
             let mut box_col = div()
@@ -6114,13 +5877,14 @@ impl ExpertInspectorView {
             .w_full()
             .min_w_0()
             .child(toggle_row)
+            .when_some(byte_bank_switcher, |el, sw| el.child(sw))
             .child(bit_grid)
             .child(order_row)
             .child(mode_row)
             .child(output_view)
     }
 
-    /// Forensics Section 4: PNG Spec Diagnostics + Quick Fixes
+    /// Forensics Section 4: PNG Spec Diagnostics + Quick Fixes + Direct Hex Modal Jump
     fn render_forensics_section_diagnostics(
         &self,
         doc: &PngDocument,
@@ -6181,9 +5945,11 @@ impl ExpertInspectorView {
                     ),
                     ValidationSeverity::Info => (theme.info_soft, theme.info, IconName::Info),
                 };
-                let target_chunk = issue.chunk_id;
-                let chunk_type_opt = target_chunk
-                    .and_then(|cid| doc.chunk_by_id(cid))
+                let target_chunk_idx = issue
+                    .chunk_id
+                    .and_then(|cid| doc.chunk_index_by_id(cid));
+                let chunk_type_opt = target_chunk_idx
+                    .and_then(|cidx| doc.chunks.get(cidx))
                     .map(|c| c.chunk_type);
                 let hover_bg = theme.surface_hover;
                 let is_last = idx + 1 == total;
@@ -6202,19 +5968,15 @@ impl ExpertInspectorView {
                         .when(!is_last, |el| {
                             el.border_b_1().border_color(theme.border_subtle)
                         })
-                        .when(target_chunk.is_some(), |el| {
+                        .when(target_chunk_idx.is_some(), |el| {
                             el.cursor_pointer().hover(move |s| s.bg(hover_bg))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(cid) = target_chunk {
-                                this.expert_section_open = true;
+                            if let Some(cidx) = target_chunk_idx {
                                 this.store.update(cx, |s, cx| {
-                                    if let Some(tab) = s.active_tab_mut() {
-                                        tab.selected_chunk_id = Some(cid);
-                                        cx.notify();
-                                    }
+                                    s.open_chunk_hex_at(cidx, 0);
+                                    cx.notify();
                                 });
-                                cx.notify();
                             }
                         }))
                         .child(
@@ -6248,13 +6010,14 @@ impl ExpertInspectorView {
                                         .truncate()
                                         .child(issue.code.clone()),
                                 )
-                                .when(target_chunk.is_some(), |el| {
+                                .when(target_chunk_idx.is_some(), |el| {
                                     el.child(
                                         div()
                                             .text_size(px(10.5))
                                             .text_color(theme.accent)
+                                            .whitespace_nowrap()
                                             .flex_shrink_0()
-                                            .child(tr(lang, "定位", "Select")),
+                                            .child(tr(lang, "跳至 Hex", "Hex")),
                                     )
                                 }),
                         )
@@ -6272,7 +6035,7 @@ impl ExpertInspectorView {
             }
         }
 
-        drawer_section(theme)
+        drawer_section_last()
             .child(drawer_section_header(
                 tr(lang, "PNG 规范诊断", "Spec Diagnostics"),
                 Some(meta),
@@ -6357,3281 +6120,45 @@ impl ExpertInspectorView {
             })
             .child(issue_list)
     }
-
-    /// Forensics Section 5: Progressive Expert Chunk Inspector & 8-Byte Hex Patcher
-    #[allow(clippy::too_many_arguments)]
-    fn render_forensics_section_expert(
-        &self,
-        doc: &PngDocument,
-        selected_idx: Option<usize>,
-        selected_chunk: Option<&PngChunk>,
-        selected_offset: usize,
-        safety_mode: EditSafetyMode,
-        palette_indices: Option<&[u8]>,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let open = self.expert_section_open;
-        let total_chunks = doc.chunks.len();
-        let hover_bg = theme.surface_hover;
-
-        let stepper = (open && total_chunks > 0).then(|| {
-            let cur_display = selected_idx.map(|i| i + 1).unwrap_or(1);
-            div()
-                .flex()
-                .items_center()
-                .gap(px(2.0))
-                .flex_shrink_0()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .child(
-                    div()
-                        .id("v2-expert-chunk-prev")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(22.0))
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.step_selected_chunk(-1, cx);
-                        }))
-                        .child(icon(IconName::ChevronLeft, 13.0, theme.text_secondary)),
-                )
-                .child(
-                    div()
-                        .font(mono_font())
-                        .text_size(px(10.5))
-                        .text_color(theme.text_muted)
-                        .px(px(2.0))
-                        .child(format!("{cur_display}/{total_chunks}")),
-                )
-                .child(
-                    div()
-                        .id("v2-expert-chunk-next")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(22.0))
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.step_selected_chunk(1, cx);
-                        }))
-                        .child(icon(IconName::ChevronRight, 13.0, theme.text_secondary)),
-                )
-        });
-
-        let toggle_row = div()
-            .id("v2-expert-details-toggle")
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .w_full()
-            .min_w_0()
-            .px(px(if open { 4.0 } else { 9.0 }))
-            .py(px(if open { 3.0 } else { 8.0 }))
-            .rounded(px(8.0))
-            .when(!open, |el| {
-                el.bg(theme.subcard_bg)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-            })
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.expert_section_open = !this.expert_section_open;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .min_w_0()
-                    .flex_1()
-                    .child(icon(
-                        if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                        14.0,
-                        theme.text_muted,
-                    ))
-                    .child(icon(
-                        IconName::Code,
-                        13.0,
-                        if open { theme.accent } else { theme.text_secondary },
-                    ))
-                    .child(
-                        div()
-                            .font(ui_font_medium())
-                            .text_size(px(12.0))
-                            .text_color(if open {
-                                theme.text_primary
-                            } else {
-                                theme.text_secondary
-                            })
-                            .truncate()
-                            .child(if open {
-                                tr(lang, "底层块结构与 Hex 补丁器", "Chunk & Hex Patcher")
-                            } else {
-                                tr(
-                                    lang,
-                                    "展开底层块结构与 Hex 补丁器",
-                                    "Expand Chunk & Hex Patcher",
-                                )
-                            }),
-                    ),
-            )
-            .when_some(stepper, |el, st| el.child(st));
-
-        if !open {
-            return drawer_section_last().child(toggle_row);
-        }
-
-        // Horizontal pill switcher: 结构编辑 | 8 字节 Hex
-        let sub_switcher = segmented_pill_container(theme)
-            .w_full()
-            .child(
-                segmented_pill_item(
-                    "v2-exp-sub-structured",
-                    tr(lang, "结构编辑", "Structured"),
-                    self.expert_sub_tab == ExpertDetailSubTab::Structured,
-                    theme,
-                )
-                .flex_1()
-                .h(px(26.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.switch_expert_sub_tab(ExpertDetailSubTab::Structured, cx);
-                })),
-            )
-            .child(
-                segmented_pill_item(
-                    "v2-exp-sub-hex",
-                    tr(lang, "8 字节 Hex", "8-Byte Hex"),
-                    self.expert_sub_tab == ExpertDetailSubTab::Hex,
-                    theme,
-                )
-                .flex_1()
-                .h(px(26.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.switch_expert_sub_tab(ExpertDetailSubTab::Hex, cx);
-                })),
-            );
-
-        let body = match self.expert_sub_tab {
-            ExpertDetailSubTab::Structured => self.render_structured_body(
-                doc,
-                selected_chunk,
-                selected_offset,
-                safety_mode,
-                palette_indices,
-                lang,
-                theme,
-                cx,
-            ),
-            ExpertDetailSubTab::Hex => self.render_hex_body(selected_chunk, lang, theme, cx),
-        };
-
-        drawer_section_last()
-            .child(toggle_row)
-            .child(sub_switcher)
-            .child(body)
-    }
-
-    // -----------------------------------------------------------------------
-    // Progressive Expert Mode A: Context-Aware Structured Chunk Editor
-    // -----------------------------------------------------------------------
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_structured_body(
-        &self,
-        doc: &PngDocument,
-        chunk: Option<&PngChunk>,
-        offset: usize,
-        safety_mode: EditSafetyMode,
-        palette_indices: Option<&[u8]>,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let Some(chunk) = chunk else {
-            return div().py(px(16.0)).text_xs().text_color(theme.text_muted).child(tr(
-                lang,
-                "请选择一个 PNG 数据块以检视结构",
-                "Select a PNG chunk to inspect its structure",
-            ));
-        };
-
-        let header_block = self.render_chunk_header_flat(chunk, offset, lang, theme, cx);
-
-        let specialized = match chunk.chunk_type {
-            ChunkType::IHDR => self.render_ihdr_editor(chunk, safety_mode, lang, theme, cx),
-            ChunkType::PLTE | ChunkType::TRNS => {
-                self.render_plte_trns_editor(doc, chunk, palette_indices, lang, theme, cx)
-            }
-            ChunkType::GAMA => self.render_gama_editor(chunk, lang, theme, cx),
-            ChunkType::SRGB => self.render_srgb_editor(chunk, lang, theme, cx),
-            ChunkType::BKGD => self.render_bkgd_editor(doc, chunk, lang, theme, cx),
-            ChunkType::PHYS => self.render_phys_editor(doc, chunk, lang, theme, cx),
-            ChunkType::TEXT | ChunkType::ZTXT | ChunkType::ITXT => {
-                self.render_text_editor(doc, chunk, lang, theme, cx)
-            }
-            ChunkType::TIME => self.render_time_editor(chunk, lang, theme, cx),
-            ChunkType::EXIF => self.render_exif_viewer(doc, lang, theme),
-            ChunkType::ICCP => self.render_iccp_viewer(doc, chunk, lang, theme, cx),
-            ChunkType::ACTL => self.render_actl_editor(doc, chunk, lang, theme, cx),
-            ChunkType::FCTL => self.render_fctl_editor(doc, chunk, lang, theme, cx),
-            ChunkType::FDAT => self.render_fdat_viewer(doc, chunk, lang, theme, cx),
-            _ => self.render_generic_chunk_viewer(doc, chunk, lang, theme, cx),
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .w_full()
-            .min_w_0()
-            .child(header_block)
-            .child(bento_divider(theme))
-            .child(specialized)
-    }
-
-    fn render_chunk_header_flat(
-        &self,
-        chunk: &PngChunk,
-        offset: usize,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let ct = chunk.chunk_type;
-        let chunk_id = chunk.id;
-        let stored_crc = chunk.crc;
-        let expected_crc = compute_crc(&ct.0, &chunk.data);
-        let crc_ok = chunk.crc_valid && stored_crc == expected_crc;
-
-        let flag_critical = if ct.is_critical() {
-            pill_badge(tr(lang, "关键块", "Critical"), theme.accent_soft, theme.accent)
-        } else {
-            pill_badge(
-                tr(lang, "辅助块", "Ancillary"),
-                theme.slate_badge_bg,
-                theme.slate_badge_fg,
-            )
-        };
-        let flag_public = if ct.is_public() {
-            pill_badge(tr(lang, "标准", "Public"), theme.info_soft, theme.info)
-        } else {
-            pill_badge(tr(lang, "私有", "Private"), theme.danger_soft, theme.danger)
-        };
-        let flag_copy = if ct.is_safe_to_copy() {
-            pill_badge(tr(lang, "安全复制", "Safe-Copy"), theme.success_soft, theme.success)
-        } else {
-            pill_badge(tr(lang, "非盲复制", "Unsafe-Copy"), theme.warning_soft, theme.warning)
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .w_full()
-            .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .w_full()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .min_w_0()
-                            .flex_1()
-                            .child(chunk_tag_pill(&ct, theme))
-                            .child(
-                                div()
-                                    .font(ui_font_semibold())
-                                    .text_xs()
-                                    .text_color(theme.text_primary)
-                                    .truncate()
-                                    .child(chunk_plain_name(&ct, lang)),
-                            ),
-                    )
-                    .child(if crc_ok {
-                        icon_pill_badge(
-                            IconName::Check,
-                            11.0,
-                            "CRC OK",
-                            theme.success_soft,
-                            theme.success,
-                        )
-                    } else {
-                        icon_pill_badge(
-                            IconName::X,
-                            11.0,
-                            "CRC BAD",
-                            theme.danger_soft,
-                            theme.danger,
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .line_height(px(15.5))
-                    .text_color(theme.text_secondary)
-                    .child(chunk_plain_desc(&ct, lang)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(4.0))
-                    .child(flag_critical.px(px(6.5)).py(px(1.5)))
-                    .child(flag_public.px(px(6.5)).py(px(1.5)))
-                    .child(flag_copy.px(px(6.5)).py(px(1.5)))
-                    .when(!ct.is_reserved_valid(), |el| {
-                        el.child(
-                            pill_badge(
-                                tr(lang, "保留位异常", "Reserved Bit"),
-                                theme.warning_soft,
-                                theme.warning,
-                            )
-                            .px(px(6.5))
-                            .py(px(1.5)),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .pt(px(2.0))
-                    .child(key_value_row(
-                        tr(lang, "字节偏移", "Offset"),
-                        format!("0x{offset:08X} ({offset})"),
-                        theme,
-                    ))
-                    .child(key_value_row(
-                        tr(lang, "载荷长度", "Payload"),
-                        format!("{} B ({})", chunk.data.len(), format_bytes(chunk.data.len())),
-                        theme,
-                    ))
-                    .child(key_value_row(
-                        "CRC-32",
-                        if crc_ok {
-                            format!("0x{stored_crc:08X}")
-                        } else {
-                            format!("0x{stored_crc:08X} (exp 0x{expected_crc:08X})")
-                        },
-                        theme,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .w_full()
-                    .child(
-                        compact_button(
-                            "exp-hdr-recalc-crc",
-                            tr(lang, "重算 CRC", "Recalc CRC"),
-                            if crc_ok {
-                                ButtonVariant::Secondary
-                            } else {
-                                ButtonVariant::Success
-                            },
-                            false,
-                            theme,
-                        )
-                        .flex_1()
-                        .h(px(26.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |store, cx| {
-                                let lang = store.prefs.lang;
-                                let Some(tab) = store.active_tab_mut() else {
-                                    return;
-                                };
-                                let mut new_doc = tab.doc.clone();
-                                if let Ok(crc) = new_doc.recalc_chunk_crc(chunk_id) {
-                                    tab.push_edit(
-                                        tr(lang, "重算数据块 CRC", "Recalculate chunk CRC"),
-                                        new_doc,
-                                    );
-                                    store.prefs.show_toast(
-                                        ToastLevel::Success,
-                                        format!("CRC = 0x{crc:08X}"),
-                                    );
-                                    cx.notify();
-                                }
-                            });
-                        })),
-                    )
-                    .child(
-                        compact_button(
-                            "exp-hdr-corrupt-crc",
-                            tr(lang, "破坏 CRC (测试)", "Corrupt CRC"),
-                            ButtonVariant::Danger,
-                            false,
-                            theme,
-                        )
-                        .flex_1()
-                        .h(px(26.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |store, cx| {
-                                let lang = store.prefs.lang;
-                                let Some(tab) = store.active_tab_mut() else {
-                                    return;
-                                };
-                                let mut new_doc = tab.doc.clone();
-                                let bad = stored_crc ^ 0xDEAD_BEEF;
-                                if new_doc.set_chunk_crc(chunk_id, bad).is_ok() {
-                                    tab.push_edit(
-                                        tr(lang, "破坏 CRC (测试)", "Corrupt CRC (Test)"),
-                                        new_doc,
-                                    );
-                                    store.prefs.show_toast(
-                                        ToastLevel::Warning,
-                                        match lang {
-                                            Lang::Zh => format!("已将 CRC 改为错误值 0x{bad:08X}"),
-                                            Lang::En => {
-                                                format!("Corrupted CRC to 0x{bad:08X} for testing")
-                                            }
-                                        },
-                                    );
-                                    cx.notify();
-                                }
-                            });
-                        })),
-                    ),
-            )
-    }
-
-    fn render_ihdr_editor(
-        &self,
-        chunk: &PngChunk,
-        safety_mode: EditSafetyMode,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let chunk_id = chunk.id;
-        let Ok(ihdr) = IhdrInfo::from_bytes(&chunk.data) else {
-            return div().text_xs().text_color(theme.danger).child(tr(
-                lang,
-                "IHDR 载荷格式异常（标准长度为 13 字节），请切换至「8 字节 Hex」检视。",
-                "Malformed IHDR payload (expected 13 bytes); inspect in 8-Byte Hex.",
-            ));
-        };
-
-        let is_free = safety_mode == EditSafetyMode::FreeExperiment;
-        let interlace_str = match ihdr.interlace {
-            0 => tr(lang, "0 · 无交错", "0 · None"),
-            1 => tr(lang, "1 · Adam7", "1 · Adam7"),
-            _ => tr(lang, "非标准值", "Non-standard"),
-        };
-
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .w_full()
-            .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .w_full()
-                    .child(telemetry_tile(
-                        tr(lang, "宽度 Width", "Width"),
-                        format!("{} px", ihdr.width),
-                        theme.accent,
-                        None,
-                        theme,
-                    ))
-                    .child(telemetry_tile(
-                        tr(lang, "高度 Height", "Height"),
-                        format!("{} px", ihdr.height),
-                        theme.accent,
-                        None,
-                        theme,
-                    )),
-            )
-            .child(key_value_row(
-                tr(lang, "色深", "Bit Depth"),
-                format!("{} bit", ihdr.bit_depth),
-                theme,
-            ))
-            .child(key_value_row(
-                tr(lang, "色彩模式", "Color Type"),
-                format!(
-                    "{} ({})",
-                    color_type_label(ihdr.color_type, lang),
-                    ihdr.color_type.as_u8()
-                ),
-                theme,
-            ))
-            .child(key_value_row(
-                tr(lang, "压缩 / 滤波", "Comp / Filter"),
-                format!("{} / {}", ihdr.compression, ihdr.filter),
-                theme,
-            ))
-            .child(key_value_row(
-                tr(lang, "交错方式", "Interlace"),
-                interlace_str,
-                theme,
-            ));
-
-        if !is_free {
-            body = body.child(bento_divider(theme)).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .w_full()
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(16.0))
-                            .text_color(theme.text_muted)
-                            .child(tr(
-                                lang,
-                                "解锁「自由实验」可实时调整宽高、色深与色彩模式做故障实验。",
-                                "Unlock Free Experiment to modify W/H, bit depth, and color type.",
-                            )),
-                    )
-                    .child(
-                        compact_button_with_icon(
-                            "exp-ihdr-unlock-free",
-                            IconName::Unlock,
-                            tr(lang, "解锁自由实验", "Unlock Free Experiment"),
-                            ButtonVariant::SoftAccent,
-                            false,
-                            theme,
-                        )
-                        .w_full()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.store.update(cx, |store, cx| {
-                                if let Some(tab) = store.active_tab_mut() {
-                                    tab.safety_mode = EditSafetyMode::FreeExperiment;
-                                    store.prefs.show_toast(
-                                        ToastLevel::Warning,
-                                        tr(
-                                            store.prefs.lang,
-                                            "已解锁自由实验模式，现可直接修改 IHDR 字段",
-                                            "Free Experiment unlocked, IHDR glitch controls active",
-                                        ),
-                                    );
-                                    cx.notify();
-                                }
-                            });
-                        })),
-                    ),
-            );
-        } else {
-            let apply_ihdr = |store: &Entity<AppStore>,
-                              chunk_id: ChunkId,
-                              next: IhdrInfo,
-                              desc_zh: &'static str,
-                              desc_en: &'static str,
-                              cx: &mut Context<Self>| {
-                store.update(cx, |store, cx| {
-                    let lang = store.prefs.lang;
-                    let Some(tab) = store.active_tab_mut() else {
-                        return;
-                    };
-                    let mut new_doc = tab.doc.clone();
-                    if new_doc
-                        .replace_chunk_data(chunk_id, next.to_bytes().to_vec(), true)
-                        .is_ok()
-                    {
-                        tab.push_edit(tr(lang, desc_zh, desc_en), new_doc);
-                        cx.notify();
-                    }
-                });
-            };
-
-            let store_w = self.store.clone();
-            let store_h = self.store.clone();
-            let store_ct = self.store.clone();
-            let store_fl = self.store.clone();
-
-            let mut width_row = div().flex().items_center().gap(px(4.0)).w_full().child(
-                div()
-                    .w(px(36.0))
-                    .flex_shrink_0()
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .child(tr(lang, "宽 W", "W")),
-            );
-            for delta in [-16i32, -1, 1, 16] {
-                let s = store_w.clone();
-                let lbl = if delta > 0 {
-                    format!("+{delta}")
-                } else {
-                    format!("{delta}")
-                };
-                width_row = width_row.child(
-                    compact_button(
-                        ("exp-ihdr-w", delta as u64),
-                        lbl,
-                        ButtonVariant::Secondary,
-                        false,
-                        theme,
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(23.0))
-                    .px(px(2.0))
-                    .font(mono_font())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let mut next = ihdr;
-                        next.width = ((ihdr.width as i64) + delta as i64).max(1) as u32;
-                        apply_ihdr(&s, chunk_id, next, "修改 IHDR 宽度", "Tweak IHDR width", cx);
-                    })),
-                );
-            }
-
-            let mut height_row = div().flex().items_center().gap(px(4.0)).w_full().child(
-                div()
-                    .w(px(36.0))
-                    .flex_shrink_0()
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .child(tr(lang, "高 H", "H")),
-            );
-            for delta in [-16i32, -1, 1, 16] {
-                let s = store_h.clone();
-                let lbl = if delta > 0 {
-                    format!("+{delta}")
-                } else {
-                    format!("{delta}")
-                };
-                height_row = height_row.child(
-                    compact_button(
-                        ("exp-ihdr-h", delta as u64),
-                        lbl,
-                        ButtonVariant::Secondary,
-                        false,
-                        theme,
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(23.0))
-                    .px(px(2.0))
-                    .font(mono_font())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let mut next = ihdr;
-                        next.height = ((ihdr.height as i64) + delta as i64).max(1) as u32;
-                        apply_ihdr(&s, chunk_id, next, "修改 IHDR 高度", "Tweak IHDR height", cx);
-                    })),
-                );
-            }
-
-            let mut bd_row = div().flex().items_center().gap(px(4.0)).w_full().child(
-                div()
-                    .w(px(36.0))
-                    .flex_shrink_0()
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .child(tr(lang, "色深", "Bits")),
-            );
-            for bd in [1u8, 2, 4, 8, 16] {
-                let s = store_ct.clone();
-                bd_row = bd_row.child(
-                    compact_button(
-                        ("exp-ihdr-bd", bd as u64),
-                        format!("{bd}b"),
-                        ButtonVariant::Secondary,
-                        ihdr.bit_depth == bd,
-                        theme,
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(23.0))
-                    .px(px(2.0))
-                    .font(mono_font())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let mut next = ihdr;
-                        next.bit_depth = bd;
-                        apply_ihdr(&s, chunk_id, next, "修改 IHDR 色深", "Tweak IHDR depth", cx);
-                    })),
-                );
-            }
-
-            let color_types = [
-                (ColorType::Grayscale, "0 Gray"),
-                (ColorType::Rgb, "2 RGB"),
-                (ColorType::Indexed, "3 Idx"),
-                (ColorType::GrayscaleAlpha, "4 GA"),
-                (ColorType::Rgba, "6 RGBA"),
-            ];
-            let mut ct_row = div().flex().flex_wrap().gap(px(4.0)).w_full();
-            for (ct_opt, lbl) in color_types {
-                let s = store_ct.clone();
-                ct_row = ct_row.child(
-                    compact_button(
-                        ("exp-ihdr-ct", ct_opt.as_u8() as u64),
-                        lbl,
-                        ButtonVariant::Secondary,
-                        ihdr.color_type == ct_opt,
-                        theme,
-                    )
-                    .h(px(23.0))
-                    .px(px(7.0))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let mut next = ihdr;
-                        next.color_type = ct_opt;
-                        apply_ihdr(
-                            &s,
-                            chunk_id,
-                            next,
-                            "修改 IHDR 色彩类型",
-                            "Tweak IHDR color type",
-                            cx,
-                        );
-                    })),
-                );
-            }
-
-            let s_flt = store_fl.clone();
-            let s_int = store_fl;
-
-            body = body
-                .child(bento_divider(theme))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .w_full()
-                        .child(
-                            icon_label(
-                                IconName::Zap,
-                                tr(lang, "IHDR 自由实验控件", "IHDR Glitch Controls"),
-                                12.0,
-                                theme.warning,
-                            )
-                            .font(ui_font_semibold())
-                            .text_xs(),
-                        )
-                        .child(
-                            compact_button_with_icon(
-                                "exp-ihdr-lock-safe",
-                                IconName::Lock,
-                                tr(lang, "恢复安全", "Lock"),
-                                ButtonVariant::Ghost,
-                                false,
-                                theme,
-                            )
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.store.update(cx, |store, cx| {
-                                    if let Some(tab) = store.active_tab_mut() {
-                                        tab.safety_mode = EditSafetyMode::Guided;
-                                        cx.notify();
-                                    }
-                                });
-                            })),
-                        ),
-                )
-                .child(width_row)
-                .child(height_row)
-                .child(bd_row)
-                .child(ct_row)
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(5.0))
-                        .w_full()
-                        .child(
-                            compact_button(
-                                "exp-ihdr-toggle-interlace",
-                                if ihdr.interlace == 0 {
-                                    tr(lang, "设 Adam7 (1)", "Adam7 (1)")
-                                } else {
-                                    tr(lang, "设无交错 (0)", "None (0)")
-                                },
-                                ButtonVariant::Secondary,
-                                ihdr.interlace == 1,
-                                theme,
-                            )
-                            .flex_1()
-                            .h(px(24.0))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                let mut next = ihdr;
-                                next.interlace = if ihdr.interlace == 0 { 1 } else { 0 };
-                                apply_ihdr(
-                                    &s_int,
-                                    chunk_id,
-                                    next,
-                                    "切换 IHDR 交错位",
-                                    "Toggle IHDR interlace",
-                                    cx,
-                                );
-                            })),
-                        )
-                        .child(
-                            compact_button(
-                                "exp-ihdr-toggle-filter",
-                                format!("Filter {}", if ihdr.filter == 0 { "0→1" } else { "1→0" }),
-                                ButtonVariant::Danger,
-                                ihdr.filter != 0,
-                                theme,
-                            )
-                            .flex_1()
-                            .h(px(24.0))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                let mut next = ihdr;
-                                next.filter = if ihdr.filter == 0 { 1 } else { 0 };
-                                apply_ihdr(
-                                    &s_flt,
-                                    chunk_id,
-                                    next,
-                                    "修改 IHDR 滤波字节",
-                                    "Toggle IHDR filter byte",
-                                    cx,
-                                );
-                            })),
-                        ),
-                );
-        }
-
-        body
-    }
-
-    fn render_plte_trns_editor(
-        &self,
-        doc: &PngDocument,
-        chunk: &PngChunk,
-        palette_indices: Option<&[u8]>,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let entries = color_lab::read_palette(doc, palette_indices);
-        if entries.is_empty() {
-            let detail = match chunk.data.len() {
-                2 => {
-                    let g = u16::from_be_bytes([chunk.data[0], chunk.data[1]]);
-                    format!("Grayscale Key = {g} (0x{g:04X})")
-                }
-                6 => {
-                    let r = u16::from_be_bytes([chunk.data[0], chunk.data[1]]);
-                    let g = u16::from_be_bytes([chunk.data[2], chunk.data[3]]);
-                    let b = u16::from_be_bytes([chunk.data[4], chunk.data[5]]);
-                    format!("RGB Key = ({r}, {g}, {b})")
-                }
-                n => format!("{n} raw transparency bytes"),
-            };
-            return div()
-                .flex()
-                .flex_col()
-                .gap(px(7.0))
-                .w_full()
-                .child(
-                    div()
-                        .font(ui_font_semibold())
-                        .text_xs()
-                        .text_color(theme.text_primary)
-                        .child(tr(lang, "非索引透明键 (tRNS)", "Non-Indexed Transparency")),
-                )
-                .child(
-                    div()
-                        .font(mono_font())
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(detail),
-                )
-                .child(
-                    compact_button(
-                        "exp-trns-hex-jump",
-                        tr(lang, "在 8 字节 Hex 中编辑", "Edit in 8-Byte Hex"),
-                        ButtonVariant::SoftAccent,
-                        false,
-                        theme,
-                    )
-                    .w_full()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.switch_expert_sub_tab(ExpertDetailSubTab::Hex, cx);
-                    })),
-                );
-        }
-
-        let sel_idx = self
-            .selected_palette_idx
-            .filter(|&i| (i as usize) < entries.len())
-            .unwrap_or(0);
-        let remap_pixels = self.palette_remap_pixels;
-
-        let mut swatch_list = div().flex().flex_col().gap(px(3.0)).w_full().pr(px(2.0));
-        for entry in &entries {
-            let idx = entry.index;
-            let rgb_val = entry.rgb;
-            let alpha_val = entry.alpha;
-            let px_count = entry.pixel_count;
-            let is_sel = sel_idx == idx;
-            let theme_copy = *theme;
-            let drop_border = theme.accent;
-            let drop_bg = theme.accent_soft;
-
-            let drag_payload = DraggedPaletteEntry {
-                index: idx,
-                rgb: rgb_val,
-            };
-
-            let row = div()
-                .id(("exp-pal-row", idx as u64))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .w_full()
-                .px(px(7.0))
-                .py(px(4.5))
-                .rounded(px(7.0))
-                .bg(if is_sel {
-                    theme.accent_soft
-                } else {
-                    theme.subcard_bg
-                })
-                .border_1()
-                .border_color(if is_sel {
-                    theme.accent
-                } else {
-                    theme.border_subtle
-                })
-                .cursor_pointer()
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    this.store.update(cx, |store, cx| {
-                        if let Some(tab) = store.active_tab_mut() {
-                            if *hovered {
-                                tab.set_hover_preview(HoverPreviewEffect::HighlightPalette(idx));
-                            } else if tab.hover_preview == HoverPreviewEffect::HighlightPalette(idx)
-                            {
-                                tab.clear_hover_preview();
-                            }
-                            cx.notify();
-                        }
-                    });
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_palette_idx = Some(idx);
-                    cx.notify();
-                }))
-                .on_drag(drag_payload, move |dragged, _, _, cx| {
-                    cx.new(|_| PaletteDragPreview {
-                        entry: *dragged,
-                        theme: theme_copy,
-                    })
-                })
-                .drag_over::<DraggedPaletteEntry>(move |s, _, _, _| {
-                    s.border_2().border_color(drop_border).bg(drop_bg)
-                })
-                .on_drop(cx.listener(
-                    move |this, dragged: &DraggedPaletteEntry, _window, cx| {
-                        if dragged.index == idx {
-                            return;
-                        }
-                        let remap = this.palette_remap_pixels;
-                        this.store.update(cx, |store, cx| {
-                            let lang = store.prefs.lang;
-                            let Some(tab) = store.active_tab_mut() else {
-                                return;
-                            };
-                            let mut new_doc = tab.doc.clone();
-                            match color_lab::swap_palette_entries(
-                                &mut new_doc,
-                                dragged.index,
-                                idx,
-                                remap,
-                            ) {
-                                Ok(()) => {
-                                    let label = match lang {
-                                        Lang::Zh => {
-                                            format!("交换调色板 #{} ↔ #{}", dragged.index, idx)
-                                        }
-                                        Lang::En => {
-                                            format!("Swap palette #{} <-> #{}", dragged.index, idx)
-                                        }
-                                    };
-                                    tab.push_edit(label, new_doc);
-                                    store.prefs.show_toast(
-                                        ToastLevel::Success,
-                                        match lang {
-                                            Lang::Zh => {
-                                                format!("已交换色槽 #{} 与 #{}", dragged.index, idx)
-                                            }
-                                            Lang::En => {
-                                                format!("Swapped slot #{} and #{}", dragged.index, idx)
-                                            }
-                                        },
-                                    );
-                                }
-                                Err(err) => {
-                                    store.prefs.show_toast(ToastLevel::Error, format!("{err}"));
-                                }
-                            }
-                            cx.notify();
-                        });
-                    },
-                ))
-                .child(
-                    div()
-                        .font(mono_font())
-                        .text_size(px(10.5))
-                        .text_color(theme.text_muted)
-                        .w(px(24.0))
-                        .flex_shrink_0()
-                        .child(format!("#{idx}")),
-                )
-                .child(
-                    div()
-                        .size(px(16.0))
-                        .rounded(px(4.0))
-                        .bg(rgb_to_hsla(rgb_val).opacity((alpha_val as f32 / 255.0).max(0.18)))
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    div()
-                        .font(mono_font())
-                        .text_size(px(11.0))
-                        .text_color(theme.text_primary)
-                        .child(format_rgb_hex(rgb_val)),
-                )
-                .child(
-                    div()
-                        .font(mono_font())
-                        .text_size(px(10.5))
-                        .text_color(if alpha_val < 255 {
-                            theme.info
-                        } else {
-                            theme.text_muted
-                        })
-                        .child(format!("A:{alpha_val}")),
-                )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .font(mono_font())
-                        .text_size(px(10.5))
-                        .text_color(theme.text_muted)
-                        .child(format!("{px_count}")),
-                );
-
-            swatch_list = swatch_list.child(row);
-        }
-
-        let sel_entry = entries[sel_idx as usize];
-        let [r, g, b] = sel_entry.rgb;
-        let alpha = sel_entry.alpha;
-
-        let make_rgb_slider = |id: &'static str,
-                               state: &InlineSliderState,
-                               label: &'static str,
-                               ch_idx: usize,
-                               val: u8,
-                               accent: Hsla| {
-            let store_live = self.store.clone();
-            let store_commit = self.store.clone();
-            let snap_live = self.pal_drag_snapshot.clone();
-            let snap_commit = self.pal_drag_snapshot.clone();
-            let base_rgb = sel_entry.rgb;
-
-            render_inline_slider(
-                id,
-                state,
-                label,
-                format!("{val}"),
-                0.0,
-                255.0,
-                Some(1.0),
-                val as f32,
-                Some(accent),
-                theme,
-                move |v, _window, cx| {
-                    let byte = v.round().clamp(0.0, 255.0) as u8;
-                    store_live.update(cx, |s, cx| {
-                        if let Some(tab) = s.active_tab_mut() {
-                            if snap_live.borrow().is_none() {
-                                *snap_live.borrow_mut() = Some(tab.doc.clone());
-                            }
-                            let mut next = tab.doc.clone();
-                            let mut next_rgb = base_rgb;
-                            next_rgb[ch_idx] = byte;
-                            if color_lab::set_palette_color(&mut next, sel_idx, next_rgb).is_ok() {
-                                tab.apply_live_doc(next);
-                                cx.notify();
-                            }
-                        }
-                    });
-                },
-                move |v, _window, cx| {
-                    let byte = v.round().clamp(0.0, 255.0) as u8;
-                    let prev = snap_commit.borrow_mut().take();
-                    store_commit.update(cx, |s, cx| {
-                        let lang = s.prefs.lang;
-                        if let Some(tab) = s.active_tab_mut() {
-                            let mut next = tab.doc.clone();
-                            let mut next_rgb = base_rgb;
-                            next_rgb[ch_idx] = byte;
-                            if color_lab::set_palette_color(&mut next, sel_idx, next_rgb).is_ok() {
-                                if let Some(orig) = prev {
-                                    tab.doc = orig;
-                                }
-                                let lbl = match lang {
-                                    Lang::Zh => format!("修改调色板 #{sel_idx} 颜色"),
-                                    Lang::En => format!("Edit palette #{sel_idx} RGB"),
-                                };
-                                tab.push_edit(lbl, next);
-                                cx.notify();
-                            }
-                        }
-                    });
-                },
-            )
-        };
-
-        let store_a_live = self.store.clone();
-        let store_a_commit = self.store.clone();
-        let snap_a_live = self.pal_drag_snapshot.clone();
-        let snap_a_commit = self.pal_drag_snapshot.clone();
-
-        let alpha_slider = render_inline_slider(
-            "exp-pal-a-slider",
-            &self.pal_a_slider,
-            tr(lang, "透明度 Alpha (tRNS)", "Alpha (tRNS)"),
-            format!("{alpha}"),
-            0.0,
-            255.0,
-            Some(1.0),
-            alpha as f32,
-            Some(theme.info),
-            theme,
-            move |v, _window, cx| {
-                let byte = v.round().clamp(0.0, 255.0) as u8;
-                store_a_live.update(cx, |s, cx| {
-                    if let Some(tab) = s.active_tab_mut() {
-                        if snap_a_live.borrow().is_none() {
-                            *snap_a_live.borrow_mut() = Some(tab.doc.clone());
-                        }
-                        let mut next = tab.doc.clone();
-                        if color_lab::set_palette_alpha(&mut next, sel_idx, byte).is_ok() {
-                            tab.apply_live_doc(next);
-                            cx.notify();
-                        }
-                    }
-                });
-            },
-            move |v, _window, cx| {
-                let byte = v.round().clamp(0.0, 255.0) as u8;
-                let prev = snap_a_commit.borrow_mut().take();
-                store_a_commit.update(cx, |s, cx| {
-                    let lang = s.prefs.lang;
-                    if let Some(tab) = s.active_tab_mut() {
-                        let mut next = tab.doc.clone();
-                        if color_lab::set_palette_alpha(&mut next, sel_idx, byte).is_ok() {
-                            if let Some(orig) = prev {
-                                tab.doc = orig;
-                            }
-                            let lbl = match lang {
-                                Lang::Zh => format!("修改调色板 #{sel_idx} 透明度"),
-                                Lang::En => format!("Edit palette #{sel_idx} alpha"),
-                            };
-                            tab.push_edit(lbl, next);
-                            cx.notify();
-                        }
-                    }
-                });
-            },
-        );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .w_full()
-            .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .font(ui_font_semibold())
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .truncate()
-                            .child(match lang {
-                                Lang::Zh => format!("调色板 ({} 色 · 拖换)", entries.len()),
-                                Lang::En => format!("Palette ({} · Drag swap)", entries.len()),
-                            }),
-                    )
-                    .child(
-                        compact_button(
-                            "exp-pal-remap-toggle",
-                            if remap_pixels {
-                                tr(lang, "无损重排", "Remap")
-                            } else {
-                                tr(lang, "创意换色", "Recolor")
-                            },
-                            ButtonVariant::Secondary,
-                            remap_pixels,
-                            theme,
-                        )
-                        .h(px(22.0))
-                        .px(px(7.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.palette_remap_pixels = !this.palette_remap_pixels;
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("exp-pal-list-scroll")
-                    .w_full()
-                    .max_h(px(168.0))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.palette_scroll_handle)
-                    .child(swatch_list),
-            )
-            .child(bento_divider(theme))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font(ui_font_semibold())
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .child(format!(
-                                "{} #{sel_idx} ({})",
-                                tr(lang, "色槽", "Slot"),
-                                format_rgb_hex(sel_entry.rgb)
-                            )),
-                    )
-                    .child(
-                        div()
-                            .size(px(16.0))
-                            .rounded(px(4.0))
-                            .bg(rgb_to_hsla(sel_entry.rgb))
-                            .border_1()
-                            .border_color(theme.border_strong),
-                    ),
-            )
-            .child(make_rgb_slider(
-                "exp-pal-r-slider",
-                &self.pal_r_slider,
-                "R",
-                0,
-                r,
-                theme.danger,
-            ))
-            .child(make_rgb_slider(
-                "exp-pal-g-slider",
-                &self.pal_g_slider,
-                "G",
-                1,
-                g,
-                theme.success,
-            ))
-            .child(make_rgb_slider(
-                "exp-pal-b-slider",
-                &self.pal_b_slider,
-                "B",
-                2,
-                b,
-                theme.accent,
-            ))
-            .child(alpha_slider)
-            .child(
-                div()
-                    .flex()
-                    .gap(px(4.0))
-                    .w_full()
-                    .child(
-                        compact_button(
-                            "exp-pal-alpha-0",
-                            tr(lang, "透明 0", "Alpha 0"),
-                            ButtonVariant::Secondary,
-                            alpha == 0,
-                            theme,
-                        )
-                        .flex_1()
-                        .h(px(24.0))
-                        .px(px(4.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                let lang = s.prefs.lang;
-                                if let Some(tab) = s.active_tab_mut() {
-                                    let mut next = tab.doc.clone();
-                                    if color_lab::set_palette_alpha(&mut next, sel_idx, 0).is_ok() {
-                                        tab.push_edit(
-                                            match lang {
-                                                Lang::Zh => format!("将色槽 #{sel_idx} 设为透明"),
-                                                Lang::En => {
-                                                    format!("Set palette #{sel_idx} alpha = 0")
-                                                }
-                                            },
-                                            next,
-                                        );
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        })),
-                    )
-                    .child(
-                        compact_button(
-                            "exp-pal-alpha-128",
-                            tr(lang, "半透 128", "Half 128"),
-                            ButtonVariant::Secondary,
-                            alpha == 128,
-                            theme,
-                        )
-                        .flex_1()
-                        .h(px(24.0))
-                        .px(px(4.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                let lang = s.prefs.lang;
-                                if let Some(tab) = s.active_tab_mut() {
-                                    let mut next = tab.doc.clone();
-                                    if color_lab::set_palette_alpha(&mut next, sel_idx, 128).is_ok()
-                                    {
-                                        tab.push_edit(
-                                            match lang {
-                                                Lang::Zh => format!("将色槽 #{sel_idx} 设为半透"),
-                                                Lang::En => {
-                                                    format!("Set palette #{sel_idx} alpha = 128")
-                                                }
-                                            },
-                                            next,
-                                        );
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        })),
-                    )
-                    .child(
-                        compact_button(
-                            "exp-pal-alpha-255",
-                            tr(lang, "实色 255", "Opaque 255"),
-                            ButtonVariant::Secondary,
-                            alpha == 255,
-                            theme,
-                        )
-                        .flex_1()
-                        .h(px(24.0))
-                        .px(px(4.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                let lang = s.prefs.lang;
-                                if let Some(tab) = s.active_tab_mut() {
-                                    let mut next = tab.doc.clone();
-                                    if color_lab::set_palette_alpha(&mut next, sel_idx, 255).is_ok()
-                                    {
-                                        tab.push_edit(
-                                            match lang {
-                                                Lang::Zh => format!("将色槽 #{sel_idx} 设为不透明"),
-                                                Lang::En => {
-                                                    format!("Set palette #{sel_idx} alpha = 255")
-                                                }
-                                            },
-                                            next,
-                                        );
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        })),
-                    ),
-            )
-    }
-
-    fn render_gama_editor(
-        &self,
-        chunk: &PngChunk,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let raw_u32 = if chunk.data.len() >= 4 {
-            u32::from_be_bytes([chunk.data[0], chunk.data[1], chunk.data[2], chunk.data[3]])
-        } else {
-            45_455
-        };
-        let gamma = (raw_u32 as f32 / 100_000.0).clamp(0.05, 5.0);
-        let inv_gamma = if gamma > 0.001 { 1.0 / gamma } else { 0.0 };
-
-        let store_live = self.store.clone();
-        let store_commit = self.store.clone();
-        let snap_live = self.gamma_drag_snapshot.clone();
-        let snap_commit = self.gamma_drag_snapshot.clone();
-
-        let slider = render_inline_slider(
-            "exp-gama-slider",
-            &self.gamma_slider,
-            tr(lang, "伽马值 (gAMA)", "Gamma (gAMA)"),
-            format!("{gamma:.5}"),
-            0.15,
-            2.20,
-            Some(0.005),
-            gamma,
-            Some(theme.warning),
-            theme,
-            move |val, _window, cx| {
-                store_live.update(cx, |s, cx| {
-                    if let Some(tab) = s.active_tab_mut() {
-                        if snap_live.borrow().is_none() {
-                            *snap_live.borrow_mut() = Some(tab.doc.clone());
-                        }
-                        let mut next = tab.doc.clone();
-                        color_lab::set_gamma(&mut next, val);
-                        tab.apply_live_doc(next);
-                        cx.notify();
-                    }
-                });
-            },
-            move |val, _window, cx| {
-                let prev = snap_commit.borrow_mut().take();
-                store_commit.update(cx, |s, cx| {
-                    let lang = s.prefs.lang;
-                    if let Some(tab) = s.active_tab_mut() {
-                        let mut next = tab.doc.clone();
-                        color_lab::set_gamma(&mut next, val);
-                        if let Some(orig) = prev {
-                            tab.doc = orig;
-                        }
-                        let lbl = match lang {
-                            Lang::Zh => format!("修改 gAMA 为 {val:.5}"),
-                            Lang::En => format!("Set gAMA to {val:.5}"),
-                        };
-                        tab.push_edit(lbl, next);
-                        cx.notify();
-                    }
-                });
-            },
-        );
-
-        let presets = [
-            ("1/2.2", 1.0_f32 / 2.2),
-            ("1/1.8", 1.0_f32 / 1.8),
-            ("1.0", 1.0_f32),
-            ("2.2", 2.2_f32),
-        ];
-        let mut preset_row = div().flex().gap(px(4.0)).w_full();
-        for (preset_idx, (lbl, val)) in presets.into_iter().enumerate() {
-            let active = (gamma - val).abs() < 0.015;
-            preset_row = preset_row.child(
-                compact_button(
-                    ("exp-gama-pre", preset_idx as u64),
-                    lbl,
-                    ButtonVariant::Secondary,
-                    active,
-                    theme,
-                )
-                .flex_1()
-                .min_w_0()
-                .px(px(4.0))
-                .font(mono_font())
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        if let Some(tab) = s.active_tab_mut() {
-                            if *hovered {
-                                tab.set_hover_preview(HoverPreviewEffect::OverrideGamma(val));
-                            } else {
-                                tab.clear_hover_preview();
-                            }
-                            cx.notify();
-                        }
-                    });
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        let lang = s.prefs.lang;
-                        if let Some(tab) = s.active_tab_mut() {
-                            let mut next = tab.doc.clone();
-                            color_lab::set_gamma(&mut next, val);
-                            tab.push_edit(
-                                match lang {
-                                    Lang::Zh => format!("设置 gAMA 为 {lbl}"),
-                                    Lang::En => format!("Set gAMA to {lbl}"),
-                                },
-                                next,
-                            );
-                            cx.notify();
-                        }
-                    });
-                })),
-            );
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .w_full()
-            .child(key_value_row(
-                tr(lang, "原始 uint32", "Raw uint32"),
-                format!("{raw_u32} (0x{raw_u32:08X})"),
-                theme,
-            ))
-            .child(key_value_row(
-                tr(lang, "等效 Gamma", "Display Gamma"),
-                format!("{gamma:.5} (≈ 1/{inv_gamma:.2})"),
-                theme,
-            ))
-            .child(slider)
-            .child(preset_row)
-    }
-
-    fn render_srgb_editor(
-        &self,
-        chunk: &PngChunk,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let intent = chunk.data.first().copied().unwrap_or(0);
-        let mut pills = div().flex().flex_col().gap(px(4.0)).w_full();
-
-        for i in 0u8..4 {
-            let active = intent == i;
-            pills = pills.child(
-                compact_button(
-                    ("exp-srgb-intent", i as u64),
-                    srgb_intent_label(i, lang),
-                    ButtonVariant::Secondary,
-                    active,
-                    theme,
-                )
-                .w_full()
-                .justify_start()
-                .px(px(10.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        let lang = s.prefs.lang;
-                        if let Some(tab) = s.active_tab_mut() {
-                            let mut next = tab.doc.clone();
-                            color_lab::set_srgb(&mut next, i);
-                            tab.push_edit(
-                                match lang {
-                                    Lang::Zh => format!("设置 sRGB 渲染意图为 {i}"),
-                                    Lang::En => format!("Set sRGB intent to {i}"),
-                                },
-                                next,
-                            );
-                            cx.notify();
-                        }
-                    });
-                })),
-            );
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .w_full()
-            .child(
-                div()
-                    .font(ui_font_semibold())
-                    .text_xs()
-                    .text_color(theme.text_primary)
-                    .child(tr(lang, "sRGB 渲染意图", "sRGB Rendering Intent")),
-            )
-            .child(pills)
-    }
-
-    fn render_bkgd_editor(
-        &self,
-        doc: &PngDocument,
-        chunk: &PngChunk,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let current_rgb = parse_bkgd_rgb_direct(doc, chunk).unwrap_or([255, 255, 255]);
-        let swatches: [[u8; 3]; 8] = [
-            [255, 255, 255],
-            [251, 247, 240],
-            [226, 232, 240],
-            [30, 36, 48],
-            [15, 23, 42],
-            [253, 232, 236],
-            [37, 99, 235],
-            [16, 185, 129],
-        ];
-
-        let mut swatch_row = div().flex().flex_wrap().gap(px(6.0));
-        for (i, sw) in swatches.into_iter().enumerate() {
-            let selected = current_rgb == sw;
-            swatch_row = swatch_row.child(
-                color_swatch_chip(("exp-bkgd-sw", i as u64), sw, selected, 24.0, theme)
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        this.store.update(cx, |s, cx| {
-                            if let Some(tab) = s.active_tab_mut() {
-                                if *hovered {
-                                    tab.set_hover_preview(HoverPreviewEffect::OverrideBkgd(sw));
-                                } else {
-                                    tab.clear_hover_preview();
-                                }
-                                cx.notify();
-                            }
-                        });
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |s, cx| {
-                            let lang = s.prefs.lang;
-                            if let Some(tab) = s.active_tab_mut() {
-                                let mut next = tab.doc.clone();
-                                color_lab::set_bkgd_rgb(&mut next, sw);
-                                tab.push_edit(
-                                    match lang {
-                                        Lang::Zh => format!("设置 bKGD 为 {}", format_rgb_hex(sw)),
-                                        Lang::En => format!("Set bKGD to {}", format_rgb_hex(sw)),
-                                    },
-                                    next,
-                                );
-                                cx.notify();
-                            }
-                        });
-                    })),
-            );
-        }
-
-        let make_nudge_row = |ch_idx: usize, ch_name: &'static str, cur_val: u8| {
-            let mut row = div().flex().items_center().gap(px(4.0)).w_full().child(
-                div()
-                    .w(px(46.0))
-                    .flex_shrink_0()
-                    .font(mono_font())
-                    .text_size(px(11.0))
-                    .text_color(theme.text_secondary)
-                    .child(format!("{ch_name}:{cur_val:3}")),
-            );
-            for delta in [-16i16, -1, 1, 16] {
-                let lbl = if delta > 0 {
-                    format!("+{delta}")
-                } else {
-                    format!("{delta}")
-                };
-                row = row.child(
-                    compact_button(
-                        ("exp-bkgd-ch", (ch_idx as u64) * 100 + (delta + 32) as u64),
-                        lbl,
-                        ButtonVariant::Secondary,
-                        false,
-                        theme,
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(23.0))
-                    .px(px(2.0))
-                    .font(mono_font())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |s, cx| {
-                            let lang = s.prefs.lang;
-                            if let Some(tab) = s.active_tab_mut() {
-                                let mut next_rgb = current_rgb;
-                                next_rgb[ch_idx] =
-                                    (next_rgb[ch_idx] as i16 + delta).clamp(0, 255) as u8;
-                                let mut next = tab.doc.clone();
-                                color_lab::set_bkgd_rgb(&mut next, next_rgb);
-                                tab.push_edit(
-                                    tr(lang, "微调 bKGD 背景色", "Nudge bKGD RGB"),
-                                    next,
-                                );
-                                cx.notify();
-                            }
-                        });
-                    })),
-                );
-            }
-            row
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font(ui_font_semibold())
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .child(tr(lang, "默认背景色 (bKGD)", "Background Color")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .size(px(16.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb_to_hsla(current_rgb))
-                                    .border_1()
-                                    .border_color(theme.border_strong),
-                            )
-                            .child(
-                                div()
-                                    .font(mono_font())
-                                    .text_xs()
-                                    .text_color(theme.text_primary)
-                                    .child(format_rgb_hex(current_rgb)),
-                            ),
-                    ),
-            )
-            .child(swatch_row)
-            .child(make_nudge_row(0, "R", current_rgb[0]))
-            .child(make_nudge_row(1, "G", current_rgb[1]))
-            .child(make_nudge_row(2, "B", current_rgb[2]))
-    }
-
-    fn render_phys_editor(
-        &self,
-        doc: &PngDocument,
-        chunk: &PngChunk,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let (ppu_x, ppu_y, unit) = if chunk.data.len() >= 9 {
-            (
-                u32::from_be_bytes([chunk.data[0], chunk.data[1], chunk.data[2], chunk.data[3]]),
-                u32::from_be_bytes([chunk.data[4], chunk.data[5], chunk.data[6], chunk.data[7]]),
-                chunk.data[8],
-            )
-        } else {
-            (3780, 3780, 1)
-        };
-
-        let dpi_x = (ppu_x as f32 * 0.0254).round() as u32;
-        let dpi_y = (ppu_y as f32 * 0.0254).round() as u32;
-        let physical_cm = doc.parse_ihdr().and_then(|h| {
-            if unit == 1 && ppu_x > 0 && ppu_y > 0 {
-                let w_cm = (h.width as f32 / ppu_x as f32) * 100.0;
-                let h_cm = (h.height as f32 / ppu_y as f32) * 100.0;
-                Some(format!("{w_cm:.2} × {h_cm:.2} cm"))
-            } else {
-                None
-            }
-        });
-
-        let mut dpi_row = div().flex().gap(px(4.0)).w_full();
-        for dpi in [72u32, 96, 150, 300] {
-            let active = unit == 1 && dpi_x.abs_diff(dpi) <= 2 && dpi_y.abs_diff(dpi) <= 2;
-            dpi_row = dpi_row.child(
-                compact_button(
-                    ("exp-phys-dpi", dpi as u64),
-                    format!("{dpi}"),
-                    ButtonVariant::Secondary,
-                    active,
-                    theme,
-                )
-                .flex_1()
-                .min_w_0()
-                .h(px(25.0))
-                .px(px(2.0))
-                .font(mono_font())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        let lang = s.prefs.lang;
-                        if let Some(tab) = s.active_tab_mut() {
-                            let mut next = tab.doc.clone();
-                            color_lab::set_phys_dpi(&mut next, dpi as f32, dpi as f32);
-                            tab.push_edit(
-                                match lang {
-                                    Lang::Zh => format!("设置打印密度为 {dpi} DPI"),
-                                    Lang::En => format!("Set pHYs to {dpi} DPI"),
-                                },
-                                next,
-                            );
-                            cx.notify();
-                        }
-                    });
-                })),
-            );
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .w_full()
-            .child(key_value_row(
-                tr(lang, "每单位像素", "Pixels/Unit"),
-                format!("{ppu_x} × {ppu_y}"),
-                theme,
-            ))
-            .when(unit == 1, |el| {
-                el.child(key_value_row(
-                    tr(lang, "清晰度 DPI", "Effective DPI"),
-                    format!("{dpi_x} × {dpi_y} DPI"),
-                    theme,
-                ))
-            })
-            .when_some(physical_cm, |el, cm| {
-                el.child(key_value_row(tr(lang, "打印尺寸", "Print Size"), cm, theme))
-            })
-            .child(
-                div()
-                    .flex()
-                    .gap(px(5.0))
-                    .w_full()
-                    .child(
-                        compact_button(
-                            "exp-phys-unit-meter",
-                            tr(lang, "米 Meter (1)", "Meter (1)"),
-                            ButtonVariant::Secondary,
-                            unit == 1,
-                            theme,
-                        )
-                        .flex_1()
-                        .h(px(25.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                let lang = s.prefs.lang;
-                                if let Some(tab) = s.active_tab_mut() {
-                                    let mut next = tab.doc.clone();
-                                    color_lab::set_phys_raw(
-                                        &mut next,
-                                        ppu_x.max(1),
-                                        ppu_y.max(1),
-                                        1,
-                                    );
-                                    tab.push_edit(
-                                        tr(lang, "切换 pHYs 单位为米", "Set pHYs unit = Meter"),
-                                        next,
-                                    );
-                                    cx.notify();
-                                }
-                            });
-                        })),
-                    )
-                    .child(
-                        compact_button(
-                            "exp-phys-unit-unknown",
-                            tr(lang, "比例 Unknown (0)", "Unknown (0)"),
-                            ButtonVariant::Secondary,
-                            unit == 0,
-                            theme,
-                        )
-                        .flex_1()
-                        .h(px(25.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                let lang = s.prefs.lang;
-                                if let Some(tab) = s.active_tab_mut() {
-                                    let mut next = tab.doc.clone();
-                                    color_lab::set_phys_raw(
-                                        &mut next,
-                                        ppu_x.max(1),
-                                        ppu_y.max(1),
-                                        0,
-                                    );
-                                    tab.push_edit(
-                                        tr(lang, "切换 pHYs 单位为未知", "Set pHYs unit = Unknown"),
-                                        next,
-                                    );
-                                    cx.notify();
-                                }
-                            });
-                        })),
-                    ),
-            )
-            .child(dpi_row)
-            .child(
-                div()
-                    .flex()
-                    .gap(px(4.0))
-                    .w_full()
-                    .child(
-                        compact_button(
-                            "exp-phys-sub100",
-                            "-100 ppu",
-                            ButtonVariant::Secondary,
-                            false,
-                            theme,
-                        )
-                        .flex_1()
-                        .h(px(24.0))
-                        .font(mono_font())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                let lang = s.prefs.lang;
-                                if let Some(tab) = s.active_tab_mut() {
-                                    let mut next = tab.doc.clone();
-                                    color_lab::set_phys_raw(
-                                        &mut next,
-                                        ppu_x.saturating_sub(100).max(1),
-                                        ppu_y.saturating_sub(100).max(1),
-                                        unit,
-                                    );
-                                    tab.push_edit(tr(lang, "微调 pHYs", "Adjust pHYs"), next);
-                                    cx.notify();
-                                }
-                            });
-                        })),
-                    )
-                    .child(
-                        compact_button(
-                            "exp-phys-add100",
-                            "+100 ppu",
-                            ButtonVariant::Secondary,
-                            false,
-                            theme,
-                        )
-                        .flex_1()
-                        .h(px(24.0))
-                        .font(mono_font())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                let lang = s.prefs.lang;
-                                if let Some(tab) = s.active_tab_mut() {
-                                    let mut next = tab.doc.clone();
-                                    color_lab::set_phys_raw(
-                                        &mut next,
-                                        ppu_x.saturating_add(100),
-                                        ppu_y.saturating_add(100),
-                                        unit,
-                                    );
-                                    tab.push_edit(tr(lang, "微调 pHYs", "Adjust pHYs"), next);
-                                    cx.notify();
-                                }
-                            });
-                        })),
-                    )
-                    .when(ppu_x != ppu_y, |el| {
-                        el.child(
-                            compact_button(
-                                "exp-phys-sync-xy",
-                                tr(lang, "同步 X=Y", "Sync"),
-                                ButtonVariant::SoftAccent,
-                                false,
-                                theme,
-                            )
-                            .h(px(24.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.store.update(cx, |s, cx| {
-                                    let lang = s.prefs.lang;
-                                    if let Some(tab) = s.active_tab_mut() {
-                                        let mut next = tab.doc.clone();
-                                        color_lab::set_phys_raw(&mut next, ppu_x, ppu_x, unit);
-                                        tab.push_edit(
-                                            tr(lang, "同步 pHYs X=Y", "Sync pHYs X=Y"),
-                                            next,
-                                        );
-                                        cx.notify();
-                                    }
-                                });
-                            })),
-                        )
-                    }),
-            )
-    }
-
-    fn render_text_editor(
-        &self,
-        doc: &PngDocument,
-        chunk: &PngChunk,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let chunk_id = chunk.id;
-        let entry = metadata::extract_text_entries(doc)
-            .into_iter()
-            .find(|e| e.chunk_id == chunk_id);
-
-        let compressed = entry.as_ref().map(|e| e.compressed).unwrap_or(false);
-        let lang_tag = entry.as_ref().and_then(|e| e.language_tag.clone());
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .font(ui_font_semibold())
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .child(tr(lang, "文本元数据", "Text Metadata")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(4.0))
-                            .child(pill_badge(
-                                if compressed {
-                                    tr(lang, "zlib 压缩", "Compressed")
-                                } else {
-                                    tr(lang, "明文", "Plain")
-                                },
-                                theme.info_soft,
-                                theme.info,
-                            ))
-                            .when_some(lang_tag, |el, lt| {
-                                el.child(pill_badge(lt, theme.slate_badge_bg, theme.slate_badge_fg))
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child(tr(lang, "关键词 Keyword", "Keyword")),
-                    )
-                    .child(self.text_keyword_input.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child(tr(lang, "文本内容", "Text Content")),
-                    )
-                    .child(self.text_body_input.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(5.0))
-                    .w_full()
-                    .child(
-                        rounded_button(
-                            "exp-text-apply",
-                            tr(lang, "保存修改", "Save"),
-                            ButtonVariant::Primary,
-                            false,
-                            theme,
-                        )
-                        .flex_1()
-                        .h(px(28.0))
-                        .text_xs()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let kw = this.text_keyword_input.read(cx).value().to_string();
-                            let body = this.text_body_input.read(cx).value().to_string();
-                            this.store.update(cx, |s, cx| {
-                                let lang = s.prefs.lang;
-                                let Some(tab) = s.active_tab_mut() else {
-                                    return;
-                                };
-                                let mut next = tab.doc.clone();
-                                match metadata::update_text_entry(&mut next, chunk_id, &kw, &body) {
-                                    Ok(()) => {
-                                        tab.push_edit(
-                                            tr(lang, "修改文本数据块", "Edit text chunk"),
-                                            next,
-                                        );
-                                        s.prefs.show_toast(
-                                            ToastLevel::Success,
-                                            tr(
-                                                lang,
-                                                "已保存文本修改并更新 CRC",
-                                                "Saved text edit and updated CRC",
-                                            ),
-                                        );
-                                    }
-                                    Err(err) => {
-                                        s.prefs.show_toast(ToastLevel::Error, format!("{err}"));
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        })),
-                    )
-                    .child(
-                        compact_button(
-                            "exp-text-copy",
-                            tr(lang, "复制", "Copy"),
-                            ButtonVariant::Secondary,
-                            false,
-                            theme,
-                        )
-                        .h(px(28.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let text = this.text_body_input.read(cx).value().to_string();
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            this.store.update(cx, |s, cx| {
-                                s.prefs.show_toast(
-                                    ToastLevel::Success,
-                                    tr(s.prefs.lang, "已复制文本到剪贴板", "Copied text"),
-                                );
-                                cx.notify();
-                            });
-                        })),
-                    )
-                    .child(
-                        compact_button(
-                            "exp-text-new-chunk",
-                            tr(lang, "+ 新建", "+ New"),
-                            ButtonVariant::SoftAccent,
-                            false,
-                            theme,
-                        )
-                        .h(px(28.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                let lang = s.prefs.lang;
-                                let Some(tab) = s.active_tab_mut() else {
-                                    return;
-                                };
-                                let mut next = tab.doc.clone();
-                                let new_chunk =
-                                    metadata::make_text_chunk(&mut next, "Note", "New PNG note");
-                                let new_id = new_chunk.id;
-                                let pos = insert_index_before_iend(&next);
-                                next.chunks.insert(pos, new_chunk);
-                                tab.push_edit(
-                                    tr(lang, "新建 tEXt 文本块", "Add new tEXt chunk"),
-                                    next,
-                                );
-                                tab.selected_chunk_id = Some(new_id);
-                                cx.notify();
-                            });
-                        })),
-                    ),
-            )
-    }
-
-    fn render_time_editor(
-        &self,
-        chunk: &PngChunk,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let chunk_id = chunk.id;
-        let parsed = parse_time_chunk_direct(chunk);
-        let iso = parsed
-            .map(|(y, mo, d, h, mi, s)| {
-                format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC")
-            })
-            .unwrap_or_else(|| tr(lang, "无效的 7 字节时间戳", "Invalid 7-byte tIME").to_string());
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .w_full()
-            .child(
-                div()
-                    .px(px(9.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(theme.subcard_bg)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .font(mono_font())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_xs()
-                    .text_color(theme.accent)
-                    .child(iso),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(5.0))
-                    .w_full()
-                    .child(
-                        compact_button(
-                            "exp-time-minus1y",
-                            tr(lang, "-1 年", "-1y"),
-                            ButtonVariant::Secondary,
-                            false,
-                            theme,
-                        )
-                        .h(px(26.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let (y, mo, d, h, mi, sec) = parsed.unwrap_or_else(utc_now_ymd_hms);
-                            this.store.update(cx, |s, cx| {
-                                let lang = s.prefs.lang;
-                                let Some(tab) = s.active_tab_mut() else {
-                                    return;
-                                };
-                                let mut next = tab.doc.clone();
-                                let ny = y.saturating_sub(1).max(1970);
-                                let yb = ny.to_be_bytes();
-                                let data = vec![yb[0], yb[1], mo, d, h, mi, sec];
-                                if next.replace_chunk_data(chunk_id, data, true).is_ok() {
-                                    tab.push_edit(tr(lang, "tIME -1 年", "tIME -1 year"), next);
-                                    cx.notify();
-                                }
-                            });
-                        })),
-                    )
-                    .child(
-                        compact_button(
-                            "exp-time-plus1y",
-                            tr(lang, "+1 年", "+1y"),
-                            ButtonVariant::Secondary,
-                            false,
-                            theme,
-                        )
-                        .h(px(26.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let (y, mo, d, h, mi, sec) = parsed.unwrap_or_else(utc_now_ymd_hms);
-                            this.store.update(cx, |s, cx| {
-                                let lang = s.prefs.lang;
-                                let Some(tab) = s.active_tab_mut() else {
-                                    return;
-                                };
-                                let mut next = tab.doc.clone();
-                                let ny = y.saturating_add(1);
-                                let yb = ny.to_be_bytes();
-                                let data = vec![yb[0], yb[1], mo, d, h, mi, sec];
-                                if next.replace_chunk_data(chunk_id, data, true).is_ok() {
-                                    tab.push_edit(tr(lang, "tIME +1 年", "tIME +1 year"), next);
-                                    cx.notify();
-                                }
-                            });
-                        })),
-                    )
-                    .child(
-                        compact_button(
-                            "exp-time-now",
-                            tr(lang, "设为当前 UTC", "Now UTC"),
-                            ButtonVariant::SoftAccent,
-                            false,
-                            theme,
-                        )
-                        .flex_1()
-                        .h(px(26.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let (y, mo, d, h, mi, sec) = utc_now_ymd_hms();
-                            this.store.update(cx, |s, cx| {
-                                let lang = s.prefs.lang;
-                                let Some(tab) = s.active_tab_mut() else {
-                                    return;
-                                };
-                                let mut next = tab.doc.clone();
-                                let yb = y.to_be_bytes();
-                                let data = vec![yb[0], yb[1], mo, d, h, mi, sec];
-                                if next.replace_chunk_data(chunk_id, data, true).is_ok() {
-                                    tab.push_edit(
-                                        tr(lang, "更新 tIME 为当前 UTC", "Set tIME to now"),
-                                        next,
-                                    );
-                                    s.prefs.show_toast(
-                                        ToastLevel::Success,
-                                        format!(
-                                            "{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{sec:02} UTC"
-                                        ),
-                                    );
-                                    cx.notify();
-                                }
-                            });
-                        })),
-                    ),
-            )
-    }
-
-    fn render_exif_viewer(&self, doc: &PngDocument, lang: Lang, theme: &ThemeColors) -> Div {
-        let Some(exif) = metadata::parse_exif_info(doc) else {
-            return div().text_xs().text_color(theme.text_muted).child(tr(
-                lang,
-                "无法解析 EXIF TIFF 标签",
-                "Unable to parse EXIF tags",
-            ));
-        };
-
-        let mut tags_col = div().flex().flex_col().w_full().min_w_0();
-        if exif.tags.is_empty() {
-            tags_col = tags_col.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(tr(lang, "未解析到可读标签", "No readable EXIF tags parsed")),
-            );
-        } else {
-            let total = exif.tags.len();
-            for (idx, tag) in exif.tags.iter().enumerate() {
-                let is_last = idx + 1 == total;
-                tags_col = tags_col.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .py(px(5.0))
-                        .when(!is_last, |el| {
-                            el.border_b_1().border_color(theme.border_subtle)
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .font(mono_font())
-                                        .text_size(px(10.0))
-                                        .text_color(theme.text_muted)
-                                        .child(format!("0x{:04X}", tag.tag_id)),
-                                )
-                                .child(
-                                    div()
-                                        .font(ui_font_medium())
-                                        .text_xs()
-                                        .text_color(theme.text_secondary)
-                                        .child(tag.name.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .font(mono_font())
-                                .text_xs()
-                                .text_color(theme.text_primary)
-                                .truncate()
-                                .child(tag.value.clone()),
-                        ),
-                );
-            }
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font(ui_font_semibold())
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .child(tr(lang, "EXIF 标签表", "EXIF Tags")),
-                    )
-                    .when(exif.has_gps, |el| {
-                        el.child(icon_pill_badge(
-                            IconName::AlertTriangle,
-                            11.0,
-                            tr(lang, "含 GPS", "GPS"),
-                            theme.danger_soft,
-                            theme.danger,
-                        ))
-                    }),
-            )
-            .child(key_value_row(
-                tr(lang, "字节序", "Byte Order"),
-                exif.byte_order,
-                theme,
-            ))
-            .child(tags_col)
-    }
-
-    fn render_iccp_viewer(
-        &self,
-        doc: &PngDocument,
-        chunk: &PngChunk,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let info = color_lab::read_iccp_info(doc);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .w_full()
-            .when_some(info, |el, (name, raw_len)| {
-                el.child(key_value_row(tr(lang, "配置名", "Profile"), name, theme))
-                    .child(key_value_row(
-                        tr(lang, "压缩大小", "Compressed"),
-                        format_bytes(chunk.data.len()),
-                        theme,
-                    ))
-                    .child(key_value_row(
-                        tr(lang, "解压大小", "Decompressed"),
-                        format!("{} ({raw_len} B)", format_bytes(raw_len)),
-                        theme,
-                    ))
-            })
-            .child(
-                compact_button(
-                    "exp-iccp-remove",
-                    tr(lang, "移除 iCCP 配置文件", "Remove iCCP Profile"),
-                    ButtonVariant::Danger,
-                    false,
-                    theme,
-                )
-                .w_full()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        let lang = s.prefs.lang;
-                        if let Some(tab) = s.active_tab_mut() {
-                            let mut next = tab.doc.clone();
-                            if color_lab::remove_iccp(&mut next) {
-                                tab.push_edit(tr(lang, "移除 iCCP 色彩配置", "Remove iCCP"), next);
-                                s.prefs.show_toast(
-                                    ToastLevel::Success,
-                                    tr(lang, "已移除 iCCP 数据块", "Removed iCCP chunk"),
-                                );
-                                cx.notify();
-                            }
-                        }
-                    });
-                })),
-            )
-    }
-
-    fn render_actl_editor(
-        &self,
-        doc: &PngDocument,
-        chunk: &PngChunk,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let (num_frames, num_plays, def_is_f0) = if let Some(anim) = apng::parse_apng_info(doc) {
-            (anim.num_frames, anim.num_plays, anim.default_image_is_frame_0)
-        } else if chunk.data.len() == 8 {
-            (
-                u32::from_be_bytes([chunk.data[0], chunk.data[1], chunk.data[2], chunk.data[3]]),
-                u32::from_be_bytes([chunk.data[4], chunk.data[5], chunk.data[6], chunk.data[7]]),
-                false,
-            )
-        } else {
-            (0, 0, false)
-        };
-
-        let plays_text = if num_plays == 0 {
-            tr(lang, "0 (无限循环)", "0 (Infinite)").to_string()
-        } else {
-            format!("{num_plays}")
-        };
-
-        let loop_presets = [
-            (0u32, tr(lang, "无限", "Inf")),
-            (1u32, tr(lang, "1 次", "1x")),
-            (3u32, tr(lang, "3 次", "3x")),
-            (5u32, tr(lang, "5 次", "5x")),
-        ];
-        let mut loop_row = div().flex().gap(px(4.0)).w_full();
-        for (p, lbl) in loop_presets {
-            loop_row = loop_row.child(
-                compact_button(
-                    ("exp-actl-loop", p as u64),
-                    lbl,
-                    ButtonVariant::Secondary,
-                    num_plays == p,
-                    theme,
-                )
-                .flex_1()
-                .h(px(25.0))
-                .px(px(4.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        let lang = s.prefs.lang;
-                        if let Some(tab) = s.active_tab_mut() {
-                            let mut next = tab.doc.clone();
-                            if apng::update_loop_count(&mut next, p).is_ok() {
-                                tab.push_edit(
-                                    match lang {
-                                        Lang::Zh => format!("设置 APNG 循环次数为 {p}"),
-                                        Lang::En => format!("Set APNG loops to {p}"),
-                                    },
-                                    next,
-                                );
-                                cx.notify();
-                            }
-                        }
-                    });
-                })),
-            );
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .w_full()
-            .child(key_value_row(
-                tr(lang, "总帧数", "Frames"),
-                format!("{num_frames}"),
-                theme,
-            ))
-            .child(key_value_row(
-                tr(lang, "循环次数", "Loop Count"),
-                plays_text,
-                theme,
-            ))
-            .child(key_value_row(
-                tr(lang, "默认图为首帧", "Default is Frame 0"),
-                if def_is_f0 {
-                    tr(lang, "是", "Yes")
-                } else {
-                    tr(lang, "否", "No")
-                },
-                theme,
-            ))
-            .child(loop_row)
-    }
-
-    fn render_fctl_editor(
-        &self,
-        doc: &PngDocument,
-        chunk: &PngChunk,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let anim = apng::parse_apng_info(doc);
-        let frame_opt = anim
-            .as_ref()
-            .and_then(|a| a.frames.iter().find(|f| f.fctl_chunk_id == chunk.id).cloned())
-            .or_else(|| parse_fctl_direct(chunk));
-
-        let Some(frame) = frame_opt else {
-            return div().text_xs().text_color(theme.danger).child(tr(
-                lang,
-                "fcTL 长度异常（应为 26 字节）",
-                "Invalid fcTL length (expected 26 bytes)",
-            ));
-        };
-
-        let frame_idx = frame.frame_index;
-        let cur_ms = frame.delay_ms();
-        let cur_dispose = frame.dispose_op;
-        let cur_blend = frame.blend_op;
-
-        let mut delay_row = div().flex().flex_wrap().gap(px(4.0)).w_full();
-        for (btn_idx, (lbl, target_ms)) in [
-            ("-20ms", cur_ms.saturating_sub(20).max(10)),
-            ("+20ms", cur_ms.saturating_add(20).min(5000)),
-            ("60ms", 60),
-            ("100ms", 100),
-            ("200ms", 200),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            delay_row = delay_row.child(
-                compact_button(
-                    ("exp-fctl-delay", btn_idx as u64),
-                    lbl,
-                    ButtonVariant::Secondary,
-                    cur_ms == target_ms && !lbl.starts_with('-') && !lbl.starts_with('+'),
-                    theme,
-                )
-                .font(mono_font())
-                .h(px(23.0))
-                .px(px(6.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        let lang = s.prefs.lang;
-                        if let Some(tab) = s.active_tab_mut() {
-                            let mut next = tab.doc.clone();
-                            if apng::update_frame_delay(
-                                &mut next,
-                                frame_idx,
-                                target_ms as u16,
-                                1000,
-                            )
-                            .is_ok()
-                            {
-                                tab.push_edit(
-                                    match lang {
-                                        Lang::Zh => {
-                                            format!("修改第 {} 帧时长为 {target_ms}ms", frame_idx + 1)
-                                        }
-                                        Lang::En => {
-                                            format!("Set frame #{} delay to {target_ms}ms", frame_idx + 1)
-                                        }
-                                    },
-                                    next,
-                                );
-                                cx.notify();
-                            }
-                        }
-                    });
-                })),
-            );
-        }
-
-        let mut dispose_row = div().flex().flex_wrap().gap(px(4.0)).w_full();
-        for op in [ApngDisposeOp::None, ApngDisposeOp::Background, ApngDisposeOp::Previous] {
-            dispose_row = dispose_row.child(
-                compact_button(
-                    ("exp-fctl-disp", op.as_u8() as u64),
-                    tr(lang, op.label_zh(), op.label_en()),
-                    ButtonVariant::Secondary,
-                    cur_dispose == op,
-                    theme,
-                )
-                .h(px(23.0))
-                .px(px(7.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        let lang = s.prefs.lang;
-                        if let Some(tab) = s.active_tab_mut() {
-                            let mut next = tab.doc.clone();
-                            if apng::update_frame_ops(&mut next, frame_idx, op, cur_blend).is_ok() {
-                                tab.push_edit(
-                                    tr(lang, "修改 APNG 清除模式", "Update APNG dispose_op"),
-                                    next,
-                                );
-                                cx.notify();
-                            }
-                        }
-                    });
-                })),
-            );
-        }
-
-        let mut blend_row = div().flex().gap(px(4.0)).w_full();
-        for op in [ApngBlendOp::Source, ApngBlendOp::Over] {
-            blend_row = blend_row.child(
-                compact_button(
-                    ("exp-fctl-blend", op.as_u8() as u64),
-                    tr(lang, op.label_zh(), op.label_en()),
-                    ButtonVariant::Secondary,
-                    cur_blend == op,
-                    theme,
-                )
-                .flex_1()
-                .h(px(23.0))
-                .px(px(6.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        let lang = s.prefs.lang;
-                        if let Some(tab) = s.active_tab_mut() {
-                            let mut next = tab.doc.clone();
-                            if apng::update_frame_ops(&mut next, frame_idx, cur_dispose, op).is_ok()
-                            {
-                                tab.push_edit(
-                                    tr(lang, "修改 APNG 混合模式", "Update APNG blend_op"),
-                                    next,
-                                );
-                                cx.notify();
-                            }
-                        }
-                    });
-                })),
-            );
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font(ui_font_semibold())
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .child(match lang {
-                                Lang::Zh => format!("APNG 第 {} 帧", frame_idx + 1),
-                                Lang::En => format!("APNG Frame #{}", frame_idx + 1),
-                            }),
-                    )
-                    .child(
-                        compact_button(
-                            "exp-fctl-preview-frame",
-                            tr(lang, "画布定位此帧", "Show Frame"),
-                            ButtonVariant::SoftAccent,
-                            false,
-                            theme,
-                        )
-                        .h(px(22.0))
-                        .px(px(7.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                if let Some(tab) = s.active_tab_mut() {
-                                    tab.apng_playing = false;
-                                    tab.apng_frame_index = frame_idx;
-                                    cx.notify();
-                                }
-                            });
-                        })),
-                    ),
-            )
-            .child(key_value_row(
-                tr(lang, "序列号", "Sequence"),
-                format!("{}", frame.sequence_number),
-                theme,
-            ))
-            .child(key_value_row(
-                tr(lang, "尺寸 / 偏移", "Size / Offset"),
-                format!(
-                    "{}×{} @ ({},{})",
-                    frame.width, frame.height, frame.x_offset, frame.y_offset
-                ),
-                theme,
-            ))
-            .child(key_value_row(
-                tr(lang, "帧延迟", "Delay"),
-                format!("{}/{} s ({cur_ms} ms)", frame.delay_num, frame.delay_den),
-                theme,
-            ))
-            .child(delay_row)
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_secondary)
-                    .child(tr(lang, "清除方式 (dispose_op)", "Dispose Op")),
-            )
-            .child(dispose_row)
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_secondary)
-                    .child(tr(lang, "混合方式 (blend_op)", "Blend Op")),
-            )
-            .child(blend_row)
-    }
-
-    fn render_fdat_viewer(
-        &self,
-        doc: &PngDocument,
-        chunk: &PngChunk,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let seq = if chunk.data.len() >= 4 {
-            Some(u32::from_be_bytes([
-                chunk.data[0],
-                chunk.data[1],
-                chunk.data[2],
-                chunk.data[3],
-            ]))
-        } else {
-            None
-        };
-        let payload_len = chunk.data.len().saturating_sub(4);
-        let owner_frame = apng::parse_apng_info(doc).and_then(|a| {
-            a.frames
-                .into_iter()
-                .find(|f| f.data_chunk_ids.contains(&chunk.id))
-        });
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .w_full()
-            .child(key_value_row(
-                tr(lang, "序列号", "Sequence"),
-                seq.map(|v| v.to_string()).unwrap_or_else(|| "?".to_string()),
-                theme,
-            ))
-            .child(key_value_row(
-                tr(lang, "压缩像素流", "Zlib Payload"),
-                format!("{} ({payload_len} B)", format_bytes(payload_len)),
-                theme,
-            ))
-            .when_some(owner_frame, |el, frame| {
-                let fctl_id = frame.fctl_chunk_id;
-                el.child(key_value_row(
-                    tr(lang, "所属动画帧", "Parent Frame"),
-                    format!("#{} ({} ms)", frame.frame_index + 1, frame.delay_ms()),
-                    theme,
-                ))
-                .child(
-                    compact_button(
-                        "exp-fdat-jump-fctl",
-                        tr(lang, "跳转到对应 fcTL", "Jump to fcTL"),
-                        ButtonVariant::SoftAccent,
-                        false,
-                        theme,
-                    )
-                    .w_full()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |s, cx| {
-                            if let Some(tab) = s.active_tab_mut() {
-                                tab.selected_chunk_id = Some(fctl_id);
-                                cx.notify();
-                            }
-                        });
-                    })),
-                )
-            })
-    }
-
-    fn render_generic_chunk_viewer(
-        &self,
-        doc: &PngDocument,
-        chunk: &PngChunk,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let snippet = ascii_snippet(&chunk.data, 128);
-        let idat_summary = if chunk.chunk_type == ChunkType::IDAT {
-            let count = doc.chunks_of_type(ChunkType::IDAT).count();
-            let total: usize = doc
-                .chunks_of_type(ChunkType::IDAT)
-                .map(|c| c.data.len())
-                .sum();
-            Some((count, total))
-        } else {
-            None
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .w_full()
-            .when_some(idat_summary, |el, (cnt, tot)| {
-                el.child(key_value_row(
-                    tr(lang, "全部 IDAT 流", "Total IDAT Stream"),
-                    format!("{cnt} chunks · {}", format_bytes(tot)),
-                    theme,
-                ))
-            })
-            .child(
-                div()
-                    .w_full()
-                    .p(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(theme.subcard_bg)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .font(mono_font())
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
-                    .text_color(theme.text_secondary)
-                    .child(if snippet.is_empty() {
-                        tr(lang, "<空载荷 0 字节>", "<Empty 0-byte payload>").to_string()
-                    } else {
-                        snippet
-                    }),
-            )
-            .child(
-                compact_button(
-                    "exp-generic-open-hex",
-                    tr(lang, "在 8 字节 Hex 中编辑", "Edit in 8-Byte Hex"),
-                    ButtonVariant::SoftAccent,
-                    false,
-                    theme,
-                )
-                .w_full()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.switch_expert_sub_tab(ExpertDetailSubTab::Hex, cx);
-                })),
-            )
-    }
-
-    // -----------------------------------------------------------------------
-    // Progressive Expert Mode B: Laser-Aligned 8-Byte Hex Dump & Byte Patcher
-    // -----------------------------------------------------------------------
-
-    fn render_hex_body(
-        &self,
-        chunk: Option<&PngChunk>,
-        lang: Lang,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let Some(chunk) = chunk else {
-            return div()
-                .py(px(14.0))
-                .text_xs()
-                .text_color(theme.text_muted)
-                .child(tr(lang, "请先选择一个数据块", "Select a chunk first"));
-        };
-
-        let total = chunk.data.len();
-        let page_offset = if total == 0 {
-            0
-        } else {
-            self.hex_page_offset
-                .min(total.saturating_sub(1) / HEX_BYTES_PER_PAGE * HEX_BYTES_PER_PAGE)
-        };
-        let rows = forensics::format_hex_dump(&chunk.data, HEX_ROWS_PER_PAGE, page_offset);
-        let page_end = (page_offset + HEX_BYTES_PER_PAGE).min(total);
-        let has_prev = page_offset > 0;
-        let has_next = page_end < total;
-
-        let mut dump_col = div().flex().flex_col().gap(px(1.5)).w_full().min_w_0();
-        if rows.is_empty() {
-            dump_col = dump_col.child(
-                div()
-                    .py(px(12.0))
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(tr(
-                        lang,
-                        "载荷为空（0 B），可在下方补丁器追加字节。",
-                        "Empty payload (0 B). Use the patcher below to append bytes.",
-                    )),
-            );
-        } else {
-            // Split each 16-byte HexRow into two laser-aligned 8-byte rows fitting cleanly at 296–316px.
-            let mut sub_rows: Vec<(usize, String, String)> = Vec::with_capacity(rows.len() * 2);
-            for r in rows {
-                let (hex_hi, hex_lo) = match r.hex_bytes.split_once("  ") {
-                    Some((hi, lo)) => (hi, Some(lo)),
-                    None => (r.hex_bytes.as_str(), None),
-                };
-                let ascii_split = r.ascii.len().min(8);
-                let (asc_hi, asc_lo) = r.ascii.split_at(ascii_split);
-                sub_rows.push((r.offset, format!("{hex_hi:<23}"), asc_hi.to_string()));
-                if let Some(lo) = hex_lo {
-                    if !lo.is_empty() {
-                        sub_rows.push((r.offset + 8, format!("{lo:<23}"), asc_lo.to_string()));
-                    }
-                }
-            }
-
-            for (row_off, hex_part, ascii_part) in sub_rows {
-                let hover_bg = theme.surface_hover;
-                dump_col = dump_col.child(
-                    div()
-                        .id(("exp-hex-row", row_off as u64))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .w_full()
-                        .px(px(4.0))
-                        .py(px(1.5))
-                        .rounded(px(4.0))
-                        .font(mono_font())
-                        .text_size(px(10.0))
-                        .line_height(px(14.0))
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.hex_offset_input
-                                .update(cx, |inp, cx| inp.set_value(format!("0x{row_off:X}"), cx));
-                        }))
-                        .child(
-                            div()
-                                .text_color(theme.accent)
-                                .flex_shrink_0()
-                                .child(format!("{row_off:06X}")),
-                        )
-                        .child(
-                            div()
-                                .text_color(theme.text_primary)
-                                .flex_shrink_0()
-                                .child(hex_part),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .text_color(theme.teal)
-                                .flex_shrink_0()
-                                .child(ascii_part),
-                        ),
-                );
-            }
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .w_full()
-            .min_w_0()
-            // Range + paging controls
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.0))
-                    .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .min_w_0()
-                            .child(chunk_tag_pill(&chunk.chunk_type, theme))
-                            .child(
-                                div()
-                                    .font(mono_font())
-                                    .text_size(px(10.5))
-                                    .text_color(theme.text_secondary)
-                                    .truncate()
-                                    .child(format!("0x{page_offset:X}..0x{page_end:X} / {total}B")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .flex_shrink_0()
-                            .when(has_prev, |el| {
-                                el.child(
-                                    compact_button(
-                                        "exp-hex-start",
-                                        "0x0",
-                                        ButtonVariant::Ghost,
-                                        false,
-                                        theme,
-                                    )
-                                    .h(px(22.0))
-                                    .px(px(5.0))
-                                    .font(mono_font())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.hex_page_offset = 0;
-                                        cx.notify();
-                                    })),
-                                )
-                            })
-                            .child(
-                                compact_button(
-                                    "exp-hex-prev",
-                                    tr(lang, "上页", "Prev"),
-                                    ButtonVariant::Secondary,
-                                    false,
-                                    theme,
-                                )
-                                .h(px(22.0))
-                                .px(px(6.0))
-                                .when(!has_prev, |el| el.opacity(0.42))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if has_prev {
-                                        this.hex_page_offset =
-                                            page_offset.saturating_sub(HEX_BYTES_PER_PAGE);
-                                        cx.notify();
-                                    }
-                                })),
-                            )
-                            .child(
-                                compact_button(
-                                    "exp-hex-next",
-                                    tr(lang, "下页", "Next"),
-                                    ButtonVariant::Secondary,
-                                    false,
-                                    theme,
-                                )
-                                .h(px(22.0))
-                                .px(px(6.0))
-                                .when(!has_next, |el| el.opacity(0.42))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if has_next {
-                                        this.hex_page_offset = page_offset + HEX_BYTES_PER_PAGE;
-                                        cx.notify();
-                                    }
-                                })),
-                            ),
-                    ),
-            )
-            // Crisp 8-byte hex surface
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .p(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(theme.subcard_bg)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .child(dump_col),
-            )
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(theme.text_muted)
-                    .child(tr(
-                        lang,
-                        "点击任意行可自动填入下方偏移量",
-                        "Click any row to fill offset below",
-                    )),
-            )
-            .child(bento_divider(theme))
-            // Byte Patcher inputs & commit buttons
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .w_full()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .w(px(88.0))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_secondary)
-                                    .child(tr(lang, "偏移 Offset", "Offset")),
-                            )
-                            .child(self.hex_offset_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_secondary)
-                                    .child(tr(lang, "字节 Hex Bytes", "Hex Bytes")),
-                            )
-                            .child(self.hex_bytes_input.clone()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .w_full()
-                    .child(
-                        rounded_button(
-                            "exp-hex-patch-fix",
-                            tr(lang, "写入并重算 CRC", "Patch + Recalc CRC"),
-                            ButtonVariant::Primary,
-                            false,
-                            theme,
-                        )
-                        .w_full()
-                        .h(px(30.0))
-                        .text_xs()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.apply_hex_patch(true, cx);
-                        })),
-                    )
-                    .child(
-                        rounded_button(
-                            "exp-hex-patch-raw",
-                            tr(lang, "原始写入(保留CRC)", "Raw Patch (Keep CRC)"),
-                            ButtonVariant::Danger,
-                            false,
-                            theme,
-                        )
-                        .w_full()
-                        .h(px(28.0))
-                        .text_xs()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.apply_hex_patch(false, cx);
-                        })),
-                    ),
-            )
-    }
 }
 
 impl Render for ExpertInspectorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (theme, lang, active_rail_tab, expert_details_open, inspector_tab) = {
+        let (theme, lang, active_rail_tab) = {
             let store = self.store.read(cx);
             (
                 store.prefs.theme_colors(),
                 store.prefs.lang,
                 store.prefs.active_rail_tab,
-                store.prefs.expert_details_open,
-                store.prefs.expert_inspector_tab,
             )
         };
 
-        self.sync_state_with_active_tab(
-            theme,
-            active_rail_tab,
-            expert_details_open,
-            inspector_tab,
-            window,
-            cx,
-        );
+        self.sync_state_with_active_tab(active_rail_tab, window, cx);
 
         let snap = {
             let store = self.store.read(cx);
             store.active_tab().map(|tab| {
-                let offsets = tab.doc.current_chunk_offsets();
-                let selected_idx = tab
-                    .selected_chunk_id
-                    .and_then(|id| tab.doc.chunk_index_by_id(id));
-                let selected_chunk = selected_idx.and_then(|i| tab.doc.chunks.get(i).cloned());
-                let selected_offset = selected_idx
-                    .and_then(|i| offsets.get(i).copied())
-                    .unwrap_or(8);
                 let raw_filters = tab
                     .mod_decode
                     .as_ref()
                     .map(|d| d.raw_scanline_filters.clone())
                     .unwrap_or_default();
-                let palette_indices = tab
-                    .mod_decode
-                    .as_ref()
-                    .and_then(|d| d.palette_indices.clone());
+                let bit_depth = normalized_png_bit_depth(&tab.doc);
                 RenderTabSnapshot {
                     tab_id: tab.id,
                     doc: tab.doc.clone(),
-                    selected_idx,
-                    selected_chunk,
-                    selected_offset,
-                    safety_mode: tab.safety_mode,
+                    bit_depth,
                     overlay_mode: tab.overlay_mode,
                     apng_frame_index: tab.apng_frame_index,
                     raw_filters,
-                    palette_indices,
                     has_decoded_image: tab.mod_decode.is_some(),
                     has_raw_bytes: tab.raw_source_bytes.is_some(),
                     live_align: tab.live_align,
                     active_spotlight_id: tab.stego_spotlight.as_ref().map(|sp| sp.finding_id),
+                    deep_search_cache: tab.deep_search_cache.clone(),
+                    custom_lsb_config: tab.custom_lsb_config.clone(),
+                    custom_lsb_result: tab.custom_lsb_result.clone(),
+                    last_repair_actions: tab.last_repair_actions.clone(),
                 }
             })
         };
@@ -9761,38 +6288,7 @@ impl Render for ExpertInspectorView {
                 .text_color(theme.text_muted)
                 .child(tr(lang, "暂无活动文档", "No active document")),
             Some(ref s) if is_repair => self.render_repair_panel(s, lang, &theme, cx),
-            Some(RenderTabSnapshot {
-                tab_id,
-                doc,
-                selected_idx,
-                selected_chunk,
-                selected_offset,
-                safety_mode,
-                overlay_mode,
-                apng_frame_index,
-                raw_filters,
-                palette_indices,
-                has_decoded_image,
-                has_raw_bytes: _,
-                live_align: _,
-                active_spotlight_id,
-            }) => self.render_forensics_panel(
-                tab_id,
-                &doc,
-                selected_idx,
-                selected_chunk.as_ref(),
-                selected_offset,
-                safety_mode,
-                overlay_mode,
-                apng_frame_index,
-                &raw_filters,
-                palette_indices.as_deref(),
-                has_decoded_image,
-                active_spotlight_id,
-                lang,
-                &theme,
-                cx,
-            ),
+            Some(ref s) => self.render_forensics_panel(s, lang, &theme, cx),
         };
 
         let (scroll_id, scroll_handle) = if is_repair {
@@ -9906,23 +6402,23 @@ mod tests {
     #[test]
     fn resolve_hex_jump_target_handles_in_chunk_offset_and_chunk_index_fallback() {
         let mut doc = PngDocument::new_empty();
-        let ihdr_id = doc.insert_chunk(0, ChunkType::IHDR, vec![0u8; 13]).unwrap();
-        let idat_id = doc.insert_chunk(1, ChunkType::IDAT, vec![0xAA; 32]).unwrap();
-        let iend_id = doc.insert_chunk(2, ChunkType::IEND, Vec::new()).unwrap();
+        let _ = doc.insert_chunk(0, ChunkType::IHDR, vec![0u8; 13]).unwrap();
+        let _ = doc.insert_chunk(1, ChunkType::IDAT, vec![0xAA; 32]).unwrap();
+        let _ = doc.insert_chunk(2, ChunkType::IEND, Vec::new()).unwrap();
 
         let offsets = doc.current_chunk_offsets();
         let idat_payload_at_10 = offsets[1] + 8 + 10;
         let hit = resolve_hex_jump_target(&doc, &[2, 1], Some(idat_payload_at_10));
-        assert_eq!(hit, Some((idat_id, "IDAT".to_string(), 10)));
+        assert_eq!(hit, Some((1, "IDAT".to_string(), 10)));
 
         // File offset past EOF (e.g. IEND trailing data) falls back to chunk_indices[0] (IEND)
         let eof_offset = offsets[2] + 12;
         let eof_hit = resolve_hex_jump_target(&doc, &[2], Some(eof_offset));
-        assert_eq!(eof_hit, Some((iend_id, "IEND".to_string(), 0)));
+        assert_eq!(eof_hit, Some((2, "IEND".to_string(), 0)));
 
         // Missing file_offset uses chunk_indices[0]
         let idx_hit = resolve_hex_jump_target(&doc, &[0], None);
-        assert_eq!(idx_hit, Some((ihdr_id, "IHDR".to_string(), 0)));
+        assert_eq!(idx_hit, Some((0, "IHDR".to_string(), 0)));
     }
 
     #[test]
@@ -9967,5 +6463,36 @@ mod tests {
         assert_ne!(base_fp, trail_fp);
         with_trailer.strip_trailing_data();
         assert_eq!(base_fp, deep_search_doc_fingerprint(&with_trailer));
+    }
+
+    #[test]
+    fn normalized_bit_depth_and_repair_issue_chunk_resolution() {
+        let mut doc = PngDocument::new_empty();
+        let ihdr16 = IhdrInfo {
+            width: 4,
+            height: 4,
+            bit_depth: 16,
+            color_type: ColorType::Rgba,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        let _ = doc.insert_chunk(0, ChunkType::IHDR, ihdr16.to_bytes().to_vec()).unwrap();
+        let _ = doc.insert_chunk(1, ChunkType::IDAT, vec![0x78, 0x9C]).unwrap();
+        let _ = doc.insert_chunk(2, ChunkType::IEND, Vec::new()).unwrap();
+
+        assert_eq!(normalized_png_bit_depth(&doc), 16);
+        assert_eq!(
+            resolve_repair_issue_chunk_index(&doc, RepairIssueKind::TamperedDimensions),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_repair_issue_chunk_index(&doc, RepairIssueKind::TruncatedIdatStream),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_repair_issue_chunk_index(&doc, RepairIssueKind::EmbeddedTrailingPng),
+            Some(2)
+        );
     }
 }

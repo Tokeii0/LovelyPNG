@@ -32,8 +32,8 @@ use crate::components::toast::ToastLevel;
 use crate::i18n::{Lang, filter_short_name, format_bytes, tr};
 use crate::state::{
     ActiveStegoSpotlight, AppStore, CanvasOverlayMode, CompareMode, DocumentTab, DragInsertionTone,
-    DraggedApngFrame, DraggedPresetBlock, ExpertInspectorTab, HoverPreviewEffect,
-    LIVE_ALIGN_MAX_DIM, LiveDimensionAlign, LiveDragPreview, ToolRailTab,
+    DraggedApngFrame, DraggedPresetBlock, HoverPreviewEffect, LIVE_ALIGN_MAX_DIM,
+    LiveDimensionAlign, LiveDragPreview, ToolRailTab,
 };
 use crate::theme::{
     RADIUS_CARD, RADIUS_PILL, ThemeColors, mono_font, ui_font_medium, ui_font_semibold,
@@ -155,6 +155,7 @@ struct ActiveCanvasSnapshot {
     is_hover_preview: bool,
     hover_decode_broken: bool,
     ihdr_badge: Option<String>,
+    bit_depth: u8,
     dpi_badge: Option<String>,
     external_name: Option<String>,
     filter_stats: Option<forensics::FilterStats>,
@@ -212,6 +213,7 @@ struct ChunkLocatorNode {
     is_eof: bool,
     is_ellipsis: bool,
     first_chunk_id: Option<ChunkId>,
+    first_chunk_index: Option<usize>,
     focus_label: String,
 }
 
@@ -229,13 +231,18 @@ enum StegoCanvasVisual {
     ApngFlashHighlight,
 }
 
-/// Cached composited APNG frames for the active document revision.
+/// Cached composited APNG frames (CPU buffers only) plus a single active GPU texture.
 struct ApngFrameCache {
     tab_id: u64,
     render_revision: u64,
     info: apng::ApngAnimation,
-    /// `(gpu_texture, rgba_buffer, delay_ms)` per frame.
-    frames: Vec<(Arc<RenderImage>, RgbaImageBuffer, u32)>,
+    /// `(rgba_buffer, delay_ms, warnings, truncated)` per frame — CPU memory only.
+    frames: Vec<(RgbaImageBuffer, u32, Vec<String>, bool)>,
+    /// Single active GPU texture for the currently displayed frame index.
+    /// Evicted immediately via `window.drop_image` whenever the active frame changes.
+    active_gpu_frame: Option<(usize, Arc<RenderImage>)>,
+    /// Non-empty when APNG frame decoding failed or yielded no decodable frames.
+    decode_error: Option<String>,
 }
 
 /// Snapshot of the last computed viewport layout used for accurate pointer hit-testing,
@@ -289,6 +296,7 @@ struct CanvasPaintPayload {
     live_align_exact_fit: bool,
     stego_single_stage: bool,
     stego_visual: StegoCanvasVisual,
+    paint_failed: Rc<Cell<bool>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -320,8 +328,9 @@ pub struct CanvasView {
 
     // APNG live animation playback timer
     apng_task: Option<Task<()>>,
-    apng_playback_tab_id: Option<u64>,
+    apng_playback_key: Option<(u64, u64, usize)>,
     apng_strip_scroll: ScrollHandle,
+    paint_image_failed: Rc<Cell<bool>>,
 
     // Direct manipulation state
     last_geom: Rc<Cell<ViewportGeometry>>,
@@ -352,8 +361,9 @@ impl CanvasView {
             stego_overlay_cache: None,
             stego_carved_cache: None,
             apng_task: None,
-            apng_playback_tab_id: None,
+            apng_playback_key: None,
             apng_strip_scroll: ScrollHandle::new(),
+            paint_image_failed: Rc::new(Cell::new(false)),
             last_geom: Rc::new(Cell::new(ViewportGeometry::default())),
             drag_mode: CanvasDragMode::None,
             drag_start_pos: point(px(0.0), px(0.0)),
@@ -367,8 +377,8 @@ impl CanvasView {
     // -----------------------------------------------------------------------
 
     fn clear_apng_cache(&mut self, window: &mut Window) {
-        if let Some(old) = self.apng_cache.take() {
-            for (img, _, _) in old.frames {
+        if let Some(mut old) = self.apng_cache.take() {
+            if let Some((_, img)) = old.active_gpu_frame.take() {
                 let _ = window.drop_image(img);
             }
         }
@@ -393,6 +403,19 @@ impl CanvasView {
     }
 
     fn sync_textures_and_caches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 0. If the previous paint frame hit a GPU texture error, immediately drop and rebuild
+        //    ephemeral GPU textures outside paint so stale atlas state never lingers.
+        if self.paint_image_failed.replace(false) {
+            if let Some(cache) = self.apng_cache.as_mut() {
+                if let Some((_, old_img)) = cache.active_gpu_frame.take() {
+                    let _ = window.drop_image(old_img);
+                }
+            }
+            self.clear_align_render_cache(window);
+            self.clear_stego_overlay_cache(window);
+            self.clear_stego_carved_cache(window);
+        }
+
         // 1. Ensure AppStore's base textures (orig_img, mod_img, diff_img) are fresh
         self.store.update(cx, |store, _| {
             store.ensure_active_base_textures();
@@ -434,11 +457,11 @@ impl CanvasView {
             self.apng_forensics_cache = None;
             self.repair_diag_cache = None;
             self.apng_task = None;
-            self.apng_playback_tab_id = None;
+            self.apng_playback_key = None;
             return;
         };
 
-        // 3. Synchronize APNG frame cache whenever tab or document revision changes
+        // 3. Synchronize APNG CPU frame cache whenever tab or document revision changes
         let apng_matches = self
             .apng_cache
             .as_ref()
@@ -452,23 +475,38 @@ impl CanvasView {
                     if info.frames.is_empty() {
                         return None;
                     }
-                    let decoded = apng::decode_apng_frames(&tab.doc).ok()?;
-                    if decoded.is_empty() {
-                        return None;
+                    match apng::decode_apng_frames_with_options(&tab.doc, &tab.preview_options) {
+                        Ok(decoded) if !decoded.is_empty() => {
+                            let frames = decoded
+                                .into_iter()
+                                .map(|f| (f.image, f.delay_ms, f.warnings, f.truncated))
+                                .collect();
+                            Some(ApngFrameCache {
+                                tab_id,
+                                render_revision: render_rev,
+                                info,
+                                frames,
+                                active_gpu_frame: None,
+                                decode_error: None,
+                            })
+                        }
+                        Ok(_) => Some(ApngFrameCache {
+                            tab_id,
+                            render_revision: render_rev,
+                            info,
+                            frames: Vec::new(),
+                            active_gpu_frame: None,
+                            decode_error: Some("No decodable APNG frames".to_string()),
+                        }),
+                        Err(err) => Some(ApngFrameCache {
+                            tab_id,
+                            render_revision: render_rev,
+                            info,
+                            frames: Vec::new(),
+                            active_gpu_frame: None,
+                            decode_error: Some(err.to_string()),
+                        }),
                     }
-                    let frames = decoded
-                        .into_iter()
-                        .map(|(rgba_buf, delay_ms)| {
-                            let handle = rgba_to_render_image(&rgba_buf);
-                            (handle, rgba_buf, delay_ms)
-                        })
-                        .collect();
-                    Some(ApngFrameCache {
-                        tab_id,
-                        render_revision: render_rev,
-                        info,
-                        frames,
-                    })
                 })
             };
             self.apng_cache = apng_decoded;
@@ -494,6 +532,18 @@ impl CanvasView {
                 Some(raw_apng_idx.min(c.frames.len() - 1))
             }
         });
+
+        // 3a. Maintain strictly ONE active GPU texture for the displayed APNG frame and
+        //     immediately evict the previous frame via `window.drop_image` outside paint.
+        if let Some(cache) = self.apng_cache.as_mut() {
+            if let Some(old_img) = sync_active_apng_gpu_slot(
+                &mut cache.active_gpu_frame,
+                effective_apng_idx,
+                &cache.frames,
+            ) {
+                let _ = window.drop_image(old_img);
+            }
+        }
 
         // 3b. Cached header-only APNG forensics report per (tab.id, tab.render_revision)
         let apng_forensics_matches = self
@@ -547,7 +597,7 @@ impl CanvasView {
         if needs_overlay_rebuild {
             let apng_frame_buf = effective_apng_idx
                 .and_then(|idx| self.apng_cache.as_ref()?.frames.get(idx))
-                .map(|(_, buf, _)| buf);
+                .map(|(buf, _, _, _)| buf);
 
             let mut next_overlay_size: Option<(u32, u32)> = None;
             self.store.update(cx, |store, _| {
@@ -592,7 +642,7 @@ impl CanvasView {
         if needs_hover_rebuild {
             let apng_frame_buf = effective_apng_idx
                 .and_then(|idx| self.apng_cache.as_ref()?.frames.get(idx))
-                .map(|(_, buf, _)| buf);
+                .map(|(buf, _, _, _)| buf);
 
             let mut built_hover: Option<HoverPreviewBuild> = None;
             self.store.update(cx, |store, _| {
@@ -738,7 +788,7 @@ impl CanvasView {
             if !overlay_matches {
                 let apng_frame_buf = effective_apng_idx
                     .and_then(|idx| self.apng_cache.as_ref()?.frames.get(idx))
-                    .map(|(_, buf, _)| buf);
+                    .map(|(buf, _, _, _)| buf);
                 let built = {
                     let store = self.store.read(cx);
                     store.active_tab().and_then(|tab| {
@@ -746,10 +796,21 @@ impl CanvasView {
                         let DeepSearchTarget::PixelRegion(ref loc) = sp.target else {
                             return None;
                         };
+                        let native = if apng_frame_buf.is_some() {
+                            None
+                        } else {
+                            tab.mod_decode
+                                .as_ref()
+                                .and_then(|d| d.native_samples.as_ref())
+                        };
                         let base_buf = apng_frame_buf
                             .or_else(|| tab.mod_decode.as_ref().map(|d| &d.image))?;
-                        let rendered =
-                            forensics::render_stego_spotlight_overlay(base_buf, loc, sp.visual_mode);
+                        let rendered = forensics::render_stego_spotlight_overlay_native(
+                            base_buf,
+                            native,
+                            loc,
+                            sp.visual_mode,
+                        );
                         let sz = (rendered.width.max(1), rendered.height.max(1));
                         Some((rgba_to_render_image(&rendered), sz))
                     })
@@ -811,44 +872,55 @@ impl CanvasView {
                 let frame_count = self
                     .apng_cache
                     .as_ref()
-                    .filter(|c| c.tab_id == tab.id)
+                    .filter(|c| c.tab_id == tab.id && c.render_revision == tab.render_revision)
                     .map_or(0, |c| c.frames.len());
-                (tab.id, tab.apng_playing, frame_count)
+                (tab.id, tab.render_revision, tab.apng_playing, frame_count)
             })
         };
 
         match playback_state {
-            Some((tab_id, true, frame_count)) if frame_count > 1 => {
-                if self.apng_task.is_none() || self.apng_playback_tab_id != Some(tab_id) {
-                    self.start_apng_playback(tab_id, cx);
+            Some((tab_id, render_rev, true, frame_count)) if frame_count > 1 => {
+                let desired_key = (tab_id, render_rev, frame_count);
+                if self.apng_task.is_none() || self.apng_playback_key != Some(desired_key) {
+                    self.start_apng_playback(tab_id, render_rev, frame_count, cx);
                 }
             }
             _ => {
-                if self.apng_task.is_some() {
+                if self.apng_task.is_some() || self.apng_playback_key.is_some() {
                     self.apng_task = None;
-                    self.apng_playback_tab_id = None;
+                    self.apng_playback_key = None;
                 }
             }
         }
     }
 
-    fn start_apng_playback(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        self.apng_playback_tab_id = Some(tab_id);
+    fn start_apng_playback(
+        &mut self,
+        tab_id: u64,
+        render_rev: u64,
+        expected_frame_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.apng_playback_key = Some((tab_id, render_rev, expected_frame_count));
         self.apng_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut loops_completed: u32 = 0;
             loop {
                 let wait_ms = match this.update(cx, |view, cx| {
                     let store = view.store.read(cx);
                     let tab = store.active_tab()?;
-                    if tab.id != tab_id || !tab.apng_playing {
+                    if tab.id != tab_id || tab.render_revision != render_rev || !tab.apng_playing {
                         return None;
                     }
                     let cache = view.apng_cache.as_ref()?;
-                    if cache.tab_id != tab_id || cache.frames.len() <= 1 {
+                    if cache.tab_id != tab_id
+                        || cache.render_revision != render_rev
+                        || cache.frames.len() != expected_frame_count
+                        || cache.frames.len() <= 1
+                    {
                         return None;
                     }
                     let idx = tab.apng_frame_index.min(cache.frames.len() - 1);
-                    let delay_ms = cache.frames[idx].2;
+                    let delay_ms = cache.frames[idx].1;
                     // Clamp 0ms APNG delays to 16ms (~60fps) to avoid busy spinning
                     Some(delay_ms.max(16) as u64)
                 }) {
@@ -865,7 +937,11 @@ impl CanvasView {
                         let Some(cache) = view.apng_cache.as_ref() else {
                             return false;
                         };
-                        if cache.tab_id != tab_id || cache.frames.len() <= 1 {
+                        if cache.tab_id != tab_id
+                            || cache.render_revision != render_rev
+                            || cache.frames.len() != expected_frame_count
+                            || cache.frames.len() <= 1
+                        {
                             return false;
                         }
                         let frame_count = cache.frames.len();
@@ -877,7 +953,10 @@ impl CanvasView {
                                 cont = false;
                                 return;
                             };
-                            if tab.id != tab_id || !tab.apng_playing {
+                            if tab.id != tab_id
+                                || tab.render_revision != render_rev
+                                || !tab.apng_playing
+                            {
                                 cont = false;
                                 return;
                             }
@@ -1048,7 +1127,7 @@ impl CanvasView {
             }
             let idx = tab.apng_frame_index.min(cache.frames.len() - 1);
             let (px_x, px_y) = sampled_coords?;
-            cache.frames[idx].1.get_pixel(px_x, px_y)
+            cache.frames[idx].0.get_pixel(px_x, px_y)
         });
 
         self.store.update(cx, |store, cx| {
@@ -2423,16 +2502,8 @@ impl CanvasView {
         let show_idle_pixel_hint = !live_align_rendering && stage_w >= idle_hint_min_w;
 
         let pixel_inspector: Option<AnyElement> = if let Some(px_info) = pixel_sample {
-            let [r, g, b, _a] = px_info.rgba;
             let swatch_fill = rgba_to_hsla(px_info.rgba);
-            let mut readout = format!("#{r:02X}{g:02X}{b:02X} · {},{}", px_info.x, px_info.y);
-            if stage_w >= 1060.0 {
-                if let Some(pidx) = px_info.palette_index {
-                    readout.push_str(&format!(" · #{pidx}"));
-                } else if let Some(f) = px_info.scanline_filter {
-                    readout.push_str(&format!(" · {}", filter_short_name(f)));
-                }
-            }
+            let readout = format_pixel_inspector_readout(&px_info, stage_w);
 
             Some(
                 div()
@@ -2550,14 +2621,27 @@ impl CanvasView {
     fn render_bitplane_micro_pill(
         &self,
         overlay_mode: CanvasOverlayMode,
+        bit_depth: u8,
+        lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
+        let max_bit = bitplane_max_bit_for_depth(bit_depth);
         let (active_ch, active_bit, is_lsb_mode) = match overlay_mode {
-            CanvasOverlayMode::BitPlane { channel, bit } => (channel, bit.min(7), false),
+            CanvasOverlayMode::BitPlane { channel, bit } => (channel, bit.min(max_bit), false),
             CanvasOverlayMode::LsbHighlight => (4, 0, true),
             _ => (0, 0, false),
         };
+        let is_16bit = bit_depth == 16;
+        let is_high_byte = is_16bit && active_bit >= 8;
+
+        let depth_badge = (bit_depth != 8).then(|| {
+            pill_badge(
+                format!("{bit_depth}-bit"),
+                theme.indigo_soft,
+                theme.indigo,
+            )
+        });
 
         let channels: [(u8, &str); 5] = [(0, "R"), (1, "G"), (2, "B"), (3, "A"), (4, "RGB")];
 
@@ -2583,7 +2667,7 @@ impl CanvasView {
                     this.set_overlay_mode(
                         CanvasOverlayMode::BitPlane {
                             channel: ch_id,
-                            bit: active_bit,
+                            bit: active_bit.min(max_bit),
                         },
                         cx,
                     );
@@ -2591,8 +2675,79 @@ impl CanvasView {
             );
         }
 
+        let byte_selector = is_16bit.then(|| {
+            let low_selected = !is_lsb_mode && !is_high_byte;
+            let high_selected = !is_lsb_mode && is_high_byte;
+            let low_target_bit = if active_bit >= 8 { active_bit - 8 } else { active_bit };
+            let high_target_bit = if active_bit < 8 { active_bit + 8 } else { active_bit };
+
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .flex_shrink_0()
+                .child(
+                    compact_button(
+                        "bp-byte-low",
+                        tr(lang, "低字节 0..7", "Low 0..7"),
+                        if low_selected {
+                            ButtonVariant::SoftAccent
+                        } else {
+                            ButtonVariant::Ghost
+                        },
+                        low_selected,
+                        theme,
+                    )
+                    .h(px(22.0))
+                    .px(px(6.5))
+                    .rounded(px(6.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let target_ch = if is_lsb_mode { 0 } else { active_ch };
+                        this.set_overlay_mode(
+                            CanvasOverlayMode::BitPlane {
+                                channel: target_ch,
+                                bit: low_target_bit,
+                            },
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    compact_button(
+                        "bp-byte-high",
+                        tr(lang, "高字节 8..15", "High 8..15"),
+                        if high_selected {
+                            ButtonVariant::SoftAccent
+                        } else {
+                            ButtonVariant::Ghost
+                        },
+                        high_selected,
+                        theme,
+                    )
+                    .h(px(22.0))
+                    .px(px(6.5))
+                    .rounded(px(6.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let target_ch = if is_lsb_mode { 0 } else { active_ch };
+                        this.set_overlay_mode(
+                            CanvasOverlayMode::BitPlane {
+                                channel: target_ch,
+                                bit: high_target_bit,
+                            },
+                            cx,
+                        );
+                    })),
+                )
+        });
+
+        let bit_range = if is_16bit {
+            if is_high_byte { 8u8..=15u8 } else { 0u8..=7u8 }
+        } else {
+            0u8..=max_bit
+        };
+
         let mut bit_row = div().flex().items_center().gap(px(2.0)).flex_shrink_0();
-        for bit in 0u8..=7u8 {
+        for bit in bit_range {
             let selected = !is_lsb_mode && active_bit == bit;
             bit_row = bit_row.child(
                 compact_button(
@@ -2662,8 +2817,14 @@ impl CanvasView {
             .border_color(theme.accent_border)
             .max_w_full()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when_some(depth_badge, |el, badge| {
+                el.child(badge).child(bento_vdivider(theme).h(px(14.0)))
+            })
             .child(ch_row)
             .child(bento_vdivider(theme).h(px(14.0)))
+            .when_some(byte_selector, |el, sel| {
+                el.child(sel).child(bento_vdivider(theme).h(px(14.0)))
+            })
             .child(bit_row)
             .child(bento_vdivider(theme).h(px(14.0)))
             .child(lsb_btn)
@@ -2988,21 +3149,16 @@ impl CanvasView {
 
     fn focus_chunk_hex_in_forensics(
         &mut self,
-        chunk_id: ChunkId,
+        chunk_idx: usize,
         focus_label: String,
         cx: &mut Context<Self>,
     ) {
         self.store.update(cx, |store, cx| {
             let lang = store.prefs.lang;
-            store.set_expert_details_open(true);
-            store.prefs.expert_inspector_tab = ExpertInspectorTab::Hex;
-            store.prefs.drawer_open = true;
-            if let Some(tab) = store.active_tab_mut() {
-                tab.selected_chunk_id = Some(chunk_id);
-            }
+            store.open_chunk_hex_at(chunk_idx, 0);
             let msg = match lang {
-                Lang::Zh => format!("已在 Hex 检视器定位 {focus_label}"),
-                Lang::En => format!("Focused {focus_label} in Hex inspector"),
+                Lang::Zh => format!("已在 16 字节 Hex 编辑器定位 {focus_label}"),
+                Lang::En => format!("Opened {focus_label} in 16-byte Hex editor"),
             };
             store.prefs.show_toast(ToastLevel::Info, msg);
             cx.notify();
@@ -3592,13 +3748,13 @@ impl CanvasView {
                 .flex_shrink_0()
                 .child(node.label.clone());
 
-            if let Some(cid) = node.first_chunk_id.filter(|_| !node.is_ellipsis) {
+            if let Some(chunk_idx) = node.first_chunk_index.filter(|_| !node.is_ellipsis) {
                 let focus_lbl = node.focus_label.clone();
                 chip = chip
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.focus_chunk_hex_in_forensics(cid, focus_lbl.clone(), cx);
+                        this.focus_chunk_hex_in_forensics(chunk_idx, focus_lbl.clone(), cx);
                     }));
             }
 
@@ -4599,10 +4755,52 @@ impl CanvasView {
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
+        let max_strip_w = (stage_w - 32.0).clamp(320.0, 680.0);
+
+        // If APNG decoding failed completely and yielded 0 frames, surface a calm amber notice
+        // instead of silently disappearing.
+        if cache.frames.is_empty() {
+            let notice = format_apng_warning_notice(cache, 0, lang).unwrap_or_else(|| {
+                tr(
+                    lang,
+                    "APNG 动画帧无法完整解码，当前显示静态回退图",
+                    "APNG frames could not be decoded, showing static fallback",
+                )
+                .to_string()
+            });
+            return div()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .w(px(max_strip_w))
+                .max_w_full()
+                .min_w_0()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(14.0))
+                .bg(theme.card_bg.opacity(if theme.is_dark { 0.94 } else { 0.96 }))
+                .border_1()
+                .border_color(theme.warning.opacity(if theme.is_dark { 0.50 } else { 0.36 }))
+                .shadow(theme.floating_shadow())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(pill_badge("APNG", theme.warning_soft, theme.warning))
+                .child(icon(IconName::AlertTriangle, 12.0, theme.warning))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font(ui_font_medium())
+                        .text_size(px(11.5))
+                        .text_color(theme.warning)
+                        .child(notice),
+                );
+        }
+
         let frame_count = cache.frames.len().max(1);
         let safe_idx = current_frame.min(frame_count - 1);
-        let cur_delay = cache.frames.get(safe_idx).map_or(0, |(_, _, ms)| *ms);
+        let cur_delay = cache.frames.get(safe_idx).map_or(0, |(_, ms, _, _)| *ms);
         let num_plays = cache.info.num_plays;
+        let warning_notice_text = format_apng_warning_notice(cache, safe_idx, lang);
 
         let outliers: &[apng::ApngOutlierFrame] = forensics_report
             .map(|r| r.outlier_flash_frames.as_slice())
@@ -4639,9 +4837,12 @@ impl CanvasView {
             .track_scroll(&self.apng_strip_scroll)
             .py(px(1.0));
 
-        for (idx, (_, _, delay_ms)) in cache.frames.iter().enumerate() {
+        for (idx, (_, delay_ms, frame_warnings, frame_truncated)) in cache.frames.iter().enumerate()
+        {
             let selected = idx == safe_idx;
-            let is_outlier = !outlier_set.is_empty() && outlier_set.contains(&idx);
+            let is_outlier = (!outlier_set.is_empty() && outlier_set.contains(&idx))
+                || *frame_truncated
+                || !frame_warnings.is_empty();
             let delay_val = *delay_ms;
             let ghost_theme = *theme;
             let drop_border = theme.indigo;
@@ -4934,9 +5135,34 @@ impl CanvasView {
                 .child(tr(lang, "延迟含隐藏文本", "Hidden Delay Text"))
         });
 
+        let warning_notice_banner: Option<Div> = warning_notice_text.map(|msg| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .w_full()
+                .px(px(7.0))
+                .py(px(3.5))
+                .rounded(px(9.0))
+                .bg(theme
+                    .warning_soft
+                    .opacity(if theme.is_dark { 0.65 } else { 0.85 }))
+                .border_1()
+                .border_color(theme.warning.opacity(if theme.is_dark { 0.45 } else { 0.34 }))
+                .child(icon(IconName::AlertTriangle, 11.0, theme.warning))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font(ui_font_medium())
+                        .text_size(px(11.0))
+                        .text_color(theme.warning)
+                        .child(msg),
+                )
+        });
+
         let show_reorder_hint =
             stage_w >= 640.0 && !has_varying_offsets && !has_hidden_delay_text;
-        let max_strip_w = (stage_w - 32.0).clamp(320.0, 680.0);
 
         div()
             .flex()
@@ -4992,10 +5218,17 @@ impl CanvasView {
                                 .h(px(23.0))
                                 .px(px(8.0))
                                 .rounded(px(RADIUS_PILL))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.store.update(cx, |store, cx| {
                                         if let Some(tab) = store.active_tab_mut() {
-                                            tab.apng_playing = !tab.apng_playing;
+                                            let (next_playing, next_frame) =
+                                                toggle_apng_playback_state(
+                                                    tab.apng_playing,
+                                                    tab.apng_frame_index,
+                                                    frame_count,
+                                                );
+                                            tab.apng_playing = next_playing;
+                                            tab.apng_frame_index = next_frame;
                                             if tab.apng_playing
                                                 && tab.overlay_mode
                                                     == CanvasOverlayMode::ApngOffsetPlot
@@ -5131,6 +5364,7 @@ impl CanvasView {
                             )),
                     ),
             )
+            .when_some(warning_notice_banner, |el, row| el.child(row))
             .when_some(flash_jump_strip, |el, row| el.child(row))
             .child(strip)
     }
@@ -5170,10 +5404,14 @@ impl Render for CanvasView {
                     .apng_cache
                     .as_ref()
                     .filter(|c| c.tab_id == tab.id && !c.frames.is_empty())
-                    .map(|c| {
+                    .and_then(|c| {
                         let idx = tab.apng_frame_index.min(c.frames.len() - 1);
-                        let (img, buf, _) = &c.frames[idx];
-                        (img.clone(), (buf.width, buf.height))
+                        let (active_idx, img) = c.active_gpu_frame.as_ref()?;
+                        if *active_idx != idx {
+                            return None;
+                        }
+                        let buf = &c.frames[idx].0;
+                        Some((img.clone(), (buf.width, buf.height)))
                     });
 
                 // Resolve effective After image: hover preview > live align > overlay > APNG frame > mod_img
@@ -5320,20 +5558,21 @@ impl Render for CanvasView {
 
                 let diff_size = (after_size.0.max(before_size.0), after_size.1.max(before_size.1));
 
-                let ihdr_badge = tab
+                let ihdr_info = tab
                     .mod_decode
                     .as_ref()
                     .map(|d| d.ihdr)
-                    .or_else(|| tab.doc.parse_ihdr())
-                    .map(|ihdr| {
-                        format!(
-                            "{}×{} · {} {}b",
-                            ihdr.width,
-                            ihdr.height,
-                            short_color_type_label(ihdr.color_type, lang),
-                            ihdr.bit_depth,
-                        )
-                    });
+                    .or_else(|| tab.doc.parse_ihdr());
+                let bit_depth = ihdr_info.map_or(8, |ihdr| ihdr.bit_depth);
+                let ihdr_badge = ihdr_info.map(|ihdr| {
+                    format!(
+                        "{}×{} · {} {}b",
+                        ihdr.width,
+                        ihdr.height,
+                        short_color_type_label(ihdr.color_type, lang),
+                        ihdr.bit_depth,
+                    )
+                });
                 let dpi_badge = tab.mod_decode.as_ref().and_then(|d| format_phys_dpi(d.phys));
 
                 let filter_stats = if effective_overlay == CanvasOverlayMode::FilterHeatmap {
@@ -5371,7 +5610,7 @@ impl Render for CanvasView {
                     pixel_sample: if live_align_rendering || stego_carved_size.is_some() {
                         None
                     } else {
-                        tab.pixel_sample
+                        tab.pixel_sample.clone()
                     },
                     curr_bytes: tab.estimated_disk_size(),
                     muted_chunk_count: tab.muted_chunk_ids.len(),
@@ -5391,6 +5630,7 @@ impl Render for CanvasView {
                     is_hover_preview,
                     hover_decode_broken,
                     ihdr_badge,
+                    bit_depth,
                     dpi_badge,
                     external_name,
                     filter_stats,
@@ -5609,7 +5849,13 @@ impl Render for CanvasView {
                 cx,
             ))
         } else if is_bits_mode && !is_diff {
-            Some(self.render_bitplane_micro_pill(snap.overlay_mode, &theme, cx))
+            Some(self.render_bitplane_micro_pill(
+                snap.overlay_mode,
+                snap.bit_depth,
+                lang,
+                &theme,
+                cx,
+            ))
         } else if snap.effective_overlay == CanvasOverlayMode::FilterHeatmap && !is_diff {
             snap.filter_stats
                 .map(|stats| render_filter_legend(stats, lang, &theme))
@@ -5673,11 +5919,19 @@ impl Render for CanvasView {
 
         let has_apng_flash_row =
             active_apng_forensics.is_some_and(|r| !r.outlier_flash_frames.is_empty());
+        let has_apng_warning_row = self
+            .apng_cache
+            .as_ref()
+            .filter(|c| c.tab_id == snap.tab_id && !c.frames.is_empty())
+            .is_some_and(|c| {
+                c.decode_error.is_some()
+                    || c.frames.iter().any(|(_, _, w, t)| *t || !w.is_empty())
+            });
 
         let apng_strip = self
             .apng_cache
             .as_ref()
-            .filter(|c| c.tab_id == snap.tab_id && !c.frames.is_empty())
+            .filter(|c| c.tab_id == snap.tab_id && (!c.frames.is_empty() || c.decode_error.is_some()))
             .map(|c| {
                 self.render_floating_apng_strip(
                     c,
@@ -5713,18 +5967,23 @@ impl Render for CanvasView {
         // Compute optical clearance so fitted images stay cleanly framed between top and bottom pills
         let mut extra_bottom_clearance = 0.0f32;
         if context_micro_pill.is_some() {
-            extra_bottom_clearance +=
-                if (snap.live_align.is_some() || stego_spotlight_active) && stage_w < 720.0 {
-                    64.0
-                } else {
-                    42.0
-                };
+            extra_bottom_clearance += if ((snap.live_align.is_some() || stego_spotlight_active)
+                && stage_w < 720.0)
+                || (is_bits_mode && snap.bit_depth == 16 && stage_w < 820.0)
+            {
+                64.0
+            } else {
+                42.0
+            };
         }
         if floating_compare_pill.is_some() {
             extra_bottom_clearance += 38.0;
         }
         if apng_strip.is_some() {
             extra_bottom_clearance += if has_apng_flash_row { 104.0 } else { 74.0 };
+            if has_apng_warning_row {
+                extra_bottom_clearance += 28.0;
+            }
         }
         let pad_bottom = 72.0 + extra_bottom_clearance;
 
@@ -5805,6 +6064,7 @@ impl Render for CanvasView {
             live_align_exact_fit: snap.live_align.is_some_and(|a| a.exact_fit()),
             stego_single_stage: stego_spotlight_active,
             stego_visual,
+            paint_failed: Rc::clone(&self.paint_image_failed),
         };
 
         let live_align_for_handles = snap.live_align.filter(|_| snap.live_align_rendering);
@@ -5927,19 +6187,34 @@ fn build_overlay_image(
             Some((rgba_to_render_image(&rendered), sz))
         }
         CanvasOverlayMode::BitPlane { channel, bit } => {
+            let native = if apng_frame_override.is_some() {
+                None
+            } else {
+                mod_dec.and_then(|d| d.native_samples.as_ref())
+            };
             let base_buf = apng_frame_override.unwrap_or(&mod_dec?.image);
-            let bp = forensics::render_bit_plane(
+            let max_bit = native
+                .map(|n| bitplane_max_bit_for_depth(n.bit_depth))
+                .unwrap_or(7);
+            let bp = forensics::render_bit_plane_native(
                 base_buf,
+                native,
                 bitplane_channel_from_u8(channel),
-                bit.min(7),
+                bit.min(max_bit),
             );
             let sz = (bp.width.max(1), bp.height.max(1));
             Some((rgba_to_render_image(&bp), sz))
         }
         CanvasOverlayMode::LsbHighlight => {
+            let native = if apng_frame_override.is_some() {
+                None
+            } else {
+                mod_dec.and_then(|d| d.native_samples.as_ref())
+            };
             let base_buf = apng_frame_override.unwrap_or(&mod_dec?.image);
-            let bp = forensics::render_bit_plane(
+            let bp = forensics::render_bit_plane_native(
                 base_buf,
+                native,
                 forensics::BitPlaneChannel::CombinedRgb,
                 0,
             );
@@ -6772,6 +7047,7 @@ fn build_chunk_locator_nodes(
         start_ord: usize,
         end_ord: usize,
         first_chunk_id: ChunkId,
+        first_chunk_index: usize,
     }
 
     let mut type_seen: HashMap<ChunkType, usize> = HashMap::new();
@@ -6795,6 +7071,7 @@ fn build_chunk_locator_nodes(
             start_ord: ord,
             end_ord: ord,
             first_chunk_id: chunk.id,
+            first_chunk_index: idx,
         });
     }
 
@@ -6835,18 +7112,20 @@ fn build_chunk_locator_nodes(
                 is_eof: false,
                 is_ellipsis: false,
                 first_chunk_id: Some(run.first_chunk_id),
+                first_chunk_index: Some(run.first_chunk_index),
                 focus_label,
             }
         })
         .collect();
 
     if !doc.trailing_data.is_empty() {
-        let iend_or_last_id = doc
+        let iend_or_last_idx = doc
             .chunks
             .iter()
             .rposition(|c| c.chunk_type.0.eq_ignore_ascii_case(b"IEND"))
+            .or_else(|| doc.chunks.len().checked_sub(1));
+        let iend_or_last_id = iend_or_last_idx
             .and_then(|i| doc.chunks.get(i))
-            .or_else(|| doc.chunks.last())
             .map(|c| c.id);
         let label = if eof_highlighted {
             tr(lang, "文件尾 · 隐写在此", "EOF · Hidden").to_string()
@@ -6859,6 +7138,7 @@ fn build_chunk_locator_nodes(
             is_eof: true,
             is_ellipsis: false,
             first_chunk_id: iend_or_last_id,
+            first_chunk_index: iend_or_last_idx,
             focus_label: tr(lang, "IEND / 文件尾", "IEND / EOF").to_string(),
         });
     }
@@ -6896,6 +7176,7 @@ fn build_chunk_locator_nodes(
                         is_eof: false,
                         is_ellipsis: true,
                         first_chunk_id: nodes[start].first_chunk_id,
+                        first_chunk_index: nodes[start].first_chunk_index,
                         focus_label: nodes[start].focus_label.clone(),
                     });
                 }
@@ -7084,12 +7365,12 @@ fn paint_canvas_stage(
         if let Some(ref img) = payload.after_img {
             window.with_content_mask(Some(ContentMask { bounds: stage_bounds }), |window| {
                 paint_checkerboard(geom.image_rect, stage_bounds, theme, window);
-                let _ = window.paint_image(
+                paint_image_checked(
                     geom.image_rect,
-                    Corners::all(px(0.0)),
-                    img.clone(),
-                    0,
-                    false,
+                    img,
+                    theme,
+                    &payload.paint_failed,
+                    window,
                 );
                 let outline_color = if payload.live_align_exact_fit {
                     theme.success.opacity(0.65)
@@ -7113,12 +7394,12 @@ fn paint_canvas_stage(
         if let Some(ref img) = payload.after_img {
             window.with_content_mask(Some(ContentMask { bounds: stage_bounds }), |window| {
                 paint_checkerboard(geom.image_rect, stage_bounds, theme, window);
-                let _ = window.paint_image(
+                paint_image_checked(
                     geom.image_rect,
-                    Corners::all(px(0.0)),
-                    img.clone(),
-                    0,
-                    false,
+                    img,
+                    theme,
+                    &payload.paint_failed,
+                    window,
                 );
                 paint_stego_stage_annotations(geom.image_rect, &payload.stego_visual, theme, window);
             });
@@ -7132,12 +7413,12 @@ fn paint_canvas_stage(
         if let Some(ref orig) = payload.orig_img {
             window.with_content_mask(Some(ContentMask { bounds: stage_bounds }), |window| {
                 paint_checkerboard(geom.image_rect, stage_bounds, theme, window);
-                let _ = window.paint_image(
+                paint_image_checked(
                     geom.image_rect,
-                    Corners::all(px(0.0)),
-                    orig.clone(),
-                    0,
-                    false,
+                    orig,
+                    theme,
+                    &payload.paint_failed,
+                    window,
                 );
                 paint_image_frame(geom.image_rect, theme.border_strong, window);
             });
@@ -7150,12 +7431,12 @@ fn paint_canvas_stage(
             if let Some(ref img) = payload.after_img {
                 window.with_content_mask(Some(ContentMask { bounds: stage_bounds }), |window| {
                     paint_checkerboard(geom.image_rect, stage_bounds, theme, window);
-                    let _ = window.paint_image(
+                    paint_image_checked(
                         geom.image_rect,
-                        Corners::all(px(0.0)),
-                        img.clone(),
-                        0,
-                        false,
+                        img,
+                        theme,
+                        &payload.paint_failed,
+                        window,
                     );
                     if payload.hover_decode_broken {
                         paint_broken_stream_scrim(geom.image_rect, theme, window);
@@ -7178,12 +7459,12 @@ fn paint_canvas_stage(
             if let Some(img) = img_opt {
                 window.with_content_mask(Some(ContentMask { bounds: stage_bounds }), |window| {
                     paint_checkerboard(geom.image_rect, stage_bounds, theme, window);
-                    let _ = window.paint_image(
+                    paint_image_checked(
                         geom.image_rect,
-                        Corners::all(px(0.0)),
-                        img.clone(),
-                        0,
-                        false,
+                        img,
+                        theme,
+                        &payload.paint_failed,
+                        window,
                     );
                     if payload.hover_decode_broken {
                         paint_broken_stream_scrim(geom.image_rect, theme, window);
@@ -7206,12 +7487,12 @@ fn paint_canvas_stage(
                 |window| {
                     if let Some(ref before) = payload.before_img {
                         paint_checkerboard(geom.side_left_rect, geom.side_left_bounds, theme, window);
-                        let _ = window.paint_image(
+                        paint_image_checked(
                             geom.side_left_rect,
-                            Corners::all(px(0.0)),
-                            before.clone(),
-                            0,
-                            false,
+                            before,
+                            theme,
+                            &payload.paint_failed,
+                            window,
                         );
                         paint_image_frame(geom.side_left_rect, theme.border_strong, window);
                     }
@@ -7231,12 +7512,12 @@ fn paint_canvas_stage(
                             theme,
                             window,
                         );
-                        let _ = window.paint_image(
+                        paint_image_checked(
                             geom.side_right_rect,
-                            Corners::all(px(0.0)),
-                            after.clone(),
-                            0,
-                            false,
+                            after,
+                            theme,
+                            &payload.paint_failed,
+                            window,
                         );
                         if payload.hover_decode_broken {
                             paint_broken_stream_scrim(geom.side_right_rect, theme, window);
@@ -7287,12 +7568,12 @@ fn paint_canvas_stage(
                 window.with_content_mask(Some(ContentMask { bounds: left_clip }), |window| {
                     if let Some(ref before) = payload.before_img {
                         paint_checkerboard(geom.before_rect, left_clip, theme, window);
-                        let _ = window.paint_image(
+                        paint_image_checked(
                             geom.before_rect,
-                            Corners::all(px(0.0)),
-                            before.clone(),
-                            0,
-                            false,
+                            before,
+                            theme,
+                            &payload.paint_failed,
+                            window,
                         );
                         paint_image_frame(geom.before_rect, theme.border_strong, window);
                     }
@@ -7304,12 +7585,12 @@ fn paint_canvas_stage(
                 window.with_content_mask(Some(ContentMask { bounds: right_clip }), |window| {
                     if let Some(ref after) = payload.after_img {
                         paint_checkerboard(geom.image_rect, right_clip, theme, window);
-                        let _ = window.paint_image(
+                        paint_image_checked(
                             geom.image_rect,
-                            Corners::all(px(0.0)),
-                            after.clone(),
-                            0,
-                            false,
+                            after,
+                            theme,
+                            &payload.paint_failed,
+                            window,
                         );
                         if payload.hover_decode_broken {
                             paint_broken_stream_scrim(geom.image_rect, theme, window);
@@ -7341,6 +7622,232 @@ fn paint_canvas_stage(
                     );
                 });
             }
+        }
+    }
+}
+
+/// Returns the highest valid bit-plane index (`0..=15` for 16-bit, `0..=(bd-1)` for 1/2/4/8-bit).
+fn bitplane_max_bit_for_depth(bit_depth: u8) -> u8 {
+    match bit_depth {
+        1 => 0,
+        2 => 1,
+        4 => 3,
+        16 => 15,
+        _ => 7,
+    }
+}
+
+/// Synchronizes the single active APNG GPU texture slot with `target_idx`, returning any
+/// displaced `Arc<RenderImage>` that must be immediately evicted via `window.drop_image`.
+fn sync_active_apng_gpu_slot(
+    active_gpu_frame: &mut Option<(usize, Arc<RenderImage>)>,
+    target_idx: Option<usize>,
+    frames: &[(RgbaImageBuffer, u32, Vec<String>, bool)],
+) -> Option<Arc<RenderImage>> {
+    match target_idx.and_then(|idx| frames.get(idx).map(|f| (idx, &f.0))) {
+        Some((idx, rgba_buf)) => {
+            if active_gpu_frame
+                .as_ref()
+                .is_some_and(|(cur_idx, _)| *cur_idx == idx)
+            {
+                return None;
+            }
+            let new_img = rgba_to_render_image(rgba_buf);
+            active_gpu_frame
+                .replace((idx, new_img))
+                .map(|(_, old_img)| old_img)
+        }
+        None => active_gpu_frame.take().map(|(_, old_img)| old_img),
+    }
+}
+
+/// Computes the next `(apng_playing, apng_frame_index)` state when toggling APNG Play/Pause.
+/// Starting playback while parked on the final frame rewinds cleanly to frame 0 first.
+fn toggle_apng_playback_state(
+    currently_playing: bool,
+    current_frame: usize,
+    frame_count: usize,
+) -> (bool, usize) {
+    if currently_playing || frame_count <= 1 {
+        return (false, current_frame.min(frame_count.saturating_sub(1)));
+    }
+    let next_frame = if current_frame >= frame_count - 1 {
+        0
+    } else {
+        current_frame
+    };
+    (true, next_frame)
+}
+
+/// Strips exclamation marks so upstream error/warning strings stay calm in the UI.
+fn sanitize_calm_notice(raw: &str) -> String {
+    raw.replace(['!', '！'], "")
+}
+
+/// Builds a concise amber notice for APNG decode errors, truncated frames, or frame warnings.
+fn format_apng_warning_notice(
+    cache: &ApngFrameCache,
+    safe_idx: usize,
+    lang: Lang,
+) -> Option<String> {
+    if let Some(ref err) = cache.decode_error {
+        let summary = sanitize_calm_notice(&summarize_decode_error(err, lang));
+        return Some(match lang {
+            Lang::Zh => format!("APNG 帧解码受限：{summary}"),
+            Lang::En => format!("APNG decode limited: {summary}"),
+        });
+    }
+
+    let truncated_count = cache.frames.iter().filter(|(_, _, _, t)| *t).count();
+    let warning_count = cache
+        .frames
+        .iter()
+        .filter(|(_, _, w, _)| !w.is_empty())
+        .count();
+
+    if let Some((_, _, cur_warnings, cur_truncated)) = cache.frames.get(safe_idx) {
+        if *cur_truncated {
+            return Some(match lang {
+                Lang::Zh => format!(
+                    "帧 #{} 数据截断，已保留局部解码像素（共 {truncated_count} 帧受影响）",
+                    safe_idx + 1
+                ),
+                Lang::En => format!(
+                    "Frame #{} truncated, partial pixels preserved ({truncated_count} frame(s) affected)",
+                    safe_idx + 1
+                ),
+            });
+        }
+        if let Some(first_warn) = cur_warnings.first() {
+            let clean = sanitize_calm_notice(first_warn);
+            return Some(match lang {
+                Lang::Zh => format!("帧 #{} 解码提示：{clean}", safe_idx + 1),
+                Lang::En => format!("Frame #{} decode notice: {clean}", safe_idx + 1),
+            });
+        }
+    }
+
+    if truncated_count > 0 {
+        return Some(match lang {
+            Lang::Zh => format!("{truncated_count} 个动画帧数据截断，已保留局部解码像素"),
+            Lang::En => format!("{truncated_count} animation frame(s) truncated, partial pixels preserved"),
+        });
+    }
+
+    if warning_count > 0 {
+        return Some(match lang {
+            Lang::Zh => format!("{warning_count} 个动画帧存在解码提示"),
+            Lang::En => format!("{warning_count} animation frame(s) decoded with notices"),
+        });
+    }
+
+    None
+}
+
+/// Formats the bottom-bar Pixel Inspector readout with exact native bit-depth values
+/// for 16-bit, 1/2/4-bit, and 8-bit PNG pixels.
+fn format_pixel_inspector_readout(px_info: &PixelInspectorSample, stage_w: f32) -> String {
+    let [r, g, b, a] = px_info.rgba;
+    let hex_with_alpha = if a < 255 {
+        format!("#{r:02X}{g:02X}{b:02X} A={a}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    };
+    let coords = format!("{},{}", px_info.x, px_info.y);
+
+    if px_info.bit_depth == 16 && !px_info.native_channels.is_empty() {
+        let native_str = match (px_info.color_type, px_info.native_channels.as_slice()) {
+            (ColorType::Rgba, [r16, g16, b16, a16]) => {
+                format!("16b · R={r16} G={g16} B={b16} A={a16}")
+            }
+            (ColorType::Rgb, [r16, g16, b16]) => {
+                format!("16b · R={r16} G={g16} B={b16}")
+            }
+            (ColorType::GrayscaleAlpha, [y16, a16]) => {
+                format!("16b · Gray={y16} A={a16}")
+            }
+            (ColorType::Grayscale, [y16]) => {
+                format!("16b · Gray={y16}")
+            }
+            (_, vals) => {
+                let joined = vals
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("16b · {joined}")
+            }
+        };
+        let has_native_alpha = matches!(
+            px_info.color_type,
+            ColorType::Rgba | ColorType::GrayscaleAlpha
+        );
+        let hex_part = if has_native_alpha {
+            format!("#{r:02X}{g:02X}{b:02X}")
+        } else {
+            hex_with_alpha
+        };
+        let mut readout = format!("{native_str} · {hex_part} · {coords}");
+        if stage_w >= 1220.0 {
+            if let Some(f) = px_info.scanline_filter {
+                readout.push_str(&format!(" · {}", filter_short_name(f)));
+            }
+        }
+        return readout;
+    }
+
+    if matches!(px_info.bit_depth, 1 | 2 | 4) && !px_info.native_channels.is_empty() {
+        let bd = px_info.bit_depth;
+        let raw = px_info.native_channels[0];
+        let native_str = if px_info.color_type == ColorType::Indexed || px_info.palette_index.is_some()
+        {
+            let idx = px_info.palette_index.map(u16::from).unwrap_or(raw);
+            format!("{bd}b · Idx #{idx}")
+        } else {
+            format!("{bd}b · val={raw} (0x{raw:X})")
+        };
+        let mut readout = format!("{native_str} · {hex_with_alpha} · {coords}");
+        if stage_w >= 1140.0 {
+            if let Some(f) = px_info.scanline_filter {
+                readout.push_str(&format!(" · {}", filter_short_name(f)));
+            }
+        }
+        return readout;
+    }
+
+    let mut readout = format!("{hex_with_alpha} · {coords}");
+    if stage_w >= 1060.0 {
+        if let Some(pidx) = px_info.palette_index {
+            readout.push_str(&format!(" · #{pidx}"));
+        } else if let Some(f) = px_info.scanline_filter {
+            readout.push_str(&format!(" · {}", filter_short_name(f)));
+        }
+    }
+    readout
+}
+
+/// Paints a GPU `RenderImage` and records any atlas upload failure so the next sync pass
+/// immediately drops and recreates ephemeral textures outside paint.
+fn paint_image_checked(
+    rect: Bounds<Pixels>,
+    img: &Arc<RenderImage>,
+    theme: &ThemeColors,
+    paint_failed: &Cell<bool>,
+    window: &mut Window,
+) -> bool {
+    match window.paint_image(rect, Corners::all(px(0.0)), img.clone(), 0, false) {
+        Ok(()) => true,
+        Err(_) => {
+            paint_failed.set(true);
+            window.paint_quad(quad(
+                rect,
+                Corners::all(px(0.0)),
+                theme.warning_soft.opacity(0.32),
+                Edges::all(px(1.5)),
+                theme.warning.opacity(0.75),
+                BorderStyle::Dashed,
+            ));
+            false
         }
     }
 }
@@ -8940,5 +9447,199 @@ mod tests {
         let narrow = truncate_hud_headline(misc55_title, 20);
         assert!(narrow.ends_with('…'));
         assert!(narrow.chars().count() < misc55_title.chars().count());
+    }
+
+    #[test]
+    fn apng_single_active_gpu_slot_evicts_previous_frame_and_replays_cleanly() {
+        let make_frame = |r: u8, delay_ms: u32, truncated: bool| {
+            (
+                RgbaImageBuffer {
+                    width: 2,
+                    height: 2,
+                    pixels: vec![r, 10, 20, 255, r, 10, 20, 255, r, 10, 20, 255, r, 10, 20, 255],
+                },
+                delay_ms,
+                Vec::new(),
+                truncated,
+            )
+        };
+        let frames = vec![
+            make_frame(10, 50, false),
+            make_frame(20, 50, false),
+            make_frame(30, 50, true),
+        ];
+
+        let mut active_slot: Option<(usize, Arc<RenderImage>)> = None;
+
+        // 1. First upload for frame 0 allocates 1 texture and evicts nothing
+        let evicted0 = sync_active_apng_gpu_slot(&mut active_slot, Some(0), &frames);
+        assert!(evicted0.is_none());
+        let img0 = active_slot.as_ref().expect("frame 0 active").1.clone();
+        assert_eq!(active_slot.as_ref().unwrap().0, 0);
+
+        // 2. Staying on frame 0 is a no-op (no reallocation, no eviction)
+        let evicted_same = sync_active_apng_gpu_slot(&mut active_slot, Some(0), &frames);
+        assert!(evicted_same.is_none());
+        assert!(Arc::ptr_eq(&active_slot.as_ref().unwrap().1, &img0));
+
+        // 3. Advancing to frame 1 immediately returns frame 0's GPU handle for `window.drop_image`
+        let evicted1 = sync_active_apng_gpu_slot(&mut active_slot, Some(1), &frames)
+            .expect("frame 0 should be evicted when advancing to frame 1");
+        assert!(Arc::ptr_eq(&evicted1, &img0));
+        assert_eq!(active_slot.as_ref().unwrap().0, 1);
+        let img1 = active_slot.as_ref().unwrap().1.clone();
+        assert!(!Arc::ptr_eq(&img1, &img0));
+
+        // 4. Clearing target evicts frame 1 and leaves slot empty
+        let evicted_clear = sync_active_apng_gpu_slot(&mut active_slot, None, &frames)
+            .expect("frame 1 should be evicted when target is None");
+        assert!(Arc::ptr_eq(&evicted_clear, &img1));
+        assert!(active_slot.is_none());
+
+        // 5. Replay rewind math for finite num_plays > 0
+        assert_eq!(toggle_apng_playback_state(false, 2, 3), (true, 0));
+        assert_eq!(toggle_apng_playback_state(false, 5, 3), (true, 0));
+        assert_eq!(toggle_apng_playback_state(false, 1, 3), (true, 1));
+        assert_eq!(toggle_apng_playback_state(true, 1, 3), (false, 1));
+        assert_eq!(toggle_apng_playback_state(false, 0, 1), (false, 0));
+
+        // 6. Truncated frame warning notice is calm (zero exclamation marks)
+        let cache = ApngFrameCache {
+            tab_id: 1,
+            render_revision: 1,
+            info: apng::ApngAnimation {
+                num_frames: 3,
+                num_plays: 1,
+                default_image_is_frame_0: true,
+                frames: Vec::new(),
+            },
+            frames,
+            active_gpu_frame: None,
+            decode_error: None,
+        };
+        for lang in [Lang::Zh, Lang::En] {
+            let notice = format_apng_warning_notice(&cache, 2, lang).expect("truncated notice");
+            assert!(!notice.is_empty());
+            assert!(!notice.contains('!') && !notice.contains('！'));
+        }
+    }
+
+    #[test]
+    fn non_8bit_pixel_inspector_formatting_and_bitplane_bounds_are_exact() {
+        // 1. Bit-plane upper bounds across all PNG bit depths
+        assert_eq!(bitplane_max_bit_for_depth(1), 0);
+        assert_eq!(bitplane_max_bit_for_depth(2), 1);
+        assert_eq!(bitplane_max_bit_for_depth(4), 3);
+        assert_eq!(bitplane_max_bit_for_depth(8), 7);
+        assert_eq!(bitplane_max_bit_for_depth(16), 15);
+
+        // 2. 16-bit RGBA exact native channels alongside #RRGGBB · x,y
+        let sample_16_rgba = PixelInspectorSample {
+            x: 12,
+            y: 34,
+            rgba: [255, 128, 0, 255],
+            palette_index: None,
+            scanline_filter: Some(2),
+            bit_depth: 16,
+            color_type: ColorType::Rgba,
+            native_channels: vec![65535, 32768, 0, 65535],
+        };
+        let out_16_rgba = format_pixel_inspector_readout(&sample_16_rgba, 1100.0);
+        assert_eq!(
+            out_16_rgba,
+            "16b · R=65535 G=32768 B=0 A=65535 · #FF8000 · 12,34"
+        );
+
+        // 3. 16-bit Grayscale & GrayscaleAlpha
+        let sample_16_gray = PixelInspectorSample {
+            x: 3,
+            y: 4,
+            rgba: [128, 128, 128, 255],
+            palette_index: None,
+            scanline_filter: None,
+            bit_depth: 16,
+            color_type: ColorType::Grayscale,
+            native_channels: vec![32896],
+        };
+        assert_eq!(
+            format_pixel_inspector_readout(&sample_16_gray, 1000.0),
+            "16b · Gray=32896 · #808080 · 3,4"
+        );
+        let sample_16_ga = PixelInspectorSample {
+            x: 3,
+            y: 4,
+            rgba: [128, 128, 128, 128],
+            palette_index: None,
+            scanline_filter: None,
+            bit_depth: 16,
+            color_type: ColorType::GrayscaleAlpha,
+            native_channels: vec![32896, 32768],
+        };
+        assert_eq!(
+            format_pixel_inspector_readout(&sample_16_ga, 1000.0),
+            "16b · Gray=32896 A=32768 · #808080 · 3,4"
+        );
+
+        // 4. 4-bit Grayscale & 2-bit Indexed with alpha
+        let sample_4_gray = PixelInspectorSample {
+            x: 5,
+            y: 6,
+            rgba: [187, 187, 187, 255],
+            palette_index: None,
+            scanline_filter: None,
+            bit_depth: 4,
+            color_type: ColorType::Grayscale,
+            native_channels: vec![11],
+        };
+        assert_eq!(
+            format_pixel_inspector_readout(&sample_4_gray, 1000.0),
+            "4b · val=11 (0xB) · #BBBBBB · 5,6"
+        );
+
+        let sample_2_idx = PixelInspectorSample {
+            x: 7,
+            y: 8,
+            rgba: [0x11, 0x22, 0x33, 128],
+            palette_index: Some(3),
+            scanline_filter: None,
+            bit_depth: 2,
+            color_type: ColorType::Indexed,
+            native_channels: vec![3],
+        };
+        assert_eq!(
+            format_pixel_inspector_readout(&sample_2_idx, 1000.0),
+            "2b · Idx #3 · #112233 A=128 · 7,8"
+        );
+
+        // 5. 8-bit translucent vs opaque
+        let sample_8_alpha = PixelInspectorSample {
+            x: 9,
+            y: 10,
+            rgba: [0xAA, 0xBB, 0xCC, 128],
+            palette_index: None,
+            scanline_filter: None,
+            bit_depth: 8,
+            color_type: ColorType::Rgba,
+            native_channels: vec![0xAA, 0xBB, 0xCC, 128],
+        };
+        assert_eq!(
+            format_pixel_inspector_readout(&sample_8_alpha, 1000.0),
+            "#AABBCC A=128 · 9,10"
+        );
+
+        let sample_8_opaque = PixelInspectorSample {
+            x: 9,
+            y: 10,
+            rgba: [0xAA, 0xBB, 0xCC, 255],
+            palette_index: None,
+            scanline_filter: None,
+            bit_depth: 8,
+            color_type: ColorType::Rgb,
+            native_channels: vec![0xAA, 0xBB, 0xCC],
+        };
+        assert_eq!(
+            format_pixel_inspector_readout(&sample_8_opaque, 1000.0),
+            "#AABBCC · 9,10"
+        );
     }
 }

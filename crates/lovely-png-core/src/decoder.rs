@@ -1,6 +1,6 @@
 use crate::types::{
-    ChannelView, ChunkType, ColorType, CoreError, DecodeOutput, IhdrInfo, OrderEffectNote,
-    PixelInspectorSample, PngDocument, PreviewOptions, RgbaImageBuffer,
+    ChannelView, ChunkType, ColorType, CoreError, DecodeOutput, IhdrInfo, NativeSampleBuffer,
+    OrderEffectNote, PixelInspectorSample, PngDocument, PreviewOptions, RgbaImageBuffer,
 };
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
@@ -19,6 +19,7 @@ const ADAM7_Y_STEP: [u32; 7] = [8, 8, 8, 4, 4, 2, 2];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawDecodedImage {
     pub image: RgbaImageBuffer,
+    pub native_samples: Option<NativeSampleBuffer>,
     pub raw_scanline_filters: Vec<u8>,
     pub palette_indices: Option<Vec<u8>>,
     pub warnings: Vec<String>,
@@ -683,6 +684,35 @@ fn downscale_palette_indices_fast(
     out
 }
 
+fn downscale_native_samples_fast(
+    buf: &NativeSampleBuffer,
+    new_w: u32,
+    new_h: u32,
+) -> NativeSampleBuffer {
+    let mut out = NativeSampleBuffer::new_zeroed(new_w, new_h, buf.color_type, buf.bit_depth);
+    let ch = buf.channels_per_pixel as usize;
+    if ch == 0 || buf.width == 0 || buf.height == 0 || new_w == 0 || new_h == 0 {
+        return out;
+    }
+    let sw = buf.width as usize;
+    let dw = new_w as usize;
+    let dh = new_h as usize;
+    for dy in 0..dh {
+        let sy = ((dy as u64) * (buf.height as u64) / (new_h as u64)) as usize;
+        let src_row = sy * sw;
+        let dst_row = dy * dw;
+        for dx in 0..dw {
+            let sx = ((dx as u64) * (buf.width as u64) / (new_w as u64)) as usize;
+            let s_off = (src_row + sx) * ch;
+            let d_off = (dst_row + dx) * ch;
+            if s_off + ch <= buf.samples.len() && d_off + ch <= out.samples.len() {
+                out.samples[d_off..d_off + ch].copy_from_slice(&buf.samples[s_off..s_off + ch]);
+            }
+        }
+    }
+    out
+}
+
 /// Decodes a `PngDocument` into an RGBA8 preview plus rich chunk metadata, faithfully simulating
 /// PNG streaming chunk-order rules, non-destructive chunk muting, and partial IDAT recovery.
 pub fn decode_document(
@@ -696,14 +726,16 @@ pub fn decode_document(
         .as_deref()
         .or(scan.fallback_palette.as_deref());
 
-    let (mut raw, partial_rows) = decode_idat_stream_partial_aware(
+    let outcome = decode_idat_stream_internal(
         &scan.ihdr,
         &idat_bytes,
         active_palette,
         scan.trns_raw.as_deref(),
         options.apply_trns,
-        true,
+        PartialDecodeMode::DiagnosticOverlay,
     )?;
+    let mut raw = outcome.raw;
+    let partial_rows = outcome.partial_rows;
     scan.warnings.append(&mut raw.warnings);
 
     if let Some((rec, total)) = partial_rows {
@@ -731,6 +763,7 @@ pub fn decode_document(
 
     Ok(DecodeOutput {
         image: raw.image,
+        native_samples: raw.native_samples,
         ihdr: scan.ihdr,
         raw_scanline_filters: raw.raw_scanline_filters,
         palette_indices: raw.palette_indices,
@@ -822,8 +855,12 @@ pub fn decode_document_fast_preview(
                         && !options.highlight_transparent;
 
                     if exact_reuse {
-                        let (image, palette_indices) = if should_downscale {
+                        let (image, native_samples, palette_indices) = if should_downscale {
                             let img = downscale_rgba_fast(&base_out.image, max_preview_dim);
+                            let ns = base_out
+                                .native_samples
+                                .as_ref()
+                                .map(|b| downscale_native_samples_fast(b, img.width, img.height));
                             let idx = base_out.palette_indices.as_deref().map(|pi| {
                                 downscale_palette_indices_fast(
                                     pi,
@@ -833,12 +870,17 @@ pub fn decode_document_fast_preview(
                                     img.height,
                                 )
                             });
-                            (img, idx)
+                            (img, ns, idx)
                         } else {
-                            (base_out.image.clone(), base_out.palette_indices.clone())
+                            (
+                                base_out.image.clone(),
+                                base_out.native_samples.clone(),
+                                base_out.palette_indices.clone(),
+                            )
                         };
                         return Ok(DecodeOutput {
                             image,
+                            native_samples,
                             ihdr: scan.ihdr,
                             raw_scanline_filters: base_out.raw_scanline_filters.clone(),
                             palette_indices,
@@ -856,8 +898,12 @@ pub fn decode_document_fast_preview(
                     }
 
                     if is_identity_gamma(base_out.gamma) {
-                        let (mut image, palette_indices) = if should_downscale {
+                        let (mut image, native_samples, palette_indices) = if should_downscale {
                             let img = downscale_rgba_fast(&base_out.image, max_preview_dim);
+                            let ns = base_out
+                                .native_samples
+                                .as_ref()
+                                .map(|b| downscale_native_samples_fast(b, img.width, img.height));
                             let idx = base_out.palette_indices.as_deref().map(|pi| {
                                 downscale_palette_indices_fast(
                                     pi,
@@ -867,9 +913,13 @@ pub fn decode_document_fast_preview(
                                     img.height,
                                 )
                             });
-                            (img, idx)
+                            (img, ns, idx)
                         } else {
-                            (base_out.image.clone(), base_out.palette_indices.clone())
+                            (
+                                base_out.image.clone(),
+                                base_out.native_samples.clone(),
+                                base_out.palette_indices.clone(),
+                            )
                         };
                         apply_preview_options(
                             &mut image,
@@ -880,6 +930,7 @@ pub fn decode_document_fast_preview(
                         );
                         return Ok(DecodeOutput {
                             image,
+                            native_samples,
                             ihdr: scan.ihdr,
                             raw_scanline_filters: base_out.raw_scanline_filters.clone(),
                             palette_indices,
@@ -907,14 +958,16 @@ pub fn decode_document_fast_preview(
         .as_deref()
         .or(scan.fallback_palette.as_deref());
 
-    let (mut raw, partial_rows) = decode_idat_stream_partial_aware(
+    let outcome = decode_idat_stream_internal(
         &scan.ihdr,
         &idat_bytes,
         active_palette,
         scan.trns_raw.as_deref(),
         options.apply_trns,
-        true,
+        PartialDecodeMode::DiagnosticOverlay,
     )?;
+    let mut raw = outcome.raw;
+    let partial_rows = outcome.partial_rows;
     scan.warnings.append(&mut raw.warnings);
 
     if let Some((rec, total)) = partial_rows {
@@ -936,6 +989,10 @@ pub fn decode_document_fast_preview(
         let orig_w = raw.image.width;
         let orig_h = raw.image.height;
         raw.image = downscale_rgba_fast(&raw.image, max_preview_dim);
+        raw.native_samples = raw
+            .native_samples
+            .as_ref()
+            .map(|b| downscale_native_samples_fast(b, raw.image.width, raw.image.height));
         raw.palette_indices = raw.palette_indices.as_deref().map(|pi| {
             downscale_palette_indices_fast(pi, orig_w, orig_h, raw.image.width, raw.image.height)
         });
@@ -951,6 +1008,7 @@ pub fn decode_document_fast_preview(
 
     Ok(DecodeOutput {
         image: raw.image,
+        native_samples: raw.native_samples,
         ihdr: scan.ihdr,
         raw_scanline_filters: raw.raw_scanline_filters,
         palette_indices: raw.palette_indices,
@@ -967,8 +1025,24 @@ pub fn decode_document_fast_preview(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartialDecodeMode {
+    ZeroPad,
+    DiagnosticOverlay,
+    PreserveTruncated,
+}
+
+pub(crate) struct StreamDecodeOutcome {
+    pub raw: RawDecodedImage,
+    pub partial_rows: Option<(u32, u32)>,
+    pub valid_rows: Option<u32>,
+    pub decoded_pixel_mask: Option<Vec<bool>>,
+    pub truncated: bool,
+}
+
 /// Decompresses, unfilters, and converts a zlib-compressed PNG scanline stream (from `IDAT` or
-/// APNG `fdAT`) into an `RgbaImageBuffer` along with per-row filter bytes and optional palette indices.
+/// APNG `fdAT`) into an `RgbaImageBuffer` along with native-depth samples, per-row filter bytes,
+/// and optional palette indices.
 pub fn decode_idat_stream(
     ihdr: &IhdrInfo,
     compressed_idat: &[u8],
@@ -976,15 +1050,34 @@ pub fn decode_idat_stream(
     trns_raw: Option<&[u8]>,
     apply_trns: bool,
 ) -> Result<RawDecodedImage, CoreError> {
-    let (raw, _) = decode_idat_stream_partial_aware(
+    let outcome = decode_idat_stream_internal(
         ihdr,
         compressed_idat,
         palette_rgb,
         trns_raw,
         apply_trns,
-        false,
+        PartialDecodeMode::ZeroPad,
     )?;
-    Ok(raw)
+    Ok(outcome.raw)
+}
+
+/// APNG-aware stream decoder that preserves truncation diagnostics without zero-padding missing
+/// scanlines or painting diagnostic overlay stripes.
+pub(crate) fn decode_idat_stream_for_apng(
+    ihdr: &IhdrInfo,
+    compressed_idat: &[u8],
+    palette_rgb: Option<&[[u8; 3]]>,
+    trns_raw: Option<&[u8]>,
+    apply_trns: bool,
+) -> Result<StreamDecodeOutcome, CoreError> {
+    decode_idat_stream_internal(
+        ihdr,
+        compressed_idat,
+        palette_rgb,
+        trns_raw,
+        apply_trns,
+        PartialDecodeMode::PreserveTruncated,
+    )
 }
 
 fn fill_partial_missing_rows_pattern(image: &mut RgbaImageBuffer, start_row: u32) {
@@ -1003,14 +1096,14 @@ fn fill_partial_missing_rows_pattern(image: &mut RgbaImageBuffer, start_row: u32
     }
 }
 
-fn decode_idat_stream_partial_aware(
+fn decode_idat_stream_internal(
     ihdr: &IhdrInfo,
     compressed_idat: &[u8],
     palette_rgb: Option<&[[u8; 3]]>,
     trns_raw: Option<&[u8]>,
     apply_trns: bool,
-    diagnostic_partial_mode: bool,
-) -> Result<(RawDecodedImage, Option<(u32, u32)>), CoreError> {
+    mode: PartialDecodeMode,
+) -> Result<StreamDecodeOutcome, CoreError> {
     let pixel_count = validate_ihdr_for_decode(ihdr)?;
     let expected_raw_len = expected_decompressed_size(ihdr)?;
 
@@ -1063,6 +1156,8 @@ fn decode_idat_stream_partial_aware(
     }
 
     let mut partial_rows: Option<(u32, u32)> = None;
+    let mut valid_rows: Option<u32> = None;
+    let mut truncated = false;
     let actual_decompressed_len = decompressed.len();
 
     if actual_decompressed_len > expected_raw_len {
@@ -1070,7 +1165,7 @@ fn decode_idat_stream_partial_aware(
             "Decompressed scanline stream exceeded expected size ({expected_raw_len} bytes); extra bytes ignored."
         ));
         decompressed.truncate(expected_raw_len);
-    } else if actual_decompressed_len < expected_raw_len && !diagnostic_partial_mode {
+    } else if actual_decompressed_len < expected_raw_len && mode == PartialDecodeMode::ZeroPad {
         warnings.push(format!(
             "Decompressed scanline data shorter than expected ({actual_decompressed_len} < {expected_raw_len}); zero-padding remainder."
         ));
@@ -1078,6 +1173,8 @@ fn decode_idat_stream_partial_aware(
     }
 
     let mut image = RgbaImageBuffer::new_transparent(ihdr.width, ihdr.height);
+    let mut native_samples =
+        NativeSampleBuffer::new_zeroed(ihdr.width, ihdr.height, ihdr.color_type, ihdr.bit_depth);
     let mut palette_indices = if ihdr.color_type == ColorType::Indexed {
         Some(vec![0u8; pixel_count as usize])
     } else {
@@ -1090,11 +1187,13 @@ fn decode_idat_stream_partial_aware(
     let mut raw_scanline_filters = Vec::new();
     let mut palette_oob_warned = false;
     let mut cursor = 0usize;
+    let mut decoded_pixel_mask: Option<Vec<bool>> = None;
 
     if !ihdr.is_interlaced() {
         let stride = ihdr.scanline_byte_len(ihdr.width);
         let row_bytes = stride + 1;
-        let rows_to_decode = if diagnostic_partial_mode && actual_decompressed_len < expected_raw_len
+        let rows_to_decode = if mode != PartialDecodeMode::ZeroPad
+            && actual_decompressed_len < expected_raw_len
         {
             let recovered = (actual_decompressed_len / row_bytes).min(ihdr.height as usize) as u32;
             if recovered == 0 {
@@ -1107,6 +1206,8 @@ fn decode_idat_stream_partial_aware(
                 )));
             }
             if recovered < ihdr.height {
+                truncated = true;
+                valid_rows = Some(recovered);
                 partial_rows = Some((recovered, ihdr.height));
                 warnings.push(format!(
                     "Decompressed {recovered} / {} scanlines ({actual_decompressed_len} / {expected_raw_len} bytes).",
@@ -1153,7 +1254,9 @@ fn decode_idat_stream_partial_aware(
                 trns_rgb,
                 apply_trns,
                 &mut image,
+                &mut native_samples,
                 palette_indices.as_deref_mut(),
+                None,
                 &mut palette_oob_warned,
                 &mut warnings,
             );
@@ -1161,12 +1264,17 @@ fn decode_idat_stream_partial_aware(
             std::mem::swap(&mut prev_row, &mut curr_row);
         }
 
-        if let Some((recovered, _)) = partial_rows {
-            fill_partial_missing_rows_pattern(&mut image, recovered);
+        if mode == PartialDecodeMode::DiagnosticOverlay {
+            if let Some((recovered, _)) = partial_rows {
+                fill_partial_missing_rows_pattern(&mut image, recovered);
+            }
         }
     } else {
         // Adam7 7-pass interlacing
-        let is_truncated = diagnostic_partial_mode && actual_decompressed_len < expected_raw_len;
+        let is_truncated = mode != PartialDecodeMode::ZeroPad && actual_decompressed_len < expected_raw_len;
+        if is_truncated && mode == PartialDecodeMode::PreserveTruncated {
+            decoded_pixel_mask = Some(vec![false; pixel_count as usize]);
+        }
         let mut total_pass_rows = 0u32;
         let mut decoded_pass_rows = 0u32;
         let mut stopped_early = false;
@@ -1230,7 +1338,9 @@ fn decode_idat_stream_partial_aware(
                     trns_rgb,
                     apply_trns,
                     &mut image,
+                    &mut native_samples,
                     palette_indices.as_deref_mut(),
+                    decoded_pixel_mask.as_deref_mut(),
                     &mut palette_oob_warned,
                     &mut warnings,
                 );
@@ -1246,6 +1356,7 @@ fn decode_idat_stream_partial_aware(
                     || "Interlaced IDAT stream truncated before first complete scanline".to_string(),
                 )));
             }
+            truncated = true;
             let est_rows = ((decoded_pass_rows as u64 * ihdr.height as u64)
                 / (total_pass_rows.max(1) as u64))
                 .max(1)
@@ -1257,15 +1368,19 @@ fn decode_idat_stream_partial_aware(
         }
     }
 
-    Ok((
-        RawDecodedImage {
+    Ok(StreamDecodeOutcome {
+        raw: RawDecodedImage {
             image,
+            native_samples: Some(native_samples),
             raw_scanline_filters,
             palette_indices,
             warnings,
         },
         partial_rows,
-    ))
+        valid_rows,
+        decoded_pixel_mask,
+        truncated,
+    })
 }
 
 fn expected_decompressed_size(ihdr: &IhdrInfo) -> Result<usize, CoreError> {
@@ -1380,7 +1495,9 @@ fn unpack_scanline_into_image(
     trns_rgb: Option<(u16, u16, u16)>,
     apply_trns: bool,
     image: &mut RgbaImageBuffer,
+    native_samples: &mut NativeSampleBuffer,
     mut palette_indices: Option<&mut [u8]>,
+    mut decoded_pixel_mask: Option<&mut [bool]>,
     palette_oob_warned: &mut bool,
     warnings: &mut Vec<String>,
 ) {
@@ -1409,7 +1526,12 @@ fn unpack_scanline_into_image(
                     255
                 };
                 let dest_x = (x_start as usize) + px * (x_step as usize);
-                let out_idx = (row_pixel_base + dest_x) * 4;
+                let pixel_idx = row_pixel_base + dest_x;
+                native_samples.samples[pixel_idx] = sample as u16;
+                if let Some(ref mut mask_buf) = decoded_pixel_mask {
+                    mask_buf[pixel_idx] = true;
+                }
+                let out_idx = pixel_idx * 4;
                 image.pixels[out_idx..out_idx + 4].copy_from_slice(&[g, g, g, alpha]);
             }
         }
@@ -1421,7 +1543,12 @@ fn unpack_scanline_into_image(
                     255
                 };
                 let dest_x = (x_start as usize) + px * (x_step as usize);
-                let out_idx = (row_pixel_base + dest_x) * 4;
+                let pixel_idx = row_pixel_base + dest_x;
+                native_samples.samples[pixel_idx] = g as u16;
+                if let Some(ref mut mask_buf) = decoded_pixel_mask {
+                    mask_buf[pixel_idx] = true;
+                }
+                let out_idx = pixel_idx * 4;
                 image.pixels[out_idx..out_idx + 4].copy_from_slice(&[g, g, g, alpha]);
             }
         }
@@ -1435,7 +1562,12 @@ fn unpack_scanline_into_image(
                     255
                 };
                 let dest_x = (x_start as usize) + px * (x_step as usize);
-                let out_idx = (row_pixel_base + dest_x) * 4;
+                let pixel_idx = row_pixel_base + dest_x;
+                native_samples.samples[pixel_idx] = v16;
+                if let Some(ref mut mask_buf) = decoded_pixel_mask {
+                    mask_buf[pixel_idx] = true;
+                }
+                let out_idx = pixel_idx * 4;
                 image.pixels[out_idx..out_idx + 4].copy_from_slice(&[g, g, g, alpha]);
             }
         }
@@ -1450,7 +1582,15 @@ fn unpack_scanline_into_image(
                     255
                 };
                 let dest_x = (x_start as usize) + px * (x_step as usize);
-                let out_idx = (row_pixel_base + dest_x) * 4;
+                let pixel_idx = row_pixel_base + dest_x;
+                let n_off = pixel_idx * 3;
+                native_samples.samples[n_off] = r as u16;
+                native_samples.samples[n_off + 1] = g as u16;
+                native_samples.samples[n_off + 2] = b as u16;
+                if let Some(ref mut mask_buf) = decoded_pixel_mask {
+                    mask_buf[pixel_idx] = true;
+                }
+                let out_idx = pixel_idx * 4;
                 image.pixels[out_idx..out_idx + 4].copy_from_slice(&[r, g, b, alpha]);
             }
         }
@@ -1466,7 +1606,15 @@ fn unpack_scanline_into_image(
                     255
                 };
                 let dest_x = (x_start as usize) + px * (x_step as usize);
-                let out_idx = (row_pixel_base + dest_x) * 4;
+                let pixel_idx = row_pixel_base + dest_x;
+                let n_off = pixel_idx * 3;
+                native_samples.samples[n_off] = r16;
+                native_samples.samples[n_off + 1] = g16;
+                native_samples.samples[n_off + 2] = b16;
+                if let Some(ref mut mask_buf) = decoded_pixel_mask {
+                    mask_buf[pixel_idx] = true;
+                }
+                let out_idx = pixel_idx * 4;
                 image.pixels[out_idx..out_idx + 4].copy_from_slice(&[
                     (r16 >> 8) as u8,
                     (g16 >> 8) as u8,
@@ -1510,8 +1658,12 @@ fn unpack_scanline_into_image(
                 };
                 let dest_x = (x_start as usize) + px * (x_step as usize);
                 let pixel_idx = row_pixel_base + dest_x;
+                native_samples.samples[pixel_idx] = idx as u16;
                 if let Some(ref mut indices) = palette_indices {
                     indices[pixel_idx] = idx;
+                }
+                if let Some(ref mut mask_buf) = decoded_pixel_mask {
+                    mask_buf[pixel_idx] = true;
                 }
                 let out_idx = pixel_idx * 4;
                 image.pixels[out_idx..out_idx + 4]
@@ -1523,16 +1675,32 @@ fn unpack_scanline_into_image(
                 let g = row[px * 2];
                 let a = row[px * 2 + 1];
                 let dest_x = (x_start as usize) + px * (x_step as usize);
-                let out_idx = (row_pixel_base + dest_x) * 4;
+                let pixel_idx = row_pixel_base + dest_x;
+                let n_off = pixel_idx * 2;
+                native_samples.samples[n_off] = g as u16;
+                native_samples.samples[n_off + 1] = a as u16;
+                if let Some(ref mut mask_buf) = decoded_pixel_mask {
+                    mask_buf[pixel_idx] = true;
+                }
+                let out_idx = pixel_idx * 4;
                 image.pixels[out_idx..out_idx + 4].copy_from_slice(&[g, g, g, a]);
             }
         }
         (ColorType::GrayscaleAlpha, 16) => {
             for px in 0..pixel_width as usize {
-                let g = row[px * 4];
-                let a = row[px * 4 + 2];
+                let g16 = u16::from_be_bytes([row[px * 4], row[px * 4 + 1]]);
+                let a16 = u16::from_be_bytes([row[px * 4 + 2], row[px * 4 + 3]]);
+                let g = (g16 >> 8) as u8;
+                let a = (a16 >> 8) as u8;
                 let dest_x = (x_start as usize) + px * (x_step as usize);
-                let out_idx = (row_pixel_base + dest_x) * 4;
+                let pixel_idx = row_pixel_base + dest_x;
+                let n_off = pixel_idx * 2;
+                native_samples.samples[n_off] = g16;
+                native_samples.samples[n_off + 1] = a16;
+                if let Some(ref mut mask_buf) = decoded_pixel_mask {
+                    mask_buf[pixel_idx] = true;
+                }
+                let out_idx = pixel_idx * 4;
                 image.pixels[out_idx..out_idx + 4].copy_from_slice(&[g, g, g, a]);
             }
         }
@@ -1540,20 +1708,42 @@ fn unpack_scanline_into_image(
             for px in 0..pixel_width as usize {
                 let off = px * 4;
                 let dest_x = (x_start as usize) + px * (x_step as usize);
-                let out_idx = (row_pixel_base + dest_x) * 4;
+                let pixel_idx = row_pixel_base + dest_x;
+                let n_off = pixel_idx * 4;
+                native_samples.samples[n_off] = row[off] as u16;
+                native_samples.samples[n_off + 1] = row[off + 1] as u16;
+                native_samples.samples[n_off + 2] = row[off + 2] as u16;
+                native_samples.samples[n_off + 3] = row[off + 3] as u16;
+                if let Some(ref mut mask_buf) = decoded_pixel_mask {
+                    mask_buf[pixel_idx] = true;
+                }
+                let out_idx = pixel_idx * 4;
                 image.pixels[out_idx..out_idx + 4].copy_from_slice(&row[off..off + 4]);
             }
         }
         (ColorType::Rgba, 16) => {
             for px in 0..pixel_width as usize {
                 let off = px * 8;
+                let r16 = u16::from_be_bytes([row[off], row[off + 1]]);
+                let g16 = u16::from_be_bytes([row[off + 2], row[off + 3]]);
+                let b16 = u16::from_be_bytes([row[off + 4], row[off + 5]]);
+                let a16 = u16::from_be_bytes([row[off + 6], row[off + 7]]);
                 let dest_x = (x_start as usize) + px * (x_step as usize);
-                let out_idx = (row_pixel_base + dest_x) * 4;
+                let pixel_idx = row_pixel_base + dest_x;
+                let n_off = pixel_idx * 4;
+                native_samples.samples[n_off] = r16;
+                native_samples.samples[n_off + 1] = g16;
+                native_samples.samples[n_off + 2] = b16;
+                native_samples.samples[n_off + 3] = a16;
+                if let Some(ref mut mask_buf) = decoded_pixel_mask {
+                    mask_buf[pixel_idx] = true;
+                }
+                let out_idx = pixel_idx * 4;
                 image.pixels[out_idx..out_idx + 4].copy_from_slice(&[
-                    row[off],
-                    row[off + 2],
-                    row[off + 4],
-                    row[off + 6],
+                    (r16 >> 8) as u8,
+                    (g16 >> 8) as u8,
+                    (b16 >> 8) as u8,
+                    (a16 >> 8) as u8,
                 ]);
             }
         }
@@ -1594,7 +1784,7 @@ fn scale_sample_to_u8(val: u16, bit_depth: u8) -> u8 {
     }
 }
 
-fn parse_bkgd(ihdr: &IhdrInfo, data: &[u8], palette_rgb: Option<&[[u8; 3]]>) -> Option<[u8; 3]> {
+pub(crate) fn parse_bkgd(ihdr: &IhdrInfo, data: &[u8], palette_rgb: Option<&[[u8; 3]]>) -> Option<[u8; 3]> {
     match ihdr.color_type {
         ColorType::Indexed => {
             let idx = *data.first()? as usize;
@@ -1620,7 +1810,7 @@ fn parse_bkgd(ihdr: &IhdrInfo, data: &[u8], palette_rgb: Option<&[[u8; 3]]>) -> 
     }
 }
 
-fn apply_preview_options(
+pub(crate) fn apply_preview_options(
     image: &mut RgbaImageBuffer,
     options: &PreviewOptions,
     file_gamma: Option<f32>,
@@ -1850,8 +2040,9 @@ pub fn render_side_by_side_preview(
     out
 }
 
-/// Inspects a single pixel in a `DecodeOutput`, returning RGBA values, optional palette index,
-/// and the raw scanline filter byte used for that row (for non-interlaced PNGs).
+/// Inspects a single pixel in a `DecodeOutput`, returning RGBA values, native-depth channel
+/// samples, optional palette index, and the raw scanline filter byte used for that row
+/// (for non-interlaced PNGs).
 pub fn inspect_pixel(decoded: &DecodeOutput, x: u32, y: u32) -> Option<PixelInspectorSample> {
     let rgba = decoded.image.get_pixel(x, y)?;
     let palette_index = decoded.palette_indices.as_ref().and_then(|indices| {
@@ -1863,12 +2054,20 @@ pub fn inspect_pixel(decoded: &DecodeOutput, x: u32, y: u32) -> Option<PixelInsp
     } else {
         None
     };
+    let native_channels = decoded
+        .native_samples
+        .as_ref()
+        .and_then(|ns| ns.pixel_samples(x, y).map(|s| s.to_vec()))
+        .unwrap_or_else(|| rgba.iter().map(|&c| c as u16).collect());
     Some(PixelInspectorSample {
         x,
         y,
         rgba,
         palette_index,
         scanline_filter,
+        bit_depth: decoded.ihdr.bit_depth,
+        color_type: decoded.ihdr.color_type,
+        native_channels,
     })
 }
 
@@ -1879,6 +2078,12 @@ pub fn encode_scanlines_to_idat(
     compression_level: u32,
     strategy: &FilterStrategy,
 ) -> Result<Vec<u8>, CoreError> {
+    if !ihdr.color_type.is_valid_bit_depth(ihdr.bit_depth) {
+        return Err(CoreError::InvalidIhdr(format!(
+            "Unsupported bit depth {} for color type {:?}",
+            ihdr.bit_depth, ihdr.color_type
+        )));
+    }
     let stride = ihdr.scanline_byte_len(ihdr.width);
     let bpp = ihdr.filter_bpp();
     if raw_rows.len() != ihdr.height as usize {
@@ -2035,4 +2240,196 @@ pub fn build_png_document_from_rgba(
         doc.insert_chunk(idx, ct, data)?;
     }
     Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compress_raw(raw: &[u8]) -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn make_doc(
+        ihdr: IhdrInfo,
+        plte: Option<Vec<u8>>,
+        trns: Option<Vec<u8>>,
+        idat: Vec<u8>,
+    ) -> PngDocument {
+        let mut doc = PngDocument::new_empty();
+        doc.insert_chunk(0, ChunkType::IHDR, ihdr.to_bytes().to_vec())
+            .unwrap();
+        if let Some(p) = plte {
+            let idx = doc.chunks.len();
+            doc.insert_chunk(idx, ChunkType::PLTE, p).unwrap();
+        }
+        if let Some(t) = trns {
+            let idx = doc.chunks.len();
+            doc.insert_chunk(idx, ChunkType::TRNS, t).unwrap();
+        }
+        let idx = doc.chunks.len();
+        doc.insert_chunk(idx, ChunkType::IDAT, idat).unwrap();
+        let idx = doc.chunks.len();
+        doc.insert_chunk(idx, ChunkType::IEND, Vec::new()).unwrap();
+        doc
+    }
+
+    #[test]
+    fn native_samples_preserve_exact_1_2_4_16_bit_and_inspect_pixel() {
+        // 1. 1-bit Grayscale
+        let ihdr1 = IhdrInfo {
+            width: 5,
+            height: 1,
+            bit_depth: 1,
+            color_type: ColorType::Grayscale,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        // pixels: 1, 0, 1, 1, 0 -> 0b1011_0000 = 0xB0
+        let idat1 = encode_scanlines_to_idat(&ihdr1, &[vec![0xB0]], 6, &FilterStrategy::Fixed(0))
+            .unwrap();
+        let dec1 = decode_document(&make_doc(ihdr1, None, None, idat1), &PreviewOptions::default())
+            .unwrap();
+        let ns1 = dec1.native_samples.as_ref().unwrap();
+        assert_eq!(ns1.samples, vec![1, 0, 1, 1, 0]);
+        let px1 = inspect_pixel(&dec1, 3, 0).unwrap();
+        assert_eq!(px1.bit_depth, 1);
+        assert_eq!(px1.color_type, ColorType::Grayscale);
+        assert_eq!(px1.native_channels, vec![1]);
+
+        // 2. 2-bit Indexed
+        let ihdr2 = IhdrInfo {
+            width: 4,
+            height: 1,
+            bit_depth: 2,
+            color_type: ColorType::Indexed,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        // indices: 3, 2, 1, 0 -> 0b11_10_01_00 = 0xE4
+        let idat2 = encode_scanlines_to_idat(&ihdr2, &[vec![0xE4]], 6, &FilterStrategy::Fixed(1))
+            .unwrap();
+        let plte2 = vec![10, 0, 0, 0, 20, 0, 0, 0, 30, 40, 50, 60];
+        let dec2 = decode_document(
+            &make_doc(ihdr2, Some(plte2), None, idat2),
+            &PreviewOptions::default(),
+        )
+        .unwrap();
+        let ns2 = dec2.native_samples.as_ref().unwrap();
+        assert_eq!(ns2.samples, vec![3, 2, 1, 0]);
+        let px2 = inspect_pixel(&dec2, 0, 0).unwrap();
+        assert_eq!(px2.bit_depth, 2);
+        assert_eq!(px2.color_type, ColorType::Indexed);
+        assert_eq!(px2.palette_index, Some(3));
+        assert_eq!(px2.native_channels, vec![3]);
+
+        // 3. 4-bit Grayscale
+        let ihdr4 = IhdrInfo {
+            width: 3,
+            height: 1,
+            bit_depth: 4,
+            color_type: ColorType::Grayscale,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        // samples: 11 (0xB), 4 (0x4), 15 (0xF) -> bytes [0xB4, 0xF0]
+        let idat4 =
+            encode_scanlines_to_idat(&ihdr4, &[vec![0xB4, 0xF0]], 6, &FilterStrategy::AdaptiveMinSum)
+                .unwrap();
+        let dec4 = decode_document(&make_doc(ihdr4, None, None, idat4), &PreviewOptions::default())
+            .unwrap();
+        let px4 = inspect_pixel(&dec4, 0, 0).unwrap();
+        assert_eq!(px4.bit_depth, 4);
+        assert_eq!(px4.native_channels, vec![11]);
+        assert_eq!(inspect_pixel(&dec4, 2, 0).unwrap().native_channels, vec![15]);
+
+        // 4. 16-bit RGBA — exact low-byte preservation!
+        let ihdr16 = IhdrInfo {
+            width: 2,
+            height: 1,
+            bit_depth: 16,
+            color_type: ColorType::Rgba,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        let row16 = vec![
+            0xFF, 0xFE, 0x80, 0x01, 0x00, 0x7B, 0xFF, 0xFF, // pixel 0: [65534, 32769, 123, 65535]
+            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, // pixel 1
+        ];
+        let idat16 =
+            encode_scanlines_to_idat(&ihdr16, &[row16], 6, &FilterStrategy::Fixed(4)).unwrap();
+        let dec16 =
+            decode_document(&make_doc(ihdr16, None, None, idat16), &PreviewOptions::default())
+                .unwrap();
+        let px16_0 = inspect_pixel(&dec16, 0, 0).unwrap();
+        assert_eq!(px16_0.bit_depth, 16);
+        assert_eq!(px16_0.color_type, ColorType::Rgba);
+        assert_eq!(px16_0.rgba, [0xFF, 0x80, 0x00, 0xFF]);
+        assert_eq!(px16_0.native_channels, vec![0xFFFE, 0x8001, 0x007B, 0xFFFF]);
+
+        let px16_1 = inspect_pixel(&dec16, 1, 0).unwrap();
+        assert_eq!(px16_1.native_channels, vec![0x1234, 0x5678, 0x9ABC, 0xDEF0]);
+    }
+
+    #[test]
+    fn native_samples_preserve_exact_16bit_and_4bit_adam7_interlaced() {
+        // 16-bit RGB Adam7 interlaced (9x7 non-multiple-of-8)
+        let w = 9u32;
+        let h = 7u32;
+        let ihdr = IhdrInfo {
+            width: w,
+            height: h,
+            bit_depth: 16,
+            color_type: ColorType::Rgb,
+            compression: 0,
+            filter: 0,
+            interlace: 1,
+        };
+        let sample_at = |x: u32, y: u32| -> [u16; 3] {
+            [
+                ((x * 777 + y * 131 + 17) & 0xFFFF) as u16,
+                ((x * 521 + y * 997 + 43) & 0xFFFF) as u16,
+                ((x * 1234 + y * 5678 + 99) & 0xFFFF) as u16,
+            ]
+        };
+
+        let mut raw_stream = Vec::new();
+        for pass in 0..7 {
+            if w <= ADAM7_X_START[pass] || h <= ADAM7_Y_START[pass] {
+                continue;
+            }
+            let pass_w = (w - ADAM7_X_START[pass]).div_ceil(ADAM7_X_STEP[pass]);
+            let pass_h = (h - ADAM7_Y_START[pass]).div_ceil(ADAM7_Y_STEP[pass]);
+            for py in 0..pass_h {
+                raw_stream.push(0); // Filter None
+                for px in 0..pass_w {
+                    let x = ADAM7_X_START[pass] + px * ADAM7_X_STEP[pass];
+                    let y = ADAM7_Y_START[pass] + py * ADAM7_Y_STEP[pass];
+                    for ch in sample_at(x, y) {
+                        raw_stream.extend_from_slice(&ch.to_be_bytes());
+                    }
+                }
+            }
+        }
+
+        let doc = make_doc(ihdr, None, None, compress_raw(&raw_stream));
+        let dec = decode_document(&doc, &PreviewOptions::default()).unwrap();
+        let ns = dec.native_samples.as_ref().unwrap();
+        assert_eq!(ns.bit_depth, 16);
+        assert_eq!(ns.channels_per_pixel, 3);
+        for y in 0..h {
+            for x in 0..w {
+                let expected = sample_at(x, y);
+                assert_eq!(ns.pixel_samples(x, y), Some(&expected[..]));
+                let px = inspect_pixel(&dec, x, y).unwrap();
+                assert_eq!(px.native_channels, expected.to_vec());
+            }
+        }
+    }
 }

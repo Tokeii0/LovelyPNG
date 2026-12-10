@@ -2880,6 +2880,21 @@ pub fn uncrush_cgbi_png(doc: &PngDocument) -> Result<PngDocument, CoreError> {
                     }
                 }
             }
+            (ColorType::GrayscaleAlpha, 16) => {
+                for px in converted.chunks_exact_mut(4) {
+                    let a = u16::from_be_bytes([px[2], px[3]]) as u32;
+                    if a > 0 && a < 65535 {
+                        let g = u16::from_be_bytes([px[0], px[1]]) as u32;
+                        let un = ((g * 65535 + (a / 2)) / a).min(65535) as u16;
+                        let be = un.to_be_bytes();
+                        px[0] = be[0];
+                        px[1] = be[1];
+                    } else if a == 0 {
+                        px[0] = 0;
+                        px[1] = 0;
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -5309,5 +5324,63 @@ mod tests {
             render_dimension_alignment_preview(&ga_stream, &dummy_doc, 2, 1, 1280).unwrap();
         assert_eq!(ga_img.get_pixel(0, 0), Some([123, 123, 123, 200]));
         assert_eq!(ga_img.get_pixel(1, 0), Some([45, 45, 45, 0]));
+    }
+
+    #[test]
+    fn engine_f_uncrushes_apple_cgbi_grayscale_alpha_16bit() {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let ihdr = IhdrInfo {
+            width: 3,
+            height: 1,
+            bit_depth: 16,
+            color_type: ColorType::GrayscaleAlpha,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+
+        // Original un-premultiplied 16-bit GrayscaleAlpha pixels:
+        // px0: g=50000, a=65535 (opaque) -> premult g=50000
+        // px1: g=40000, a=32768 (~50%)  -> premult g=(40000*32768 + 32767)/65535 = 20000
+        // px2: g=12345, a=0     (trans) -> premult g=0 (or nonzero junk -> cleared to 0)
+        let mut raw_crushed = vec![0u8]; // Filter None
+        for (g, a) in [(50000u16, 65535u16), (20000u16, 32768u16), (999u16, 0u16)] {
+            raw_crushed.extend_from_slice(&g.to_be_bytes());
+            raw_crushed.extend_from_slice(&a.to_be_bytes());
+        }
+        let mut deflater = DeflateEncoder::new(Vec::new(), Compression::default());
+        deflater.write_all(&raw_crushed).unwrap();
+        let crushed_idat = deflater.finish().unwrap();
+
+        let mut cgbi_doc = PngDocument::new_empty();
+        cgbi_doc
+            .insert_chunk(0, ChunkType::CGBI, vec![0x50, 0x00, 0x20, 0x02])
+            .unwrap();
+        cgbi_doc
+            .insert_chunk(1, ChunkType::IHDR, ihdr.to_bytes().to_vec())
+            .unwrap();
+        cgbi_doc
+            .insert_chunk(2, ChunkType::IDAT, crushed_idat)
+            .unwrap();
+        cgbi_doc.insert_chunk(3, ChunkType::IEND, Vec::new()).unwrap();
+
+        let uncrushed = uncrush_cgbi_png(&cgbi_doc).unwrap();
+        assert!(uncrushed.first_chunk(ChunkType::CGBI).is_none());
+        let dec =
+            crate::decoder::decode_document(&uncrushed, &crate::types::PreviewOptions::default())
+                .unwrap();
+        let ns = dec.native_samples.as_ref().unwrap();
+        assert_eq!(ns.pixel_samples(0, 0), Some(&[50000u16, 65535u16][..]));
+        let px1 = ns.pixel_samples(1, 0).unwrap();
+        assert!(
+            px1[0].abs_diff(40000) <= 1,
+            "expected de-premultiplied gray ~40000, got {}",
+            px1[0]
+        );
+        assert_eq!(px1[1], 32768);
+        assert_eq!(ns.pixel_samples(2, 0), Some(&[0u16, 0u16][..]));
     }
 }

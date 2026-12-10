@@ -721,6 +721,233 @@ impl RgbaImageBuffer {
     }
 }
 
+/// Native-depth decoded pixel sample buffer preserving exact raw PNG sample values
+/// before 8-bit truncation or bit-depth expansion.
+///
+/// Layout is row-major `width * height * channels_per_pixel`:
+/// - `1`-bit: `0..=1`
+/// - `2`-bit: `0..=3`
+/// - `4`-bit: `0..=15`
+/// - `8`-bit: `0..=255`
+/// - `16`-bit: `0..=65535`
+/// - `Indexed`: raw palette index `0..=(1 << bit_depth) - 1` (`channels_per_pixel == 1`)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSampleBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub color_type: ColorType,
+    pub bit_depth: u8,
+    pub channels_per_pixel: u8,
+    pub samples: Vec<u16>,
+}
+
+impl NativeSampleBuffer {
+    pub fn new_zeroed(width: u32, height: u32, color_type: ColorType, bit_depth: u8) -> Self {
+        let channels_per_pixel = color_type.channels() as u8;
+        let len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(channels_per_pixel as usize);
+        Self {
+            width,
+            height,
+            color_type,
+            bit_depth,
+            channels_per_pixel,
+            samples: vec![0u16; len],
+        }
+    }
+
+    /// Maximum legal native sample value for `self.bit_depth` (`(1 << bit_depth) - 1`).
+    pub const fn max_sample_value(&self) -> u16 {
+        if self.bit_depth == 0 {
+            0
+        } else if self.bit_depth >= 16 {
+            u16::MAX
+        } else {
+            ((1u32 << self.bit_depth) - 1) as u16
+        }
+    }
+
+    /// Returns the raw native sample slice for pixel `(x, y)` (length == `channels_per_pixel`).
+    pub fn pixel_samples(&self, x: u32, y: u32) -> Option<&[u16]> {
+        if x >= self.width || y >= self.height || self.channels_per_pixel == 0 {
+            return None;
+        }
+        let ch = self.channels_per_pixel as usize;
+        let pixel_idx = (y as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(x as usize)?;
+        let start = pixel_idx.checked_mul(ch)?;
+        let end = start.checked_add(ch)?;
+        self.samples.get(start..end)
+    }
+
+    #[inline]
+    fn scale_sample_to_u16(val: u16, bit_depth: u8) -> u16 {
+        match bit_depth {
+            1 => val.min(1) * 65535,
+            2 => val.min(3) * 21845,
+            4 => val.min(15) * 4369,
+            8 => (val & 0xFF) * 257,
+            16 => val,
+            _ => val,
+        }
+    }
+
+    /// Converts the native pixel at `(x, y)` into an exact 16-bit-per-channel RGBA16 tuple:
+    /// - 16-bit channels map directly (`0..=65535`)
+    /// - 8-bit channels map via `* 257`
+    /// - 1/2/4-bit grayscale maps via exact full-range scaling (`* 65535`, `* 21845`, `* 4369`)
+    /// - Indexed resolves through `palette` (`* 257`) and `trns` alpha (`* 257`).
+    pub fn rgba16_at(
+        &self,
+        x: u32,
+        y: u32,
+        palette: Option<&[[u8; 3]]>,
+        trns: Option<&[u8]>,
+    ) -> Option<[u16; 4]> {
+        let px = self.pixel_samples(x, y)?;
+        match self.color_type {
+            ColorType::Grayscale => {
+                let raw = *px.first()?;
+                let g16 = Self::scale_sample_to_u16(raw, self.bit_depth);
+                let a16 = match trns {
+                    Some(t) if t.len() >= 2 && u16::from_be_bytes([t[0], t[1]]) == raw => 0,
+                    _ => u16::MAX,
+                };
+                Some([g16, g16, g16, a16])
+            }
+            ColorType::GrayscaleAlpha => {
+                if px.len() < 2 {
+                    return None;
+                }
+                let g16 = Self::scale_sample_to_u16(px[0], self.bit_depth);
+                let a16 = Self::scale_sample_to_u16(px[1], self.bit_depth);
+                Some([g16, g16, g16, a16])
+            }
+            ColorType::Rgb => {
+                if px.len() < 3 {
+                    return None;
+                }
+                let r16 = Self::scale_sample_to_u16(px[0], self.bit_depth);
+                let g16 = Self::scale_sample_to_u16(px[1], self.bit_depth);
+                let b16 = Self::scale_sample_to_u16(px[2], self.bit_depth);
+                let a16 = match trns {
+                    Some(t)
+                        if t.len() >= 6
+                            && u16::from_be_bytes([t[0], t[1]]) == px[0]
+                            && u16::from_be_bytes([t[2], t[3]]) == px[1]
+                            && u16::from_be_bytes([t[4], t[5]]) == px[2] =>
+                    {
+                        0
+                    }
+                    _ => u16::MAX,
+                };
+                Some([r16, g16, b16, a16])
+            }
+            ColorType::Rgba => {
+                if px.len() < 4 {
+                    return None;
+                }
+                Some([
+                    Self::scale_sample_to_u16(px[0], self.bit_depth),
+                    Self::scale_sample_to_u16(px[1], self.bit_depth),
+                    Self::scale_sample_to_u16(px[2], self.bit_depth),
+                    Self::scale_sample_to_u16(px[3], self.bit_depth),
+                ])
+            }
+            ColorType::Indexed => {
+                let idx = *px.first()? as usize;
+                let rgb8 = match palette {
+                    Some(pal) => pal.get(idx).copied().unwrap_or([255, 0, 255]),
+                    None => {
+                        let g = (Self::scale_sample_to_u16(idx as u16, self.bit_depth) >> 8) as u8;
+                        [g, g, g]
+                    }
+                };
+                let a8 = trns.and_then(|t| t.get(idx).copied()).unwrap_or(255);
+                Some([
+                    (rgb8[0] as u16) * 257,
+                    (rgb8[1] as u16) * 257,
+                    (rgb8[2] as u16) * 257,
+                    (a8 as u16) * 257,
+                ])
+            }
+        }
+    }
+}
+
+/// Parsed fields of the 32-byte PNG `cHRM` primary chromaticities and white point chunk.
+/// Each CIE xy coordinate is scaled by `100_000` (e.g., `0.3127` -> `31270`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ChrmInfo {
+    pub white_x: u32,
+    pub white_y: u32,
+    pub red_x: u32,
+    pub red_y: u32,
+    pub green_x: u32,
+    pub green_y: u32,
+    pub blue_x: u32,
+    pub blue_y: u32,
+}
+
+impl ChrmInfo {
+    /// Parses a 32-byte big-endian `cHRM` payload.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, CoreError> {
+        if data.len() != 32 {
+            return Err(CoreError::InvalidChunkData(format!(
+                "cHRM chunk must be 32 bytes, got {}",
+                data.len()
+            )));
+        }
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+        };
+        Ok(Self {
+            white_x: read_u32(0),
+            white_y: read_u32(4),
+            red_x: read_u32(8),
+            red_y: read_u32(12),
+            green_x: read_u32(16),
+            green_y: read_u32(20),
+            blue_x: read_u32(24),
+            blue_y: read_u32(28),
+        })
+    }
+
+    /// Serializes into a standard 32-byte big-endian PNG `cHRM` payload.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32);
+        for v in [
+            self.white_x,
+            self.white_y,
+            self.red_x,
+            self.red_y,
+            self.green_x,
+            self.green_y,
+            self.blue_x,
+            self.blue_y,
+        ] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+
+    /// Standard sRGB / Rec. 709 D65 `cHRM` preset from the PNG specification.
+    pub const fn srgb_default() -> Self {
+        Self {
+            white_x: 31270,
+            white_y: 32900,
+            red_x: 64000,
+            red_y: 33000,
+            green_x: 30000,
+            green_y: 60000,
+            blue_x: 15000,
+            blue_y: 6000,
+        }
+    }
+}
+
 /// Interactive channel isolation / matte preview mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ChannelView {
@@ -779,6 +1006,8 @@ pub struct OrderEffectNote {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecodeOutput {
     pub image: RgbaImageBuffer,
+    #[serde(default)]
+    pub native_samples: Option<NativeSampleBuffer>,
     pub ihdr: IhdrInfo,
     pub raw_scanline_filters: Vec<u8>,
     pub palette_indices: Option<Vec<u8>>,
@@ -795,13 +1024,16 @@ pub struct DecodeOutput {
 }
 
 /// Detailed inspection info for a single pixel hovered/clicked on the canvas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PixelInspectorSample {
     pub x: u32,
     pub y: u32,
     pub rgba: [u8; 4],
     pub palette_index: Option<u8>,
     pub scanline_filter: Option<u8>,
+    pub bit_depth: u8,
+    pub color_type: ColorType,
+    pub native_channels: Vec<u16>,
 }
 
 /// Descriptor for one of LovelyPNG's built-in interactive sample PNG files.
@@ -908,5 +1140,104 @@ pub enum CoreError {
 impl From<std::io::Error> for CoreError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrm_info_roundtrip_and_srgb_default() {
+        let srgb = ChrmInfo::srgb_default();
+        assert_eq!(srgb.white_x, 31270);
+        assert_eq!(srgb.white_y, 32900);
+        assert_eq!(srgb.red_x, 64000);
+        assert_eq!(srgb.red_y, 33000);
+        assert_eq!(srgb.green_x, 30000);
+        assert_eq!(srgb.green_y, 60000);
+        assert_eq!(srgb.blue_x, 15000);
+        assert_eq!(srgb.blue_y, 6000);
+
+        let bytes = srgb.to_bytes();
+        assert_eq!(bytes.len(), 32);
+        let parsed = ChrmInfo::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed, srgb);
+
+        let custom = ChrmInfo {
+            white_x: 31271,
+            white_y: 32902,
+            red_x: 68000,
+            red_y: 32000,
+            green_x: 26500,
+            green_y: 69000,
+            blue_x: 15000,
+            blue_y: 6000,
+        };
+        assert_eq!(ChrmInfo::from_bytes(&custom.to_bytes()).unwrap(), custom);
+
+        assert!(matches!(
+            ChrmInfo::from_bytes(&[0u8; 31]),
+            Err(CoreError::InvalidChunkData(_))
+        ));
+        assert!(matches!(
+            ChrmInfo::from_bytes(&[0u8; 33]),
+            Err(CoreError::InvalidChunkData(_))
+        ));
+    }
+
+    #[test]
+    fn native_sample_buffer_helpers_cover_all_bit_depths() {
+        // 1-bit Grayscale with tRNS on 0
+        let mut g1 = NativeSampleBuffer::new_zeroed(2, 1, ColorType::Grayscale, 1);
+        assert_eq!(g1.max_sample_value(), 1);
+        assert_eq!(g1.channels_per_pixel, 1);
+        g1.samples = vec![0, 1];
+        assert_eq!(g1.pixel_samples(0, 0), Some(&[0u16][..]));
+        assert_eq!(g1.pixel_samples(1, 0), Some(&[1u16][..]));
+        assert_eq!(g1.pixel_samples(2, 0), None);
+        assert_eq!(g1.rgba16_at(0, 0, None, Some(&[0, 0])), Some([0, 0, 0, 0]));
+        assert_eq!(
+            g1.rgba16_at(1, 0, None, Some(&[0, 0])),
+            Some([65535, 65535, 65535, 65535])
+        );
+
+        // 2-bit Grayscale
+        let mut g2 = NativeSampleBuffer::new_zeroed(4, 1, ColorType::Grayscale, 2);
+        assert_eq!(g2.max_sample_value(), 3);
+        g2.samples = vec![0, 1, 2, 3];
+        assert_eq!(g2.rgba16_at(1, 0, None, None), Some([21845, 21845, 21845, 65535]));
+        assert_eq!(g2.rgba16_at(2, 0, None, None), Some([43690, 43690, 43690, 65535]));
+
+        // 4-bit Grayscale
+        let mut g4 = NativeSampleBuffer::new_zeroed(2, 1, ColorType::Grayscale, 4);
+        assert_eq!(g4.max_sample_value(), 15);
+        g4.samples = vec![11, 15];
+        assert_eq!(g4.rgba16_at(0, 0, None, None), Some([48059, 48059, 48059, 65535]));
+        assert_eq!(g4.rgba16_at(1, 0, None, None), Some([65535, 65535, 65535, 65535]));
+
+        // 16-bit RGBA exact preservation
+        let mut rgba16 = NativeSampleBuffer::new_zeroed(1, 1, ColorType::Rgba, 16);
+        assert_eq!(rgba16.max_sample_value(), 65535);
+        assert_eq!(rgba16.channels_per_pixel, 4);
+        rgba16.samples = vec![0x1234, 0x5678, 0x9ABC, 0xDEF0];
+        assert_eq!(
+            rgba16.rgba16_at(0, 0, None, None),
+            Some([0x1234, 0x5678, 0x9ABC, 0xDEF0])
+        );
+
+        // 4-bit Indexed with PLTE + tRNS
+        let mut idx4 = NativeSampleBuffer::new_zeroed(2, 1, ColorType::Indexed, 4);
+        idx4.samples = vec![0, 1];
+        let pal = [[10u8, 20, 30], [200, 100, 50]];
+        let trns = [128u8];
+        assert_eq!(
+            idx4.rgba16_at(0, 0, Some(&pal), Some(&trns)),
+            Some([10 * 257, 20 * 257, 30 * 257, 128 * 257])
+        );
+        assert_eq!(
+            idx4.rgba16_at(1, 0, Some(&pal), Some(&trns)),
+            Some([200 * 257, 100 * 257, 50 * 257, 65535])
+        );
     }
 }

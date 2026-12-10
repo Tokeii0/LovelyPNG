@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,8 +14,8 @@ use lovely_png_core::apng::{
 };
 use lovely_png_core::color_lab::{
     PaletteEntry, read_iccp_info, read_palette, remove_bkgd, remove_gamma, remove_iccp,
-    set_bkgd_rgb, set_gamma, set_palette_alpha, set_palette_color, set_phys_dpi, set_srgb,
-    swap_palette_entries,
+    set_bkgd_rgb, set_chrm, set_gamma, set_palette_alpha, set_palette_color, set_phys_dpi,
+    set_srgb, swap_palette_entries,
 };
 use lovely_png_core::metadata::{
     AiGenerationInfo, AiSource, PrivacyReport, PrivacyRisk, extract_ai_info, make_itxt_chunk,
@@ -26,9 +27,10 @@ use lovely_png_core::optimize::{
     estimate_optimization_preview, optimize_png,
 };
 use lovely_png_core::{
-    ChunkCategory, ChunkId, ChunkType, ColorType, DecodeOutput, EditSafetyMode, IhdrInfo, PngChunk,
-    PngDocument, PresetBlockKind, PreviewOptions, RgbaImageBuffer, apply_preset_block_to_doc,
-    compute_crc, decode_document, evaluate_chunk_drop, list_preset_blocks,
+    ChrmInfo, ChunkCategory, ChunkId, ChunkType, ColorType, DecodeOutput, EditSafetyMode, IhdrInfo,
+    PngChunk, PngDocument, PresetBlockKind, PreviewOptions, RgbaImageBuffer,
+    apply_preset_block_to_doc, compute_crc, decode_document, evaluate_chunk_drop,
+    list_preset_blocks,
 };
 
 use crate::components::bento::{drawer_section, drawer_section_header, drawer_section_last};
@@ -42,8 +44,9 @@ use crate::i18n::{
     Lang, chunk_plain_name, color_type_label, format_bytes, format_bytes_delta, tr,
 };
 use crate::state::{
-    AppStore, DragInsertionTone, DraggedApngFrame, DraggedChunk, DraggedPaletteEntry,
-    DraggedPresetBlock, ExpertInspectorTab, HoverPreviewEffect, LiveDragPreview, ToolRailTab,
+    AppStore, ChunkEditorModalTab, DragInsertionTone, DraggedApngFrame, DraggedChunk,
+    DraggedPaletteEntry, DraggedPresetBlock, ExpertInspectorTab, HoverPreviewEffect,
+    LiveDragPreview, ToolRailTab,
 };
 use crate::theme::{
     RADIUS_PILL, RADIUS_SUBCARD, ThemeColors, hex_hsla, mono_font, ui_font_medium,
@@ -55,11 +58,72 @@ const STANDARD_GAMMA: f32 = 0.45455;
 const BRIGHTER_GAMMA: f32 = 0.72;
 const DEEPER_GAMMA: f32 = 0.35;
 const PALETTE_COLLAPSE_THRESHOLD: usize = 48;
-const HEX_PEEK_MAX_BYTES: usize = 48;
+const AUTO_GROUP_CHUNK_THRESHOLD: usize = 16;
+const IDAT_MIN_COLLAPSE_RUN: usize = 3;
+const APNG_MIN_COLLAPSE_RUN: usize = 4;
 const DRAWER_CHUNK_SLOT_BASE: u64 = 0xEA10_0000;
 const DRAWER_PRESET_SLOT_BASE: u64 = 0xEA20_0000;
 const DRAWER_TRASH_SLOT_KEY: u64 = 0xEA30_DEAD;
 const PRESET_SOURCE_KEY_BASE: u64 = 0x5052_0000;
+
+/// Category filter chips for the Chunk Manager (`块管理`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ChunkFilterKind {
+    All,
+    Critical,
+    Color,
+    Text,
+    Apng,
+    BadCrc,
+}
+
+impl ChunkFilterKind {
+    const ALL: &'static [Self] = &[
+        Self::All,
+        Self::Critical,
+        Self::Color,
+        Self::Text,
+        Self::Apng,
+        Self::BadCrc,
+    ];
+
+    fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::All => tr(lang, "全部", "All"),
+            Self::Critical => tr(lang, "关键", "Critical"),
+            Self::Color => tr(lang, "色彩", "Color"),
+            Self::Text => tr(lang, "文本", "Text"),
+            Self::Apng => tr(lang, "动图", "APNG"),
+            Self::BadCrc => tr(lang, "异常", "Bad CRC"),
+        }
+    }
+}
+
+/// Kind of contiguous collapsible run in the chunk stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ChunkRunKind {
+    Idat,
+    ApngFrames,
+}
+
+/// Flattened display entry in the Chunk Manager list (single chunk or collapsible run header).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChunkDisplayItem {
+    Single {
+        chunk_index: usize,
+        in_expanded_group: bool,
+    },
+    GroupHeader {
+        kind: ChunkRunKind,
+        first_chunk_id: ChunkId,
+        indices: Vec<usize>,
+        total_data_bytes: usize,
+        total_disk_bytes: usize,
+        frame_count: usize,
+        bad_crc_count: usize,
+        expanded: bool,
+    },
+}
 
 /// Matte presets for `bKGD`: None (clear), Cream, Charcoal, Soft Gray, Blush.
 const MATTE_PRESETS: [(Option<[u8; 3]>, &str, &str); 5] = [
@@ -72,7 +136,9 @@ const MATTE_PRESETS: [(Option<[u8; 3]>, &str, &str); 5] = [
 
 const DPI_PRESETS: [(f32, &str); 3] = [(72.0, "72 DPI"), (150.0, "150 DPI"), (300.0, "300 DPI")];
 
-const INSERT_CHUNK_PRESETS: [&str; 7] = ["tEXt", "iTXt", "gAMA", "sRGB", "bKGD", "pHYs", "tIME"];
+const INSERT_CHUNK_PRESETS: [&str; 8] = [
+    "tEXt", "iTXt", "gAMA", "sRGB", "cHRM", "bKGD", "pHYs", "tIME",
+];
 
 // ---------------------------------------------------------------------------
 // Floating Drag Ghost Previews
@@ -390,13 +456,16 @@ pub struct EasyModeView {
     last_rail_tab: Option<ToolRailTab>,
     cache: Option<DrawerCache>,
 
-    // Panel 1: Blocks — Chunk Stream, Live Drag, Preset Dock & Progressive Expert Tools
+    // Panel 1: Blocks — Chunk Manager, Search/Filter, Collapsible Runs, Live Drag & Insert Tray
     drag_hover_slot: Option<(usize, DragInsertionTone)>,
     drag_hover_trash: bool,
-    hovered_chunk_id: Option<ChunkId>,
     hovered_preset_kind: Option<PresetBlockKind>,
     show_insert_tray: bool,
     custom_type_input: Entity<BentoTextInput>,
+    chunk_search_input: Entity<BentoTextInput>,
+    chunk_filter: ChunkFilterKind,
+    group_runs_override: Option<bool>,
+    expanded_run_keys: HashSet<ChunkId>,
 
     // Panel 2: Palette — PLTE Swatches, Gamma Slider, Matte & Print
     palette_remap_pixels: bool,
@@ -450,6 +519,23 @@ impl EasyModeView {
         })
         .detach();
 
+        let chunk_search_input = cx.new(|cx| {
+            BentoTextInput::new(cx)
+                .with_theme(theme)
+                .with_placeholder(tr(
+                    lang,
+                    "筛选块代号或名称（如 IDAT、文本）",
+                    "Filter tag or name (e.g. IDAT, text)",
+                ))
+        });
+
+        cx.subscribe(&chunk_search_input, |_this, _, ev: &TextInputEvent, cx| {
+            if matches!(ev, TextInputEvent::Changed(_) | TextInputEvent::Submitted(_)) {
+                cx.notify();
+            }
+        })
+        .detach();
+
         let ai_positive_input = cx.new(|cx| {
             BentoTextInput::new(cx)
                 .with_multiline(true)
@@ -482,10 +568,13 @@ impl EasyModeView {
 
             drag_hover_slot: None,
             drag_hover_trash: false,
-            hovered_chunk_id: None,
             hovered_preset_kind: None,
             show_insert_tray: false,
             custom_type_input,
+            chunk_search_input,
+            chunk_filter: ChunkFilterKind::All,
+            group_runs_override: None,
+            expanded_run_keys: HashSet::new(),
 
             palette_remap_pixels: false,
             selected_palette_idx: None,
@@ -578,6 +667,8 @@ impl EasyModeView {
 
         self.custom_type_input
             .update(cx, |inp, _| inp.set_theme(theme));
+        self.chunk_search_input
+            .update(cx, |inp, _| inp.set_theme(theme));
         self.ai_positive_input
             .update(cx, |inp, _| inp.set_theme(theme));
         self.ai_negative_input
@@ -590,8 +681,9 @@ impl EasyModeView {
             self.ai_synced_snapshot = None;
             self.selected_palette_idx = None;
             self.hovered_palette_idx = None;
-            self.hovered_chunk_id = None;
             self.hovered_preset_kind = None;
+            self.group_runs_override = None;
+            self.expanded_run_keys.clear();
             return;
         };
 
@@ -604,13 +696,16 @@ impl EasyModeView {
             if self.cache.as_ref().is_some_and(|c| c.tab_id != tab_id) {
                 self.selected_palette_idx = None;
                 self.hovered_palette_idx = None;
-                self.hovered_chunk_id = None;
                 self.palette_show_all = false;
                 self.show_comfy_json = false;
                 self.gamma_scrub_value = None;
                 self.palette_scrub = None;
                 self.apng_delay_scrub = None;
                 self.hovered_preset_kind = None;
+                self.group_runs_override = None;
+                self.expanded_run_keys.clear();
+                self.chunk_filter = ChunkFilterKind::All;
+                self.chunk_search_input.update(cx, |inp, cx| inp.clear(cx));
             }
 
             if let Some(mut old) = self.cache.take() {
@@ -632,6 +727,16 @@ impl EasyModeView {
         }
 
         if self.ai_synced_lang != Some(lang) {
+            self.chunk_search_input.update(cx, |inp, cx| {
+                inp.set_placeholder(
+                    tr(
+                        lang,
+                        "筛选块代号或名称（如 IDAT、文本）",
+                        "Filter tag or name (e.g. IDAT, text)",
+                    ),
+                    cx,
+                );
+            });
             self.ai_positive_input.update(cx, |inp, cx| {
                 inp.set_label(Some(tr(lang, "正向提示词", "Positive Prompt").into()), cx);
                 inp.set_placeholder(
@@ -761,16 +866,11 @@ impl EasyModeView {
     fn toggle_free_experiment_mode(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| {
             let lang = store.prefs.lang;
-            let expert_open = store.prefs.expert_details_open;
             let Some(tab) = store.active_tab_mut() else {
                 return;
             };
             let next_mode = if tab.safety_mode == EditSafetyMode::FreeExperiment {
-                if expert_open {
-                    EditSafetyMode::ExpertWarn
-                } else {
-                    EditSafetyMode::Guided
-                }
+                EditSafetyMode::Guided
             } else {
                 EditSafetyMode::FreeExperiment
             };
@@ -1288,7 +1388,303 @@ impl EasyModeView {
         });
     }
 
-    // --- TweakPNG-Plus Progressive Expert Chunk Operations ---
+    // --- Always-Visible Chunk Operations (Zero Ctrl+E Gate) ---
+
+    fn open_chunk_modal(
+        &self,
+        chunk_id: ChunkId,
+        tab: ChunkEditorModalTab,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.update(cx, |store, cx| {
+            if let Some(active) = store.active_tab_mut() {
+                active.clear_hover_preview();
+            }
+            store.open_chunk_editor_modal(chunk_id, tab);
+            cx.notify();
+        });
+    }
+
+    fn toggle_chunk_multi_select(&self, chunk_id: ChunkId, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            if let Some(tab) = store.active_tab_mut() {
+                if !tab.selected_chunk_ids.remove(&chunk_id) {
+                    tab.selected_chunk_ids.insert(chunk_id);
+                }
+                cx.notify();
+            }
+        });
+    }
+
+    fn toggle_group_multi_select(&self, chunk_ids: Vec<ChunkId>, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            if let Some(tab) = store.active_tab_mut() {
+                let all_selected = chunk_ids
+                    .iter()
+                    .all(|id| tab.selected_chunk_ids.contains(id));
+                if all_selected {
+                    for id in chunk_ids {
+                        tab.selected_chunk_ids.remove(&id);
+                    }
+                } else {
+                    for id in chunk_ids {
+                        tab.selected_chunk_ids.insert(id);
+                    }
+                }
+                cx.notify();
+            }
+        });
+    }
+
+    fn clear_chunk_selection(&self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            if let Some(tab) = store.active_tab_mut() {
+                if !tab.selected_chunk_ids.is_empty() {
+                    tab.selected_chunk_ids.clear();
+                    cx.notify();
+                }
+            }
+        });
+    }
+
+    fn batch_toggle_mute(&self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            let lang = store.prefs.lang;
+            let Some(tab) = store.active_tab_mut() else {
+                return;
+            };
+            let targets: Vec<ChunkId> = tab
+                .doc
+                .chunks
+                .iter()
+                .filter(|c| tab.selected_chunk_ids.contains(&c.id))
+                .map(|c| c.id)
+                .collect();
+            if targets.is_empty() {
+                return;
+            }
+            let all_muted = targets
+                .iter()
+                .all(|id| tab.muted_chunk_ids.contains(id));
+            let mut changed = 0usize;
+            for id in targets {
+                let is_muted = tab.muted_chunk_ids.contains(&id);
+                if all_muted == is_muted {
+                    tab.toggle_chunk_mute(id);
+                    changed += 1;
+                }
+            }
+            let msg = if all_muted {
+                match lang {
+                    Lang::Zh => format!("已批量恢复 {changed} 个数据块"),
+                    Lang::En => format!("Unmuted {changed} selected chunk(s)"),
+                }
+            } else {
+                match lang {
+                    Lang::Zh => format!("已批量静音 {changed} 个数据块"),
+                    Lang::En => format!("Muted {changed} selected chunk(s)"),
+                }
+            };
+            store.prefs.show_toast(ToastLevel::Info, msg);
+            cx.notify();
+        });
+    }
+
+    fn batch_delete_selected(&self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            let lang = store.prefs.lang;
+            let Some(tab) = store.active_tab_mut() else {
+                return;
+            };
+            if tab.selected_chunk_ids.is_empty() {
+                return;
+            }
+            let free = tab.safety_mode == EditSafetyMode::FreeExperiment;
+            let mut protected_count = 0usize;
+            let mut removable_ids = Vec::new();
+            for chunk in &tab.doc.chunks {
+                if !tab.selected_chunk_ids.contains(&chunk.id) {
+                    continue;
+                }
+                if !free && matches!(chunk.chunk_type, ChunkType::IHDR | ChunkType::IEND) {
+                    protected_count += 1;
+                } else {
+                    removable_ids.push(chunk.id);
+                }
+            }
+
+            if removable_ids.is_empty() {
+                let msg = tr(
+                    lang,
+                    "所选块为安全模式受保护的核心块 (IHDR/IEND)，无法删除",
+                    "Selected chunks are protected critical blocks (IHDR/IEND) in Safe mode",
+                );
+                store.prefs.show_toast(ToastLevel::Warning, msg);
+                cx.notify();
+                return;
+            }
+
+            let mut new_doc = tab.doc.clone();
+            let mut removed = 0usize;
+            for id in removable_ids {
+                if new_doc.remove_chunk(id).is_ok() {
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
+                let label = match lang {
+                    Lang::Zh => format!("批量移除 {removed} 个数据块"),
+                    Lang::En => format!("Remove {removed} chunks"),
+                };
+                tab.push_edit(label, new_doc);
+                tab.selected_chunk_ids.clear();
+                let msg = if protected_count > 0 {
+                    match lang {
+                        Lang::Zh => format!(
+                            "已批量移除 {removed} 块，保留 {protected_count} 个受保护核心块"
+                        ),
+                        Lang::En => format!(
+                            "Removed {removed} chunk(s); kept {protected_count} protected critical chunk(s)"
+                        ),
+                    }
+                } else {
+                    match lang {
+                        Lang::Zh => format!("已批量移除 {removed} 个数据块（可随时撤销）"),
+                        Lang::En => format!("Removed {removed} chunk(s) (Ctrl+Z to undo)"),
+                    }
+                };
+                store.prefs.show_toast(ToastLevel::Success, msg);
+                cx.notify();
+            }
+        });
+    }
+
+    fn batch_merge_selected_idats(&self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            let lang = store.prefs.lang;
+            let Some(tab) = store.active_tab_mut() else {
+                return;
+            };
+            let mut new_doc = tab.doc.clone();
+            if let Some((merged_id, merged_count)) =
+                merge_selected_idat_chunks(&mut new_doc, &tab.selected_chunk_ids)
+            {
+                let label = match lang {
+                    Lang::Zh => format!("合并所选 {merged_count} 个 IDAT 块"),
+                    Lang::En => format!("Merge {merged_count} selected IDAT chunks"),
+                };
+                tab.push_edit(label, new_doc);
+                tab.selected_chunk_id = Some(merged_id);
+                tab.selected_chunk_ids.clear();
+                tab.selected_chunk_ids.insert(merged_id);
+                let msg = match lang {
+                    Lang::Zh => format!("已将所选 {merged_count} 个 IDAT 块合并为 1 个"),
+                    Lang::En => format!("Merged {merged_count} selected IDAT chunks into 1"),
+                };
+                store.prefs.show_toast(ToastLevel::Success, msg);
+                cx.notify();
+            } else {
+                store.prefs.show_toast(
+                    ToastLevel::Info,
+                    tr(
+                        lang,
+                        "请至少勾选 2 个 IDAT 数据块再合并",
+                        "Select at least 2 IDAT chunks to merge",
+                    ),
+                );
+                cx.notify();
+            }
+        });
+    }
+
+    fn batch_export_selected_chunks(&self, cx: &mut Context<Self>) {
+        let export_payload = self.store.read(cx).active_tab().and_then(|tab| {
+            let mut combined = Vec::new();
+            let mut count = 0usize;
+            let mut single_tag = String::new();
+            let mut single_id = 0u64;
+            for chunk in &tab.doc.chunks {
+                if tab.selected_chunk_ids.contains(&chunk.id) {
+                    if let Ok(bytes) = tab.doc.export_chunk_bytes(chunk.id) {
+                        combined.extend_from_slice(&bytes);
+                        if count == 0 {
+                            single_tag = chunk.chunk_type.display_string();
+                            single_id = chunk.id.0;
+                        }
+                        count += 1;
+                    }
+                }
+            }
+            if count == 0 {
+                return None;
+            }
+            let suggested = if count == 1 {
+                let safe_name: String = single_tag
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                format!("{safe_name}_{single_id}.chunk")
+            } else {
+                format!("selected_{count}_chunks.bin")
+            };
+            Some((suggested, count, combined))
+        });
+
+        let Some((suggested_name, count, bytes)) = export_payload else {
+            return;
+        };
+
+        let store = self.store.clone();
+        cx.spawn(async move |_this, cx| {
+            let save_path = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Export Selected Raw PNG Chunks")
+                        .set_file_name(&suggested_name)
+                        .add_filter("PNG Chunk / Binary", &["chunk", "bin"])
+                        .save_file()
+                })
+                .await;
+
+            let Some(path) = save_path else {
+                return;
+            };
+
+            let byte_len = bytes.len();
+            let write_res = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(&path, &bytes) })
+                .await;
+
+            let _ = store.update(cx, |store, cx| {
+                let lang = store.prefs.lang;
+                match write_res {
+                    Ok(()) => {
+                        let msg = match lang {
+                            Lang::Zh => {
+                                format!("已导出 {count} 个原始块（{}）", format_bytes(byte_len))
+                            }
+                            Lang::En => format!(
+                                "Exported {count} raw chunk(s) ({})",
+                                format_bytes(byte_len)
+                            ),
+                        };
+                        store.prefs.show_toast(ToastLevel::Success, msg);
+                    }
+                    Err(e) => {
+                        let msg = match lang {
+                            Lang::Zh => format!("导出原始块失败：{e}"),
+                            Lang::En => format!("Failed to export raw chunks: {e}"),
+                        };
+                        store.prefs.show_toast(ToastLevel::Error, msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 
     fn insert_preset_chunk(&mut self, preset: &str, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| {
@@ -1298,13 +1694,22 @@ impl EasyModeView {
             };
             let free = tab.safety_mode == EditSafetyMode::FreeExperiment;
             let mut new_doc = tab.doc.clone();
+            let insert_pos_free = tab
+                .selected_chunk_id
+                .and_then(|sel_id| new_doc.chunk_index_by_id(sel_id))
+                .map(|i| (i + 1).min(new_doc.chunks.len()))
+                .unwrap_or_else(|| insert_index_before_iend(&new_doc));
             let mut new_id: Option<ChunkId> = None;
 
             match preset {
                 "tEXt" => {
                     let chunk = make_text_chunk(&mut new_doc, "Comment", "Edited with LovelyPNG");
                     let id = chunk.id;
-                    let idx = insert_index_before_iend(&new_doc);
+                    let idx = if free {
+                        insert_pos_free
+                    } else {
+                        insert_index_before_iend(&new_doc)
+                    };
                     new_doc.chunks.insert(idx, chunk);
                     new_id = Some(id);
                 }
@@ -1318,14 +1723,22 @@ impl EasyModeView {
                         None,
                     ) {
                         let id = chunk.id;
-                        let idx = insert_index_before_iend(&new_doc);
+                        let idx = if free {
+                            insert_pos_free
+                        } else {
+                            insert_index_before_iend(&new_doc)
+                        };
                         new_doc.chunks.insert(idx, chunk);
                         new_id = Some(id);
                     }
                 }
                 "gAMA" => {
                     if free || new_doc.first_chunk(ChunkType::GAMA).is_none() {
-                        let pos = insert_index_pre_plte(&new_doc);
+                        let pos = if free {
+                            insert_pos_free
+                        } else {
+                            insert_index_pre_plte(&new_doc)
+                        };
                         let data = 45_455u32.to_be_bytes().to_vec();
                         if let Ok(id) = new_doc.insert_chunk(pos, ChunkType::GAMA, data) {
                             new_id = Some(id);
@@ -1337,7 +1750,11 @@ impl EasyModeView {
                 }
                 "sRGB" => {
                     if free || new_doc.first_chunk(ChunkType::SRGB).is_none() {
-                        let pos = insert_index_pre_plte(&new_doc);
+                        let pos = if free {
+                            insert_pos_free
+                        } else {
+                            insert_index_pre_plte(&new_doc)
+                        };
                         if let Ok(id) = new_doc.insert_chunk(pos, ChunkType::SRGB, vec![0]) {
                             new_id = Some(id);
                         }
@@ -1346,11 +1763,26 @@ impl EasyModeView {
                         new_id = new_doc.first_chunk(ChunkType::SRGB).map(|c| c.id);
                     }
                 }
+                "cHRM" => {
+                    if free || new_doc.first_chunk(ChunkType::CHRM).is_none() {
+                        let pos = if free {
+                            insert_pos_free
+                        } else {
+                            insert_index_pre_plte(&new_doc)
+                        };
+                        let data = ChrmInfo::srgb_default().to_bytes();
+                        if let Ok(id) = new_doc.insert_chunk(pos, ChunkType::CHRM, data) {
+                            new_id = Some(id);
+                        }
+                    } else {
+                        set_chrm(&mut new_doc, ChrmInfo::srgb_default());
+                        new_id = new_doc.first_chunk(ChunkType::CHRM).map(|c| c.id);
+                    }
+                }
                 "bKGD" => {
-                    if free && new_doc.first_chunk(ChunkType::BKGD).is_some() {
-                        let pos = insert_index_post_plte_pre_idat(&new_doc);
+                    if free {
                         if let Ok(id) = new_doc.insert_chunk(
-                            pos,
+                            insert_pos_free,
                             ChunkType::BKGD,
                             vec![0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF],
                         ) {
@@ -1362,14 +1794,14 @@ impl EasyModeView {
                     }
                 }
                 "pHYs" => {
-                    if free && new_doc.first_chunk(ChunkType::PHYS).is_some() {
-                        let pos = insert_index_pre_plte(&new_doc);
+                    if free {
                         let ppu = (96.0_f32 / 0.0254).round() as u32;
                         let mut data = Vec::with_capacity(9);
                         data.extend_from_slice(&ppu.to_be_bytes());
                         data.extend_from_slice(&ppu.to_be_bytes());
                         data.push(1);
-                        if let Ok(id) = new_doc.insert_chunk(pos, ChunkType::PHYS, data) {
+                        if let Ok(id) = new_doc.insert_chunk(insert_pos_free, ChunkType::PHYS, data)
+                        {
                             new_id = Some(id);
                         }
                     } else {
@@ -1379,11 +1811,10 @@ impl EasyModeView {
                 }
                 "tIME" => {
                     let (y, mo, d, h, mi, s) = utc_now_ymd_hms();
-                    if free && new_doc.first_chunk(ChunkType::TIME).is_some() {
+                    if free {
                         let chunk = make_time_chunk(&mut new_doc, y, mo, d, h, mi, s);
                         let id = chunk.id;
-                        let pos = insert_index_before_iend(&new_doc);
-                        new_doc.chunks.insert(pos, chunk);
+                        new_doc.chunks.insert(insert_pos_free, chunk);
                         new_id = Some(id);
                     } else {
                         let id = set_time_chunk(&mut new_doc, y, mo, d, h, mi, s);
@@ -1439,9 +1870,8 @@ impl EasyModeView {
             let Some(tab) = store.active_tab_mut() else {
                 return;
             };
-            if tab.safety_mode != EditSafetyMode::FreeExperiment
-                && !chunk_type.is_valid_ascii_name()
-            {
+            let free = tab.safety_mode == EditSafetyMode::FreeExperiment;
+            if !free && !chunk_type.is_valid_ascii_name() {
                 let msg = tr(
                     lang,
                     "PNG 规范要求块代号全部为英文字母（开启自由实验模式可强制插入）",
@@ -1452,7 +1882,14 @@ impl EasyModeView {
                 return;
             }
             let mut new_doc = tab.doc.clone();
-            let pos = insert_index_before_iend(&new_doc);
+            let pos = if free {
+                tab.selected_chunk_id
+                    .and_then(|sel_id| new_doc.chunk_index_by_id(sel_id))
+                    .map(|i| (i + 1).min(new_doc.chunks.len()))
+                    .unwrap_or_else(|| insert_index_before_iend(&new_doc))
+            } else {
+                insert_index_before_iend(&new_doc)
+            };
             if let Ok(id) = new_doc.insert_chunk(pos, chunk_type, Vec::new()) {
                 let tag = chunk_type.display_string();
                 let label = match lang {
@@ -1827,19 +2264,27 @@ impl EasyModeView {
         &self,
         doc: &PngDocument,
         selected_chunk_id: Option<ChunkId>,
+        selected_chunk_ids: &HashSet<ChunkId>,
         muted_chunk_ids: &[ChunkId],
         safety_mode: EditSafetyMode,
-        expert_details_open: bool,
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme_copy = *theme;
         let chunk_count = doc.chunks.len();
+        let total_file_bytes = doc.total_byte_size().max(1);
         let muted_count = muted_chunk_ids.len();
         let bad_crcs = doc.chunks.iter().filter(|c| !c.crc_valid).count();
         let offsets = doc.current_chunk_offsets();
         let is_free = safety_mode == EditSafetyMode::FreeExperiment;
+        let group_runs_enabled = self
+            .group_runs_override
+            .unwrap_or(chunk_count > AUTO_GROUP_CHUNK_THRESHOLD);
+
+        let search_query = self.chunk_search_input.read(cx).value().trim().to_string();
+        let has_active_filter =
+            self.chunk_filter != ChunkFilterKind::All || !search_query.is_empty();
 
         // Section 1 header: Title + Safe Order / Free Experiment toggle pill
         let safety_pill = {
@@ -1914,6 +2359,304 @@ impl EasyModeView {
             )
             .child(safety_pill);
 
+        // Top Search Input + 1-row Category Filter Chips
+        let search_strip = {
+            let clear_hover = theme.surface_hover;
+            let clear_fg = theme.text_muted;
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .w_full()
+                        .min_w_0()
+                        .child(icon(IconName::Search, 13.0, theme.text_muted))
+                        .child(div().flex_1().min_w_0().child(self.chunk_search_input.clone()))
+                        .when(!search_query.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .id("v2-blocks-search-clear")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(22.0))
+                                    .rounded(px(6.0))
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(clear_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.chunk_search_input.update(cx, |inp, cx| inp.clear(cx));
+                                        cx.notify();
+                                    }))
+                                    .child(icon(IconName::X, 12.0, clear_fg)),
+                            )
+                        }),
+                )
+                .child({
+                    let mut chips = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .w_full();
+                    for (ix, &kind) in ChunkFilterKind::ALL.iter().enumerate() {
+                        let active = self.chunk_filter == kind;
+                        let is_bad_crc_chip = kind == ChunkFilterKind::BadCrc;
+                        let label: SharedString = if is_bad_crc_chip && bad_crcs > 0 {
+                            format!("{} ({bad_crcs})", kind.label(lang)).into()
+                        } else {
+                            kind.label(lang).into()
+                        };
+                        let (bg, fg, border, hover_bg) = if active {
+                            if is_bad_crc_chip && bad_crcs > 0 {
+                                (
+                                    theme.danger_soft,
+                                    theme.danger,
+                                    theme.danger.opacity(0.6),
+                                    theme.danger_soft,
+                                )
+                            } else {
+                                (
+                                    theme.accent_soft,
+                                    theme.accent,
+                                    theme.accent_border,
+                                    theme.accent_soft,
+                                )
+                            }
+                        } else if is_bad_crc_chip && bad_crcs > 0 {
+                            (
+                                theme.danger_soft.opacity(0.6),
+                                theme.danger,
+                                theme.danger.opacity(0.35),
+                                theme.danger_soft,
+                            )
+                        } else {
+                            (
+                                theme.subcard_bg,
+                                theme.text_secondary,
+                                theme.border_subtle,
+                                theme.surface_hover,
+                            )
+                        };
+                        chips = chips.child(
+                            div()
+                                .id(("v2-blocks-filter", ix))
+                                .flex()
+                                .items_center()
+                                .h(px(21.0))
+                                .px(px(7.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(bg)
+                                .border_1()
+                                .border_color(border)
+                                .font(if active {
+                                    ui_font_semibold()
+                                } else {
+                                    ui_font_medium()
+                                })
+                                .text_size(px(10.5))
+                                .text_color(fg)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.chunk_filter = kind;
+                                    cx.notify();
+                                }))
+                                .child(label),
+                        );
+                    }
+                    chips
+                })
+        };
+
+        // Always-Visible Chunk Management Toolbar + Smart Insert Tray
+        let tools_section = {
+            let mut bar = div().flex().flex_col().gap(px(6.0)).w_full().min_w_0();
+
+            let tools_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0))
+                .w_full()
+                .child(
+                    compact_button(
+                        "v2-exp-toggle-insert",
+                        tr(lang, "+ 插入块", "+ Insert"),
+                        ButtonVariant::SoftAccent,
+                        self.show_insert_tray,
+                        theme,
+                    )
+                    .h(px(23.0))
+                    .px(px(7.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_insert_tray = !this.show_insert_tray;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    compact_button(
+                        "v2-exp-merge-idat",
+                        tr(lang, "合并 IDAT", "Merge IDAT"),
+                        ButtonVariant::Secondary,
+                        false,
+                        theme,
+                    )
+                    .h(px(23.0))
+                    .px(px(7.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.merge_idat(cx);
+                    })),
+                )
+                .child(
+                    compact_button(
+                        "v2-exp-split-idat",
+                        tr(lang, "拆分 IDAT", "Split IDAT"),
+                        ButtonVariant::Secondary,
+                        false,
+                        theme,
+                    )
+                    .h(px(23.0))
+                    .px(px(7.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.split_idat(cx);
+                    })),
+                )
+                .child(
+                    compact_button(
+                        "v2-exp-fix-crc",
+                        tr(lang, "修复全部 CRC", "Fix All CRCs"),
+                        if bad_crcs > 0 {
+                            ButtonVariant::Danger
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        false,
+                        theme,
+                    )
+                    .h(px(23.0))
+                    .px(px(7.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.recalc_all_crcs(cx);
+                    })),
+                )
+                .child(
+                    compact_button(
+                        "v2-exp-import-chunk",
+                        tr(lang, "导入块", "Import"),
+                        ButtonVariant::Secondary,
+                        false,
+                        theme,
+                    )
+                    .h(px(23.0))
+                    .px(px(7.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.import_chunk_dialog(cx);
+                    })),
+                )
+                .child(
+                    compact_button(
+                        "v2-blocks-toggle-group-runs",
+                        tr(lang, "折叠连续块", "Group Runs"),
+                        ButtonVariant::Secondary,
+                        group_runs_enabled,
+                        theme,
+                    )
+                    .h(px(23.0))
+                    .px(px(7.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.group_runs_override = Some(!group_runs_enabled);
+                        cx.notify();
+                    })),
+                );
+
+            bar = bar.child(tools_row);
+
+            if self.show_insert_tray {
+                let mut preset_pills = div().flex().flex_wrap().gap(px(4.0)).w_full();
+                for (ix, &tag) in INSERT_CHUNK_PRESETS.iter().enumerate() {
+                    preset_pills = preset_pills.child(
+                        compact_button(
+                            ("v2-exp-insert-preset", ix),
+                            tag,
+                            ButtonVariant::Secondary,
+                            false,
+                            theme,
+                        )
+                        .h(px(23.0))
+                        .px(px(7.0))
+                        .font(mono_font())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.insert_preset_chunk(tag, cx);
+                        })),
+                    );
+                }
+
+                let pos_hint = if is_free {
+                    tr(
+                        lang,
+                        "自由模式：插入到当前选中块之后",
+                        "Free mode: inserts right after selected chunk",
+                    )
+                } else {
+                    tr(
+                        lang,
+                        "安全模式：自动插入至 PNG 规范合法槽位",
+                        "Safe mode: inserts at valid PNG spec slot",
+                    )
+                };
+
+                let tray = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.subcard_bg)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(preset_pills)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .w_full()
+                            .child(div().flex_1().min_w_0().child(self.custom_type_input.clone()))
+                            .child(
+                                compact_button(
+                                    "v2-exp-insert-custom",
+                                    tr(lang, "插入", "Add"),
+                                    ButtonVariant::Primary,
+                                    false,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.insert_custom_chunk(cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(pos_hint),
+                    );
+                bar = bar.child(tray);
+            }
+
+            bar
+        };
+
         // Optional muted chunks strip
         let muted_strip = (muted_count > 0).then(|| {
             let warn_fg = theme.warning;
@@ -1969,166 +2712,157 @@ impl EasyModeView {
                 )
         });
 
-        // Progressive Expert TweakPNG-Plus Toolbar (only when expert_details_open == true)
-        let expert_toolbar = expert_details_open.then(|| {
-            let mut bar = div().flex().flex_col().gap(px(5.0)).w_full().min_w_0();
+        // Multi-Select Batch Toolbar (appears cleanly when !selected_chunk_ids.is_empty())
+        let batch_selected_count = doc
+            .chunks
+            .iter()
+            .filter(|c| selected_chunk_ids.contains(&c.id))
+            .count();
+        let selected_idat_count = doc
+            .chunks
+            .iter()
+            .filter(|c| c.chunk_type == ChunkType::IDAT && selected_chunk_ids.contains(&c.id))
+            .count();
+        let all_selected_muted = batch_selected_count > 0
+            && doc
+                .chunks
+                .iter()
+                .filter(|c| selected_chunk_ids.contains(&c.id))
+                .all(|c| muted_chunk_ids.contains(&c.id));
 
-            let tools_row = div()
+        let batch_toolbar = (batch_selected_count > 0).then(|| {
+            div()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(4.0))
+                .flex_col()
+                .gap(px(6.0))
                 .w_full()
+                .p(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme.accent_soft)
+                .border_1()
+                .border_color(theme.accent_border)
                 .child(
-                    compact_button(
-                        "v2-exp-toggle-insert",
-                        tr(lang, "+ 插入块", "+ Insert"),
-                        ButtonVariant::SoftAccent,
-                        self.show_insert_tray,
-                        theme,
-                    )
-                    .h(px(23.0))
-                    .px(px(7.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_insert_tray = !this.show_insert_tray;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    compact_button(
-                        "v2-exp-merge-idat",
-                        tr(lang, "合并 IDAT", "Merge IDAT"),
-                        ButtonVariant::Secondary,
-                        false,
-                        theme,
-                    )
-                    .h(px(23.0))
-                    .px(px(7.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.merge_idat(cx);
-                    })),
-                )
-                .child(
-                    compact_button(
-                        "v2-exp-split-idat",
-                        tr(lang, "拆分 IDAT", "Split IDAT"),
-                        ButtonVariant::Secondary,
-                        false,
-                        theme,
-                    )
-                    .h(px(23.0))
-                    .px(px(7.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.split_idat(cx);
-                    })),
-                )
-                .child(
-                    compact_button(
-                        "v2-exp-fix-crc",
-                        tr(lang, "全修 CRC", "Fix CRCs"),
-                        if bad_crcs > 0 {
-                            ButtonVariant::Danger
-                        } else {
-                            ButtonVariant::Secondary
-                        },
-                        false,
-                        theme,
-                    )
-                    .h(px(23.0))
-                    .px(px(7.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.recalc_all_crcs(cx);
-                    })),
-                )
-                .child(
-                    compact_button(
-                        "v2-exp-import-chunk",
-                        tr(lang, "导入块", "Import"),
-                        ButtonVariant::Secondary,
-                        false,
-                        theme,
-                    )
-                    .h(px(23.0))
-                    .px(px(7.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.import_chunk_dialog(cx);
-                    })),
-                )
-                .child(
-                    compact_button(
-                        "v2-exp-export-chunk",
-                        tr(lang, "导出块", "Export"),
-                        ButtonVariant::Secondary,
-                        false,
-                        theme,
-                    )
-                    .h(px(23.0))
-                    .px(px(7.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.export_selected_chunk_dialog(cx);
-                    })),
-                );
-
-            bar = bar.child(tools_row);
-
-            if self.show_insert_tray {
-                let mut preset_pills = div().flex().flex_wrap().gap(px(4.0)).w_full();
-                for (ix, &tag) in INSERT_CHUNK_PRESETS.iter().enumerate() {
-                    preset_pills = preset_pills.child(
-                        compact_button(
-                            ("v2-exp-insert-preset", ix),
-                            tag,
-                            ButtonVariant::Secondary,
-                            false,
-                            theme,
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .w_full()
+                        .child(
+                            div()
+                                .font(ui_font_semibold())
+                                .text_xs()
+                                .text_color(theme.accent)
+                                .whitespace_nowrap()
+                                .child(match lang {
+                                    Lang::Zh => format!("已选 {batch_selected_count} 块"),
+                                    Lang::En => format!("{batch_selected_count} selected"),
+                                }),
                         )
-                        .h(px(23.0))
-                        .px(px(7.0))
-                        .font(mono_font())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.insert_preset_chunk(tag, cx);
-                        })),
-                    );
-                }
-
-                let tray = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.0))
-                    .w_full()
-                    .p(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(theme.subcard_bg)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .child(preset_pills)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .w_full()
-                            .child(div().flex_1().min_w_0().child(self.custom_type_input.clone()))
-                            .child(
+                        .child(
+                            compact_button(
+                                "v2-batch-clear",
+                                tr(lang, "取消选择", "Clear"),
+                                ButtonVariant::Ghost,
+                                false,
+                                theme,
+                            )
+                            .h(px(21.0))
+                            .px(px(6.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_chunk_selection(cx);
+                            })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .w_full()
+                        .child(
+                            compact_button(
+                                "v2-batch-mute",
+                                if all_selected_muted {
+                                    tr(lang, "批量恢复", "Unmute")
+                                } else {
+                                    tr(lang, "批量静音", "Batch Mute")
+                                },
+                                ButtonVariant::Secondary,
+                                false,
+                                theme,
+                            )
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.batch_toggle_mute(cx);
+                            })),
+                        )
+                        .child(
+                            compact_button(
+                                "v2-batch-delete",
+                                tr(lang, "批量删除", "Batch Delete"),
+                                ButtonVariant::Danger,
+                                false,
+                                theme,
+                            )
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.batch_delete_selected(cx);
+                            })),
+                        )
+                        .when(selected_idat_count >= 2, |el| {
+                            el.child(
                                 compact_button(
-                                    "v2-exp-insert-custom",
-                                    tr(lang, "插入", "Add"),
-                                    ButtonVariant::Primary,
+                                    "v2-batch-merge-idat",
+                                    tr(lang, "合并 IDAT", "Merge IDAT"),
+                                    ButtonVariant::SoftAccent,
                                     false,
                                     theme,
                                 )
+                                .h(px(22.0))
+                                .px(px(7.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.insert_custom_chunk(cx);
+                                    this.batch_merge_selected_idats(cx);
                                 })),
-                            ),
-                    );
-                bar = bar.child(tray);
-            }
-
-            bar
+                            )
+                        })
+                        .child(
+                            compact_button(
+                                "v2-batch-export",
+                                tr(lang, "导出原始块", "Export Raw"),
+                                ButtonVariant::Secondary,
+                                false,
+                                theme,
+                            )
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.batch_export_selected_chunks(cx);
+                            })),
+                        ),
+                )
         });
 
-        // Flat Chunk Stream rows with full live 3-tone mid-drag rendering
+        // Filter & Build Collapsible Display Items
+        let visible_indices: Vec<usize> = doc
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| chunk_matches_filter(c, self.chunk_filter, &search_query))
+            .map(|(i, _)| i)
+            .collect();
+
+        let display_items = build_chunk_display_items(
+            &doc.chunks,
+            &visible_indices,
+            group_runs_enabled,
+            &self.expanded_run_keys,
+        );
+
+        // Flat Chunk Stream rows with full live 3-tone mid-drag rendering + collapsible groups
         let mut chunk_rows = div()
             .id("v2-chunk-stream")
             .flex()
@@ -2148,385 +2882,589 @@ impl EasyModeView {
                 },
             ));
 
-        for (idx, chunk) in doc.chunks.iter().enumerate() {
-            let chunk_id = chunk.id;
-            let ct = chunk.chunk_type;
-            let cat = ct.category();
-            let (_, cat_fg) = theme.category_colors(cat);
-            let is_muted = muted_chunk_ids.contains(&chunk_id);
-            let is_selected = selected_chunk_id == Some(chunk_id);
-            let is_hovered = self.hovered_chunk_id == Some(chunk_id);
-            let crc_valid = chunk.crc_valid;
-            let offset = offsets.get(idx).copied().unwrap_or(8);
-            let hover_tone = self
-                .drag_hover_slot
-                .and_then(|(s, tone)| (s == idx).then_some(tone));
-
-            let row_bg = if is_selected {
-                theme.accent_soft
-            } else {
-                theme.card_bg.opacity(0.0)
-            };
-            let row_border = if let Some(tone) = hover_tone {
-                insertion_tone_color(tone, theme).opacity(0.8)
-            } else if is_selected {
-                theme.accent_border
-            } else if !crc_valid && expert_details_open {
-                theme.danger.opacity(0.45)
-            } else {
-                theme.border.opacity(0.0)
-            };
-            let row_hover_bg = if is_selected {
-                theme.accent_soft
-            } else {
-                theme.surface_hover
-            };
-
-            let tag_str = ct.display_string();
-            let plain_name = drawer_chunk_label(&ct, lang);
-            let plain_name_owned = plain_name.to_string();
-            let drag_payload = DraggedChunk {
-                chunk_id,
-                from_index: idx,
-                label: tag_str.clone(),
-                category: cat,
-            };
-
-            let mute_fg = if is_muted {
-                theme.warning
-            } else {
-                theme.text_muted
-            };
-            let mute_hover_bg = if is_muted {
-                theme.warning_soft
-            } else {
-                theme.surface_active
-            };
-            let mute_btn = div()
-                .id(("v2-block-mute", chunk_id.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(22.0))
-                .rounded(px(6.0))
-                .when(is_muted, |el| el.bg(theme.warning_soft))
-                .flex_shrink_0()
-                .cursor_pointer()
-                .hover(move |s| s.bg(mute_hover_bg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.toggle_block_mute(chunk_id, cx);
-                }))
-                .child(icon(
-                    if is_muted {
-                        IconName::EyeOff
-                    } else {
-                        IconName::Eye
-                    },
-                    13.0,
-                    mute_fg,
-                ));
-
-            let main_line = div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .w_full()
-                .min_w_0()
-                .child(icon(IconName::GripVertical, 12.0, theme.text_muted))
-                .child(
-                    div()
-                        .size(px(6.0))
-                        .rounded(px(RADIUS_PILL))
-                        .bg(cat_fg)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    div()
-                        .font(ui_font_medium())
-                        .text_size(px(12.5))
-                        .line_height(px(17.0))
-                        .text_color(theme.text_primary)
-                        .truncate()
-                        .min_w_0()
-                        .flex_1()
-                        .child(plain_name),
-                )
-                .child(
-                    div()
-                        .font(mono_font())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(10.5))
-                        .text_color(theme.text_muted)
-                        .whitespace_nowrap()
-                        .flex_shrink_0()
-                        .child(tag_str),
-                )
-                .when(!crc_valid && !expert_details_open, |el| {
-                    el.child(
-                        div()
-                            .size(px(6.0))
-                            .rounded(px(RADIUS_PILL))
-                            .bg(theme.danger)
-                            .flex_shrink_0(),
-                    )
-                })
-                .child(
-                    div()
-                        .font(mono_font())
-                        .text_size(px(11.0))
-                        .text_color(theme.text_muted)
-                        .whitespace_nowrap()
-                        .flex_shrink_0()
-                        .child(format_bytes(chunk.data.len())),
-                )
-                .child(mute_btn);
-
-            let expert_sub_line = expert_details_open.then(|| {
-                let is_critical_locked =
-                    !is_free && matches!(ct, ChunkType::IHDR | ChunkType::IEND);
-                let show_quick = (is_selected || is_hovered) && !is_critical_locked;
-                let crc_badge_bg = if crc_valid {
-                    theme.success_soft
-                } else {
-                    theme.danger_soft
-                };
-                let crc_badge_fg = if crc_valid {
-                    theme.success
-                } else {
-                    theme.danger
-                };
-                let quick_hover = theme.surface_active;
-                let danger_hover = theme.danger_soft;
-                let danger_fg = theme.danger;
-
+        if display_items.is_empty() {
+            chunk_rows = chunk_rows.child(
                 div()
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_between()
                     .gap(px(6.0))
                     .w_full()
-                    .pl(px(24.0))
-                    .pt(px(1.0))
+                    .py(px(16.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme.subcard_bg)
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .font(mono_font())
-                                    .text_size(px(10.0))
-                                    .text_color(theme.text_muted)
-                                    .child(format!("0x{offset:08X}")),
-                            )
-                            .child(
-                                div()
-                                    .id(("v2-block-crc-badge", chunk_id.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .px(px(4.5))
-                                    .py(px(0.5))
-                                    .rounded(px(4.0))
-                                    .bg(crc_badge_bg)
-                                    .font(mono_font())
-                                    .text_size(px(10.0))
-                                    .text_color(crc_badge_fg)
-                                    .when(!crc_valid, |el| {
-                                        el.cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.fix_single_crc(chunk_id, cx);
-                                            }))
-                                    })
-                                    .child(icon(
-                                        if crc_valid {
-                                            IconName::Check
-                                        } else {
-                                            IconName::X
-                                        },
-                                        10.0,
-                                        crc_badge_fg,
-                                    ))
-                                    .child(if crc_valid {
-                                        "CRC"
-                                    } else {
-                                        tr(lang, "CRC异常", "Bad CRC")
-                                    }),
-                            ),
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(tr(
+                                lang,
+                                "没有匹配当前筛选条件的数据块",
+                                "No chunks match the current filter",
+                            )),
                     )
-                    .when(show_quick, |el| {
+                    .when(has_active_filter, |el| {
                         el.child(
+                            compact_button(
+                                "v2-blocks-reset-filter",
+                                tr(lang, "重置筛选", "Reset Filters"),
+                                ButtonVariant::Secondary,
+                                false,
+                                theme,
+                            )
+                            .h(px(23.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chunk_filter = ChunkFilterKind::All;
+                                this.chunk_search_input.update(cx, |inp, cx| inp.clear(cx));
+                                cx.notify();
+                            })),
+                        )
+                    }),
+            );
+        }
+
+        let item_count = display_items.len();
+        for (disp_ix, item) in display_items.into_iter().enumerate() {
+            match item {
+                ChunkDisplayItem::GroupHeader {
+                    kind,
+                    first_chunk_id,
+                    indices,
+                    total_data_bytes,
+                    total_disk_bytes,
+                    frame_count,
+                    bad_crc_count,
+                    expanded,
+                } => {
+                    let run_count = indices.len();
+                    let group_chunk_ids: Vec<ChunkId> = indices
+                        .iter()
+                        .filter_map(|&i| doc.chunks.get(i).map(|c| c.id))
+                        .collect();
+                    let all_checked = !group_chunk_ids.is_empty()
+                        && group_chunk_ids
+                            .iter()
+                            .all(|id| selected_chunk_ids.contains(id));
+                    let any_checked = group_chunk_ids
+                        .iter()
+                        .any(|id| selected_chunk_ids.contains(id));
+
+                    let (cat_bg, cat_fg) = match kind {
+                        ChunkRunKind::Idat => theme.category_colors(ChunkCategory::Critical),
+                        ChunkRunKind::ApngFrames => theme.category_colors(ChunkCategory::Animation),
+                    };
+                    let tag_label = match kind {
+                        ChunkRunKind::Idat => "IDAT",
+                        ChunkRunKind::ApngFrames => "APNG",
+                    };
+                    let summary_text = match (kind, lang) {
+                        (ChunkRunKind::Idat, Lang::Zh) => format!("连续像素块 ×{run_count}"),
+                        (ChunkRunKind::Idat, Lang::En) => format!("Pixel Run ×{run_count}"),
+                        (ChunkRunKind::ApngFrames, Lang::Zh) => {
+                            format!("动画帧流 · {frame_count} 帧 ({run_count} 块)")
+                        }
+                        (ChunkRunKind::ApngFrames, Lang::En) => {
+                            format!("Frames · {frame_count}f ({run_count} ch)")
+                        }
+                    };
+                    let group_size_label = format_bytes(total_data_bytes);
+
+                    let bar_ratio = (total_disk_bytes as f32 / total_file_bytes as f32)
+                        .clamp(0.03, 1.0);
+                    let group_hover_bg = theme.surface_hover;
+                    let check_bg = if all_checked {
+                        theme.accent
+                    } else if any_checked {
+                        theme.accent_soft
+                    } else {
+                        theme.card_bg.opacity(0.0)
+                    };
+                    let check_border = if all_checked || any_checked {
+                        theme.accent
+                    } else {
+                        theme.border_strong
+                    };
+
+                    let group_row = div()
+                        .id(("v2-chunk-group", first_chunk_id.0))
+                        .relative()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(6.0))
+                        .py(px(6.0))
+                        .mb(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(theme.subcard_bg)
+                        .border_1()
+                        .border_color(if bad_crc_count > 0 {
+                            theme.danger.opacity(0.45)
+                        } else if expanded {
+                            theme.accent_border
+                        } else {
+                            theme.border
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(group_hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.expanded_run_keys.remove(&first_chunk_id) {
+                                this.expanded_run_keys.insert(first_chunk_id);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
                             div()
+                                .id(("v2-group-check", first_chunk_id.0))
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .justify_center()
+                                .size(px(14.0))
+                                .rounded(px(4.0))
+                                .bg(check_bg)
+                                .border_1()
+                                .border_color(check_border)
                                 .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .id(("v2-block-dup", chunk_id.0))
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .text_size(px(10.5))
-                                        .font(ui_font_medium())
-                                        .text_color(theme.text_secondary)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(quick_hover))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.duplicate_chunk(chunk_id, cx);
-                                        }))
-                                        .child(tr(lang, "复制", "Dup")),
-                                )
-                                .child(
-                                    div()
-                                        .id(("v2-block-del", chunk_id.0))
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .text_size(px(10.5))
-                                        .font(ui_font_medium())
-                                        .text_color(danger_fg)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(danger_hover))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.remove_chunk_with_safety(chunk_id, cx);
-                                        }))
-                                        .child(tr(lang, "删", "Del")),
-                                ),
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_group_multi_select(group_chunk_ids.clone(), cx);
+                                }))
+                                .when(all_checked, |el| {
+                                    el.child(icon(IconName::Check, 10.0, theme.text_on_accent))
+                                })
+                                .when(!all_checked && any_checked, |el| {
+                                    el.child(
+                                        div()
+                                            .size(px(6.0))
+                                            .rounded(px(2.0))
+                                            .bg(theme.accent),
+                                    )
+                                }),
                         )
-                    })
-            });
+                        .child(icon(
+                            if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            },
+                            12.0,
+                            theme.text_muted,
+                        ))
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(cat_bg)
+                                .font(mono_font())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(9.5))
+                                .text_color(cat_fg)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(tag_label),
+                        )
+                        .child(
+                            div()
+                                .font(ui_font_medium())
+                                .text_size(px(11.0))
+                                .text_color(theme.text_primary)
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(summary_text),
+                        )
+                        .child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(group_size_label),
+                        )
+                        .when(bad_crc_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .size(px(6.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(theme.danger)
+                                    .flex_shrink_0(),
+                            )
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.0))
+                                .bg(theme.border_subtle.opacity(0.35))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(bar_ratio))
+                                        .bg(cat_fg.opacity(0.7)),
+                                ),
+                        );
 
-            let block_row = div()
-                .id(("v2-block-row", chunk_id.0))
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .py(px(if expert_details_open { 3.5 } else { 6.0 }))
-                .px(px(8.0))
-                .rounded(px(8.0))
-                .bg(row_bg)
-                .border_1()
-                .border_color(row_border)
-                .when(is_muted, |el| el.opacity(0.55))
-                .cursor_grab()
-                .hover(move |s| s.bg(row_hover_bg))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        if this.hovered_chunk_id != Some(chunk_id) {
-                            this.hovered_chunk_id = Some(chunk_id);
-                            if this.store.read(cx).prefs.expert_details_open {
-                                cx.notify();
-                            }
-                        }
-                    } else if this.hovered_chunk_id == Some(chunk_id) {
-                        this.hovered_chunk_id = None;
-                        if this.store.read(cx).prefs.expert_details_open {
-                            cx.notify();
-                        }
-                    }
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |store, cx| {
-                        if let Some(tab) = store.active_tab_mut() {
-                            if tab.selected_chunk_id != Some(chunk_id) {
-                                tab.selected_chunk_id = Some(chunk_id);
-                                cx.notify();
-                            }
-                        }
-                    });
-                }))
-                .on_drag(drag_payload, move |d, _, _, cx| {
-                    cx.new(|_| BlockDragGhost {
-                        label: d.label.clone(),
-                        plain_name: plain_name_owned.clone(),
-                        from_index: d.from_index,
-                        category: d.category,
-                        lang,
-                        theme: theme_copy,
-                    })
-                })
-                .child(main_line)
-                .when_some(expert_sub_line, |el, sub| el.child(sub));
+                    chunk_rows = chunk_rows.child(group_row);
+                }
+                ChunkDisplayItem::Single {
+                    chunk_index: idx,
+                    in_expanded_group,
+                } => {
+                    let Some(chunk) = doc.chunks.get(idx) else {
+                        continue;
+                    };
+                    let chunk_id = chunk.id;
+                    let ct = chunk.chunk_type;
+                    let cat = ct.category();
+                    let (cat_bg, cat_fg) = theme.category_colors(cat);
+                    let is_muted = muted_chunk_ids.contains(&chunk_id);
+                    let is_selected = selected_chunk_id == Some(chunk_id);
+                    let is_checked = selected_chunk_ids.contains(&chunk_id);
+                    let crc_valid = chunk.crc_valid;
+                    let hover_tone = self
+                        .drag_hover_slot
+                        .and_then(|(s, tone)| (s == idx).then_some(tone));
 
-            // Verified #78 outer row_wrapper hit-testing + viewport scroll gating + 3-tone guides
-            let row_wrapper = div()
-                .id(("v2-block-slot", chunk_id.0))
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .when(idx + 1 < chunk_count, |el| {
-                    el.pb(px(if expert_details_open { 1.0 } else { 2.0 }))
-                })
-                .on_drag_move(cx.listener(
-                    move |this, ev: &DragMoveEvent<DraggedChunk>, _window, cx| {
-                        let inside = this.is_pointer_in_scroll_viewport(ev.event.position)
-                            && ev.bounds.contains(&ev.event.position);
-                        let slot_key = DRAWER_CHUNK_SLOT_BASE + idx as u64;
+                    let row_bg = if is_selected {
+                        theme.accent_soft
+                    } else if is_checked {
+                        theme.accent_soft.opacity(0.45)
+                    } else {
+                        theme.card_bg.opacity(0.0)
+                    };
+                    let row_border = if let Some(tone) = hover_tone {
+                        insertion_tone_color(tone, theme).opacity(0.85)
+                    } else if is_selected {
+                        theme.accent_border
+                    } else if !crc_valid {
+                        theme.danger.opacity(0.55)
+                    } else {
+                        theme.border.opacity(0.0)
+                    };
+                    let row_hover_bg = if is_selected {
+                        theme.accent_soft
+                    } else {
+                        theme.surface_hover
+                    };
 
-                        if inside {
-                            let dragged = ev.drag(cx).clone();
-                            this.handle_block_track_chunk_hover(&dragged, idx, slot_key, cx);
-                        } else if this.drag_hover_slot.is_some_and(|(s, _)| s == idx) {
-                            this.drag_hover_slot = None;
-                            this.clear_drag_simulation_if_slot(slot_key, cx);
-                            cx.notify();
-                        }
-                    },
-                ))
-                .on_drop(cx.listener(
-                    move |this, dragged: &DraggedChunk, _window, cx| {
-                        cx.stop_propagation();
-                        this.handle_block_track_chunk_drop(dragged, idx, cx);
-                    },
-                ))
-                .on_drag_move(cx.listener(
-                    move |this, ev: &DragMoveEvent<DraggedPresetBlock>, _window, cx| {
-                        let inside = this.is_pointer_in_scroll_viewport(ev.event.position)
-                            && ev.bounds.contains(&ev.event.position);
-                        let slot_key = DRAWER_PRESET_SLOT_BASE + idx as u64;
+                    let tag_str = ct.display_string();
+                    let plain_name = drawer_chunk_label(&ct, lang);
+                    let plain_name_owned = plain_name.to_string();
+                    let drag_payload = DraggedChunk {
+                        chunk_id,
+                        from_index: idx,
+                        label: tag_str.clone(),
+                        category: cat,
+                    };
 
-                        if inside {
-                            let dragged = *ev.drag(cx);
-                            this.handle_block_track_preset_hover(dragged, idx, slot_key, cx);
-                        } else if this.drag_hover_slot.is_some_and(|(s, _)| s == idx) {
-                            this.drag_hover_slot = None;
-                            this.clear_drag_simulation_if_slot(slot_key, cx);
-                            cx.notify();
-                        }
-                    },
-                ))
-                .on_drop(cx.listener(
-                    move |this, dragged: &DraggedPresetBlock, _window, cx| {
-                        cx.stop_propagation();
-                        this.handle_block_track_preset_drop(*dragged, Some(idx), cx);
-                    },
-                ))
-                .when_some(hover_tone, |el, tone| {
-                    el.child(insertion_guide_bar(tone, theme))
-                })
-                .child(block_row);
+                    let check_bg = if is_checked {
+                        theme.accent
+                    } else {
+                        theme.card_bg.opacity(0.0)
+                    };
+                    let check_border = if is_checked {
+                        theme.accent
+                    } else {
+                        theme.border_strong
+                    };
+                    let checkbox_btn = div()
+                        .id(("v2-block-check", chunk_id.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(14.0))
+                        .rounded(px(4.0))
+                        .bg(check_bg)
+                        .border_1()
+                        .border_color(check_border)
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_chunk_multi_select(chunk_id, cx);
+                        }))
+                        .when(is_checked, |el| {
+                            el.child(icon(IconName::Check, 10.0, theme.text_on_accent))
+                        });
 
-            chunk_rows = chunk_rows.child(row_wrapper);
+                    let mute_fg = if is_muted {
+                        theme.warning
+                    } else {
+                        theme.text_muted
+                    };
+                    let mute_hover_bg = if is_muted {
+                        theme.warning_soft
+                    } else {
+                        theme.surface_active
+                    };
+                    let mute_btn = div()
+                        .id(("v2-block-mute", chunk_id.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.0))
+                        .rounded(px(5.0))
+                        .when(is_muted, |el| el.bg(theme.warning_soft))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(mute_hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_block_mute(chunk_id, cx);
+                        }))
+                        .child(icon(
+                            if is_muted {
+                                IconName::EyeOff
+                            } else {
+                                IconName::Eye
+                            },
+                            12.0,
+                            mute_fg,
+                        ));
+
+                    let edit_fg = if is_selected {
+                        theme.accent
+                    } else {
+                        theme.text_secondary
+                    };
+                    let edit_hover_bg = theme.accent_soft;
+                    let edit_btn = div()
+                        .id(("v2-block-edit-modal", chunk_id.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.0))
+                        .rounded(px(5.0))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(edit_hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_chunk_modal(chunk_id, ChunkEditorModalTab::Structured, cx);
+                        }))
+                        .child(icon(IconName::Edit3, 12.0, edit_fg));
+
+                    let crc_dot_color = if crc_valid {
+                        theme.success
+                    } else {
+                        theme.danger
+                    };
+                    let crc_dot = div()
+                        .id(("v2-block-crc-dot", chunk_id.0))
+                        .size(px(6.5))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(crc_dot_color)
+                        .flex_shrink_0()
+                        .when(!crc_valid, |el| {
+                            el.cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.fix_single_crc(chunk_id, cx);
+                                }))
+                        });
+
+                    let size_ratio = (chunk.total_disk_len() as f32 / total_file_bytes as f32)
+                        .clamp(0.0, 1.0);
+                    let bar_ratio = size_ratio.max(if chunk.data.is_empty() { 0.015 } else { 0.025 });
+
+                    let main_line = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .w_full()
+                        .min_w_0()
+                        .child(checkbox_btn)
+                        .child(icon(IconName::GripVertical, 11.0, theme.text_muted))
+                        .child(
+                            div()
+                                .size(px(5.5))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(cat_fg)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .px(px(4.5))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(cat_bg)
+                                .font(mono_font())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(10.0))
+                                .text_color(cat_fg)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(tag_str),
+                        )
+                        .child(
+                            div()
+                                .font(ui_font_medium())
+                                .text_size(px(11.5))
+                                .line_height(px(16.0))
+                                .text_color(theme.text_primary)
+                                .truncate()
+                                .min_w_0()
+                                .flex_1()
+                                .child(plain_name),
+                        )
+                        .child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(format_bytes(chunk.data.len())),
+                        )
+                        .child(crc_dot)
+                        .child(mute_btn)
+                        .child(edit_btn);
+
+                    let block_row = div()
+                        .id(("v2-block-row", chunk_id.0))
+                        .relative()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .pt(px(5.0))
+                        .pb(px(6.5))
+                        .px(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(row_bg)
+                        .border_1()
+                        .border_color(row_border)
+                        .when(is_muted, |el| el.opacity(0.55))
+                        .cursor_grab()
+                        .hover(move |s| s.bg(row_hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.update(cx, |store, cx| {
+                                if let Some(tab) = store.active_tab_mut() {
+                                    if tab.selected_chunk_id != Some(chunk_id) {
+                                        tab.selected_chunk_id = Some(chunk_id);
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }))
+                        .on_drag(drag_payload, move |d, _, _, cx| {
+                            cx.new(|_| BlockDragGhost {
+                                label: d.label.clone(),
+                                plain_name: plain_name_owned.clone(),
+                                from_index: d.from_index,
+                                category: d.category,
+                                lang,
+                                theme: theme_copy,
+                            })
+                        })
+                        .child(main_line)
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.0))
+                                .bg(theme.border_subtle.opacity(0.3))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(bar_ratio))
+                                        .bg(cat_fg.opacity(if is_selected { 0.85 } else { 0.5 })),
+                                ),
+                        );
+
+                    // Verified outer row_wrapper hit-testing + viewport scroll gating + 3-tone guides
+                    let row_wrapper = div()
+                        .id(("v2-block-slot", chunk_id.0))
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .when(in_expanded_group, |el| el.pl(px(10.0)))
+                        .when(disp_ix + 1 < item_count, |el| el.pb(px(2.0)))
+                        .on_drag_move(cx.listener(
+                            move |this, ev: &DragMoveEvent<DraggedChunk>, _window, cx| {
+                                let inside = this.is_pointer_in_scroll_viewport(ev.event.position)
+                                    && ev.bounds.contains(&ev.event.position);
+                                let slot_key = DRAWER_CHUNK_SLOT_BASE + idx as u64;
+
+                                if inside {
+                                    let dragged = ev.drag(cx).clone();
+                                    this.handle_block_track_chunk_hover(
+                                        &dragged, idx, slot_key, cx,
+                                    );
+                                } else if this.drag_hover_slot.is_some_and(|(s, _)| s == idx) {
+                                    this.drag_hover_slot = None;
+                                    this.clear_drag_simulation_if_slot(slot_key, cx);
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .on_drop(cx.listener(
+                            move |this, dragged: &DraggedChunk, _window, cx| {
+                                cx.stop_propagation();
+                                this.handle_block_track_chunk_drop(dragged, idx, cx);
+                            },
+                        ))
+                        .on_drag_move(cx.listener(
+                            move |this, ev: &DragMoveEvent<DraggedPresetBlock>, _window, cx| {
+                                let inside = this.is_pointer_in_scroll_viewport(ev.event.position)
+                                    && ev.bounds.contains(&ev.event.position);
+                                let slot_key = DRAWER_PRESET_SLOT_BASE + idx as u64;
+
+                                if inside {
+                                    let dragged = *ev.drag(cx);
+                                    this.handle_block_track_preset_hover(
+                                        dragged, idx, slot_key, cx,
+                                    );
+                                } else if this.drag_hover_slot.is_some_and(|(s, _)| s == idx) {
+                                    this.drag_hover_slot = None;
+                                    this.clear_drag_simulation_if_slot(slot_key, cx);
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .on_drop(cx.listener(
+                            move |this, dragged: &DraggedPresetBlock, _window, cx| {
+                                cx.stop_propagation();
+                                this.handle_block_track_preset_drop(*dragged, Some(idx), cx);
+                            },
+                        ))
+                        .when_some(hover_tone, |el, tone| {
+                            el.child(insertion_guide_bar(tone, theme))
+                        })
+                        .child(block_row);
+
+                    chunk_rows = chunk_rows.child(row_wrapper);
+                }
+            }
         }
 
         // Bottom Dashed Trash Dropzone with live mid-drag deletion preview
@@ -2546,7 +3484,7 @@ impl EasyModeView {
             .gap(px(6.0))
             .w_full()
             .min_w_0()
-            .h(px(if expert_details_open { 28.0 } else { 32.0 }))
+            .h(px(30.0))
             .px(px(10.0))
             .rounded(px(8.0))
             .bg(if trash_active {
@@ -2606,12 +3544,205 @@ impl EasyModeView {
             );
 
         let sec1 = drawer_section(theme)
-            .when(expert_details_open, |el| el.py(px(10.0)).gap(px(7.0)))
+            .py(px(11.0))
+            .gap(px(8.0))
             .child(section1_header)
+            .child(search_strip)
+            .child(tools_section)
             .when_some(muted_strip, |el, s| el.child(s))
-            .when_some(expert_toolbar, |el, bar| el.child(bar))
+            .when_some(batch_toolbar, |el, bar| el.child(bar))
             .child(chunk_rows)
             .child(trash_dropzone);
+
+        // Selected Chunk Quick Actions + Direct Dedicated Chunk Editor Modal Launch
+        let sec_selected = {
+            let sel_entry = selected_chunk_id
+                .and_then(|id| doc.chunks.iter().enumerate().find(|(_, c)| c.id == id))
+                .or_else(|| doc.chunks.first().map(|c| (0, c)));
+
+            sel_entry.map(|(sel_idx, chunk)| {
+                let chunk_id = chunk.id;
+                let offset = offsets.get(sel_idx).copied().unwrap_or(8);
+                let stored_crc = chunk.crc;
+                let expected_crc = compute_crc(&chunk.chunk_type.0, &chunk.data);
+                let crc_ok = chunk.crc_valid && stored_crc == expected_crc;
+
+                drawer_section(theme)
+                    .py(px(11.0))
+                    .gap(px(8.0))
+                    .child(drawer_section_header(
+                        tr(lang, "选中块操作", "Selected Chunk"),
+                        Some(format!("#{sel_idx} {}", chunk.chunk_type.display_string()).into()),
+                        theme,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .w_full()
+                            .child(
+                                div()
+                                    .font(mono_font())
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_secondary)
+                                    .child(format!(
+                                        "0x{offset:08X} · {}",
+                                        format_bytes(chunk.data.len())
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("v2-sel-crc-badge")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(if crc_ok {
+                                        theme.success_soft
+                                    } else {
+                                        theme.danger_soft
+                                    })
+                                    .font(mono_font())
+                                    .text_size(px(10.0))
+                                    .text_color(if crc_ok {
+                                        theme.success
+                                    } else {
+                                        theme.danger
+                                    })
+                                    .when(!crc_ok, |el| {
+                                        el.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.fix_single_crc(chunk_id, cx);
+                                            },
+                                        ))
+                                    })
+                                    .child(icon(
+                                        if crc_ok {
+                                            IconName::Check
+                                        } else {
+                                            IconName::X
+                                        },
+                                        10.0,
+                                        if crc_ok {
+                                            theme.success
+                                        } else {
+                                            theme.danger
+                                        },
+                                    ))
+                                    .child(format!("CRC 0x{stored_crc:08X}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .w_full()
+                            .child(
+                                rounded_button_with_icon(
+                                    "v2-open-chunk-modal-structured",
+                                    IconName::Edit3,
+                                    tr(lang, "独立编辑窗", "Chunk Editor"),
+                                    ButtonVariant::Primary,
+                                    false,
+                                    theme,
+                                )
+                                .flex_1()
+                                .h(px(30.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_chunk_modal(
+                                        chunk_id,
+                                        ChunkEditorModalTab::Structured,
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .child(
+                                rounded_button_with_icon(
+                                    "v2-open-chunk-modal-hex",
+                                    IconName::Code,
+                                    "Hex",
+                                    ButtonVariant::Secondary,
+                                    false,
+                                    theme,
+                                )
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_chunk_modal(chunk_id, ChunkEditorModalTab::Hex, cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.0))
+                            .w_full()
+                            .child(
+                                compact_button(
+                                    "v2-sel-dup",
+                                    tr(lang, "复制", "Dup"),
+                                    ButtonVariant::Secondary,
+                                    false,
+                                    theme,
+                                )
+                                .h(px(23.0))
+                                .px(px(7.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.duplicate_chunk(chunk_id, cx);
+                                })),
+                            )
+                            .child(
+                                compact_button(
+                                    "v2-sel-export",
+                                    tr(lang, "导出块", "Export"),
+                                    ButtonVariant::Secondary,
+                                    false,
+                                    theme,
+                                )
+                                .h(px(23.0))
+                                .px(px(7.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_selected_chunk_dialog(cx);
+                                })),
+                            )
+                            .child(
+                                compact_button(
+                                    "v2-sel-recalc-crc",
+                                    tr(lang, "重算 CRC", "Recalc CRC"),
+                                    ButtonVariant::Secondary,
+                                    false,
+                                    theme,
+                                )
+                                .h(px(23.0))
+                                .px(px(7.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.fix_single_crc(chunk_id, cx);
+                                })),
+                            )
+                            .child(
+                                compact_button(
+                                    "v2-sel-corrupt-crc",
+                                    tr(lang, "破坏 CRC", "Corrupt CRC"),
+                                    ButtonVariant::Danger,
+                                    false,
+                                    theme,
+                                )
+                                .h(px(23.0))
+                                .px(px(7.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.corrupt_single_crc(chunk_id, cx);
+                                })),
+                            ),
+                    )
+            })
+        };
 
         // Section 2: 2-Column Preset Effect Blocks Grid (7 chips)
         let presets = list_preset_blocks();
@@ -2777,193 +3908,13 @@ impl EasyModeView {
             ))
             .child(preset_rows);
 
-        // Progressive Expert Details only: Selected Chunk Byte & Hex Peek (placed ABOVE Preset Chips so it's immediately visible above the fold)
-        let sec_hex = expert_details_open.then(|| {
-            let sel_entry = selected_chunk_id
-                .and_then(|id| {
-                    doc.chunks
-                        .iter()
-                        .enumerate()
-                        .find(|(_, c)| c.id == id)
-                })
-                .or_else(|| doc.chunks.first().map(|c| (0, c)));
-
-            let mut sec = drawer_section(theme).py(px(10.0)).gap(px(7.0));
-            let Some((sel_idx, chunk)) = sel_entry else {
-                return sec;
-            };
-
-            let chunk_id = chunk.id;
-            let offset = offsets.get(sel_idx).copied().unwrap_or(8);
-            let stored_crc = chunk.crc;
-            let expected_crc = compute_crc(&chunk.chunk_type.0, &chunk.data);
-            let crc_ok = chunk.crc_valid && stored_crc == expected_crc;
-
-            let hex_lines = build_chunk_hex_peek_lines(chunk);
-            let wire_len = chunk.total_disk_len();
-
-            sec = sec
-                .child(drawer_section_header(
-                    tr(lang, "选中块字节与 Hex 速览", "Selected Chunk Byte & Hex"),
-                    Some(format!("#{sel_idx} {}", chunk.chunk_type.display_string()).into()),
-                    theme,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .w_full()
-                        .child(
-                            div()
-                                .font(mono_font())
-                                .text_size(px(10.5))
-                                .text_color(theme.text_secondary)
-                                .child(format!(
-                                    "0x{offset:08X} · {}",
-                                    format_bytes(chunk.data.len())
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .px(px(6.0))
-                                .py(px(1.5))
-                                .rounded(px(5.0))
-                                .bg(if crc_ok {
-                                    theme.success_soft
-                                } else {
-                                    theme.danger_soft
-                                })
-                                .font(mono_font())
-                                .text_size(px(10.0))
-                                .text_color(if crc_ok {
-                                    theme.success
-                                } else {
-                                    theme.danger
-                                })
-                                .child(format!("CRC 0x{stored_crc:08X}")),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .w_full()
-                        .child(
-                            compact_button(
-                                "v2-hex-recalc-crc",
-                                tr(lang, "重算 CRC", "Recalc CRC"),
-                                ButtonVariant::Secondary,
-                                false,
-                                theme,
-                            )
-                            .flex_1()
-                            .h(px(26.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.fix_single_crc(chunk_id, cx);
-                            })),
-                        )
-                        .child(
-                            compact_button(
-                                "v2-hex-corrupt-crc",
-                                tr(lang, "破坏 CRC (测试)", "Corrupt CRC"),
-                                ButtonVariant::Danger,
-                                false,
-                                theme,
-                            )
-                            .flex_1()
-                            .h(px(26.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.corrupt_single_crc(chunk_id, cx);
-                            })),
-                        ),
-                )
-                .child({
-                    let mut hex_box = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .w_full()
-                        .p(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(theme.subcard_bg)
-                        .border_1()
-                        .border_color(theme.border_subtle);
-
-                    for line in hex_lines {
-                        hex_box = hex_box.child(
-                            div()
-                                .font(mono_font())
-                                .text_size(px(10.0))
-                                .line_height(px(14.5))
-                                .text_color(theme.text_secondary)
-                                .whitespace_nowrap()
-                                .child(line),
-                        );
-                    }
-
-                    if wire_len > HEX_PEEK_MAX_BYTES {
-                        hex_box = hex_box.child(
-                            div()
-                                .pt(px(3.0))
-                                .font(mono_font())
-                                .text_size(px(9.5))
-                                .text_color(theme.text_muted)
-                                .child(match lang {
-                                    Lang::Zh => format!(
-                                        "仅预览前 {HEX_PEEK_MAX_BYTES} B · 完整帧共 {}",
-                                        format_bytes(wire_len)
-                                    ),
-                                    Lang::En => format!(
-                                        "First {HEX_PEEK_MAX_BYTES} B of {} frame",
-                                        format_bytes(wire_len)
-                                    ),
-                                }),
-                        );
-                    }
-
-                    hex_box
-                })
-                .child(
-                    compact_button(
-                        "v2-open-full-forensics-editor",
-                        tr(
-                            lang,
-                            "在深层取证中打开完整编辑器 →",
-                            "Open Full Editor in Forensics →",
-                        ),
-                        ButtonVariant::SoftAccent,
-                        false,
-                        theme,
-                    )
-                    .w_full()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.store.update(cx, |store, cx| {
-                            if let Some(tab) = store.active_tab_mut() {
-                                tab.clear_hover_preview();
-                            }
-                            store.prefs.expert_inspector_tab = ExpertInspectorTab::Hex;
-                            store.open_rail_tab(ToolRailTab::Forensics);
-                            cx.notify();
-                        });
-                    })),
-                );
-
-            sec
-        });
-
         div()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
             .child(sec1)
-            .when_some(sec_hex, |el, s| el.child(s))
+            .when_some(sec_selected, |el, s| el.child(s))
             .child(sec_presets)
     }
 
@@ -3006,8 +3957,11 @@ impl EasyModeView {
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let has_plte = doc.first_chunk(ChunkType::PLTE).is_some();
-        let entries = if has_plte {
+        let plte_chunk_id = doc.first_chunk(ChunkType::PLTE).map(|c| c.id);
+        let trns_chunk_id = doc.first_chunk(ChunkType::TRNS).map(|c| c.id);
+        let bit_depth = resolve_bit_depth(doc, decoded);
+        let bit_depth_label = format!("{bit_depth}-bit");
+        let entries = if plte_chunk_id.is_some() {
             read_palette(doc, decoded.and_then(|d| d.palette_indices.as_deref()))
         } else {
             Vec::new()
@@ -3021,11 +3975,12 @@ impl EasyModeView {
                         .map(|h| color_type_label(h.color_type, lang))
                 })
                 .unwrap_or_else(|| tr(lang, "真彩色", "TrueColor"));
+            let meta = format!("{color_desc} · {bit_depth_label}");
 
-            return drawer_section(theme)
+            let mut sec = drawer_section(theme)
                 .child(drawer_section_header(
                     tr(lang, "索引调色板", "Indexed Palette"),
-                    Some(color_desc.into()),
+                    Some(meta.into()),
                     theme,
                 ))
                 .child(
@@ -3039,6 +3994,25 @@ impl EasyModeView {
                             "Current image is TrueColor or Grayscale and has no PLTE palette.",
                         )),
                 );
+
+            if let Some(trns_id) = trns_chunk_id {
+                sec = sec.child(
+                    rounded_button_with_icon(
+                        "v2-palette-open-trns-modal",
+                        IconName::Maximize2,
+                        tr(lang, "独立 tRNS 编辑窗", "Open tRNS Editor"),
+                        ButtonVariant::SoftAccent,
+                        false,
+                        theme,
+                    )
+                    .h(px(27.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_chunk_modal(trns_id, ChunkEditorModalTab::Structured, cx);
+                    })),
+                );
+            }
+
+            return sec;
         }
 
         let is_indexed_png = decoded
@@ -3046,7 +4020,7 @@ impl EasyModeView {
             .unwrap_or(true);
         let total_pixels: usize = entries.iter().map(|e| e.pixel_count).sum();
 
-        // Header with swap mode toggle: 趣味换色 / 保持画面重排
+        // Header with bit-depth badge, swap mode toggle & Dedicated Palette Editor Modal button
         let mode_pill = is_indexed_png.then(|| {
             let active = self.palette_remap_pixels;
             let (bg, fg, border, hover_bg) = if active {
@@ -3092,22 +4066,74 @@ impl EasyModeView {
                 })
         });
 
+        let popout_target_id = plte_chunk_id.or(trns_chunk_id);
+        let popout_btn = popout_target_id.map(|cid| {
+            let hover_bg = theme.accent_soft;
+            let fg = theme.accent;
+            div()
+                .id("v2-palette-open-modal")
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .h(px(23.0))
+                .px(px(8.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(theme.accent_soft.opacity(0.75))
+                .border_1()
+                .border_color(theme.accent_border)
+                .font(ui_font_medium())
+                .text_size(px(10.5))
+                .text_color(fg)
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_chunk_modal(cid, ChunkEditorModalTab::Structured, cx);
+                }))
+                .child(icon(IconName::Maximize2, 11.0, fg))
+                .child(tr(lang, "独立调色板编辑窗", "Palette Window"))
+        });
+
         let header = div()
             .flex()
-            .items_center()
-            .justify_between()
+            .flex_col()
             .gap(px(6.0))
             .w_full()
             .min_w_0()
             .child(
                 div()
-                    .font(ui_font_medium())
-                    .text_size(px(12.0))
-                    .text_color(theme.text_secondary)
-                    .truncate()
-                    .child(tr(lang, "索引调色板", "Indexed Palette")),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font(ui_font_medium())
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .truncate()
+                                    .child(tr(lang, "索引调色板", "Indexed Palette")),
+                            )
+                            .child(
+                                pill_badge(bit_depth_label, theme.slate_badge_bg, theme.slate_badge_fg)
+                                    .px(px(6.0))
+                                    .py(px(1.0)),
+                            ),
+                    )
+                    .when_some(mode_pill, |el, pill| el.child(pill)),
             )
-            .when_some(mode_pill, |el, pill| el.child(pill));
+            .when_some(popout_btn, |el, btn| {
+                el.child(div().flex().items_center().justify_end().w_full().child(btn))
+            });
 
         // 8-column rounded swatch grid (28px height, crisp dark-mode contrast)
         let visible_limit = if self.palette_show_all {
@@ -3970,6 +4996,7 @@ impl EasyModeView {
         cx: &mut Context<Self>,
     ) -> Div {
         let has_bkgd = doc.first_chunk(ChunkType::BKGD).is_some();
+        let trns_chunk_id = doc.first_chunk(ChunkType::TRNS).map(|c| c.id);
         let bkgd_rgb = decoded.and_then(|d| d.bkgd_rgb);
 
         let header = div()
@@ -3978,43 +5005,87 @@ impl EasyModeView {
             .justify_between()
             .gap(px(6.0))
             .w_full()
+            .min_w_0()
             .child(
                 div()
                     .font(ui_font_medium())
                     .text_size(px(12.0))
                     .text_color(theme.text_secondary)
+                    .truncate()
+                    .min_w_0()
+                    .flex_1()
                     .child(tr(
                         lang,
                         "背景衬底 (bKGD) 与透明 (tRNS)",
                         "Matte (bKGD) & Alpha (tRNS)",
                     )),
             )
-            .when(has_bkgd, |el| {
-                el.child(
-                    compact_button(
-                        "v2-bkgd-toggle-preview",
-                        if preview_opts.apply_bkgd {
-                            tr(lang, "衬底: 开", "Matte: On")
-                        } else {
-                            tr(lang, "衬底: 关", "Matte: Off")
-                        },
-                        ButtonVariant::Secondary,
-                        preview_opts.apply_bkgd,
-                        theme,
-                    )
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.store.update(cx, |store, cx| {
-                            if let Some(tab) = store.active_tab_mut() {
-                                tab.preview_options.apply_bkgd = !tab.preview_options.apply_bkgd;
-                                tab.mark_dirty_render();
-                                cx.notify();
-                            }
-                        });
-                    })),
-                )
-            });
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .when_some(trns_chunk_id, |el, trns_id| {
+                        let hover_bg = theme.accent_soft;
+                        let fg = theme.accent;
+                        el.child(
+                            div()
+                                .id("v2-trns-popout-btn")
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .h(px(22.0))
+                                .px(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(theme.subcard_bg)
+                                .border_1()
+                                .border_color(theme.border)
+                                .font(mono_font())
+                                .text_size(px(10.0))
+                                .text_color(fg)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_chunk_modal(
+                                        trns_id,
+                                        ChunkEditorModalTab::Structured,
+                                        cx,
+                                    );
+                                }))
+                                .child(icon(IconName::Maximize2, 10.5, fg))
+                                .child("tRNS"),
+                        )
+                    })
+                    .when(has_bkgd, |el| {
+                        el.child(
+                            compact_button(
+                                "v2-bkgd-toggle-preview",
+                                if preview_opts.apply_bkgd {
+                                    tr(lang, "衬底: 开", "Matte: On")
+                                } else {
+                                    tr(lang, "衬底: 关", "Matte: Off")
+                                },
+                                ButtonVariant::Secondary,
+                                preview_opts.apply_bkgd,
+                                theme,
+                            )
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |store, cx| {
+                                    if let Some(tab) = store.active_tab_mut() {
+                                        tab.preview_options.apply_bkgd =
+                                            !tab.preview_options.apply_bkgd;
+                                        tab.mark_dirty_render();
+                                        cx.notify();
+                                    }
+                                });
+                            })),
+                        )
+                    }),
+            );
 
         // 5 tactile matte buttons: 无 / 奶油 / 深炭 (crisp light ring in dark mode) / 柔灰 / 浅粉
         let mut matte_row = div().flex().flex_wrap().gap(px(6.0)).w_full();
@@ -4708,6 +5779,61 @@ impl EasyModeView {
             },
         );
 
+        let scanline_link = {
+            let fg = theme.accent;
+            let hover_bg = theme.accent_soft;
+            div()
+                .id("v2-opt-open-scanline-modal")
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(theme.subcard_bg)
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).border_color(fg.opacity(0.45)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.store.update(cx, |store, cx| {
+                        store.open_scanline_modal();
+                        cx.notify();
+                    });
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .child(icon(IconName::Activity, 13.0, fg))
+                        .child(
+                            div()
+                                .font(ui_font_medium())
+                                .text_xs()
+                                .text_color(fg)
+                                .truncate()
+                                .child(tr(
+                                    lang,
+                                    "打开扫描线工作台 →",
+                                    "Open Scanline Workbench →",
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .font(mono_font())
+                        .text_size(px(10.0))
+                        .text_color(theme.text_muted)
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .child(tr(lang, "行滤波 / IDAT", "Filters / IDAT")),
+                )
+        };
+
         let cta = rounded_button_with_icon(
             "v2-btn-optimize",
             IconName::Sparkles,
@@ -4725,13 +5851,14 @@ impl EasyModeView {
 
         drawer_section(theme)
             .child(drawer_section_header(
-                tr(lang, "体积占用与一键无损瘦身", "Size & Lossless Optimize"),
+                tr(lang, "无损压缩优化", "Lossless Compression"),
                 Some(tr(lang, "像素 100% 无损", "100% Lossless").into()),
                 theme,
             ))
             .child(stat_row)
             .child(bar)
             .child(legend)
+            .child(scanline_link)
             .child(toggles)
             .when_some(last_opt_banner, |el, b| el.child(b))
             .child(cta)
@@ -4827,7 +5954,7 @@ impl EasyModeView {
         let Some(anim) = cache.apng_info.as_ref().filter(|a| !a.frames.is_empty()) else {
             return drawer_section_last()
                 .child(drawer_section_header(
-                    tr(lang, "APNG 动图编排", "APNG Animation"),
+                    tr(lang, "APNG 动图工作室", "APNG Animation Studio"),
                     Some(tr(lang, "静态", "Static").into()),
                     theme,
                 ))
@@ -5176,7 +6303,7 @@ impl EasyModeView {
 
         drawer_section_last()
             .child(drawer_section_header(
-                tr(lang, "APNG 动图编排", "APNG Animation"),
+                tr(lang, "APNG 动图工作室", "APNG Animation Studio"),
                 Some(
                     match lang {
                         Lang::Zh => format!("{} 帧", anim.frames.len()),
@@ -5473,6 +6600,12 @@ impl EasyModeView {
                     Lang::En => item.summary_en.clone(),
                 };
                 let chunk_id_opt = item.chunk_id;
+                let is_text_chunk = matches!(
+                    item.chunk_type,
+                    Some(ChunkType::TEXT | ChunkType::ZTXT | ChunkType::ITXT)
+                );
+                let edit_hover_bg = theme.accent_soft;
+                let edit_fg = theme.accent;
 
                 let row = div()
                     .id(("v2-privacy-item", ix))
@@ -5492,11 +6625,10 @@ impl EasyModeView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.store.update(cx, |store, cx| {
                             if let Some(cid) = chunk_id_opt {
-                                if let Some(tab) = store.active_tab_mut() {
-                                    tab.selected_chunk_id = Some(cid);
-                                }
-                                store.prefs.expert_inspector_tab = ExpertInspectorTab::Structured;
-                                store.open_rail_tab(ToolRailTab::Forensics);
+                                store.open_chunk_editor_modal(
+                                    cid,
+                                    ChunkEditorModalTab::Structured,
+                                );
                             } else {
                                 store.prefs.expert_inspector_tab = ExpertInspectorTab::Forensics;
                                 store.open_rail_tab(ToolRailTab::Forensics);
@@ -5551,6 +6683,41 @@ impl EasyModeView {
                                     .text_size(px(10.5))
                                     .text_color(theme.text_muted)
                                     .child(format_bytes(item.byte_size)),
+                            )
+                            .when_some(
+                                is_text_chunk.then_some(chunk_id_opt).flatten(),
+                                |el, cid| {
+                                    el.child(
+                                        div()
+                                            .id(("v2-privacy-edit-text", ix))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .h(px(21.0))
+                                            .px(px(6.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.accent_soft.opacity(0.65))
+                                            .font(ui_font_medium())
+                                            .text_size(px(10.5))
+                                            .text_color(edit_fg)
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(edit_hover_bg))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_chunk_modal(
+                                                    cid,
+                                                    ChunkEditorModalTab::Structured,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(icon(IconName::Edit3, 10.5, edit_fg))
+                                            .child(tr(lang, "编辑", "Edit")),
+                                    )
+                                },
                             ),
                     );
 
@@ -5894,13 +7061,12 @@ impl Render for EasyModeView {
 
         self.sync_cache_and_inputs(window, cx);
 
-        let (theme, lang, active_rail_tab, expert_details_open) = {
+        let (theme, lang, active_rail_tab) = {
             let s = self.store.read(cx);
             (
                 s.prefs.theme_colors(),
                 s.prefs.lang,
                 s.prefs.active_rail_tab,
-                s.prefs.expert_details_open,
             )
         };
 
@@ -5914,6 +7080,7 @@ impl Render for EasyModeView {
                     tab.preview_options.clone(),
                     tab.apng_frame_index,
                     tab.selected_chunk_id,
+                    tab.selected_chunk_ids.clone(),
                     tab.muted_chunk_ids.clone(),
                     tab.safety_mode,
                 )
@@ -5927,6 +7094,7 @@ impl Render for EasyModeView {
             preview_opts,
             apng_frame_index,
             selected_chunk_id,
+            selected_chunk_ids,
             muted_chunk_ids,
             safety_mode,
         )) = active_snapshot
@@ -5937,7 +7105,7 @@ impl Render for EasyModeView {
                 .flex_col()
                 .bg(theme.card_bg)
                 .child(self.render_drawer_header(
-                    tr(lang, "积木与结构", "Blocks & Structure"),
+                    tr(lang, "块管理", "Chunk Manager"),
                     SharedString::default(),
                     &theme,
                     cx,
@@ -5962,11 +7130,12 @@ impl Render for EasyModeView {
 
         let (panel_title, panel_stats, body_content) = match active_rail_tab {
             ToolRailTab::Palette => {
+                let bit_depth = resolve_bit_depth(&doc, decoded.as_ref());
                 let stats: SharedString = if let Some(plte) = doc.first_chunk(ChunkType::PLTE) {
                     let count = plte.data.len() / 3;
                     match lang {
-                        Lang::Zh => format!("{count} 色"),
-                        Lang::En => format!("{count} colors"),
+                        Lang::Zh => format!("{count} 色 · {bit_depth}-bit"),
+                        Lang::En => format!("{count} colors · {bit_depth}-bit"),
                     }
                     .into()
                 } else {
@@ -5977,7 +7146,7 @@ impl Render for EasyModeView {
                             doc.parse_ihdr()
                                 .map(|h| short_color_tag(h.color_type, h.bit_depth))
                         })
-                        .unwrap_or_default()
+                        .unwrap_or_else(|| format!("{bit_depth}-bit"))
                         .into()
                 };
                 (
@@ -6013,7 +7182,7 @@ impl Render for EasyModeView {
                     format_bytes(cache.size_breakdown.total_bytes).into()
                 };
                 (
-                    tr(lang, "无损瘦身", "Optimize"),
+                    tr(lang, "优化与动图", "Optimize & APNG"),
                     stats,
                     self.render_panel_optimize(
                         original_disk_size,
@@ -6037,7 +7206,7 @@ impl Render for EasyModeView {
                     tr(lang, "干净", "Clean").into()
                 };
                 (
-                    tr(lang, "隐私与 AI", "Privacy & AI"),
+                    tr(lang, "元数据与隐私", "Metadata & Privacy"),
                     stats,
                     self.render_panel_privacy(cache, lang, &theme, cx),
                 )
@@ -6050,14 +7219,14 @@ impl Render for EasyModeView {
                 }
                 .into();
                 (
-                    tr(lang, "积木与结构", "Blocks & Structure"),
+                    tr(lang, "块管理", "Chunk Manager"),
                     stats,
                     self.render_panel_blocks(
                         &doc,
                         selected_chunk_id,
+                        &selected_chunk_ids,
                         &muted_chunk_ids,
                         safety_mode,
-                        expert_details_open,
                         lang,
                         &theme,
                         cx,
@@ -6153,44 +7322,226 @@ fn svg_check_toggle_row(
         )
 }
 
-fn build_chunk_hex_peek_lines(chunk: &PngChunk) -> Vec<String> {
-    let mut wire = Vec::with_capacity(HEX_PEEK_MAX_BYTES);
-    let len_be = (chunk.data.len() as u32).to_be_bytes();
-    wire.extend_from_slice(&len_be);
-    wire.extend_from_slice(&chunk.chunk_type.0);
+/// Resolves the PNG's bit depth (`1, 2, 4, 8, 16`) from decoded IHDR or raw document IHDR.
+fn resolve_bit_depth(doc: &PngDocument, decoded: Option<&DecodeOutput>) -> u8 {
+    decoded
+        .map(|d| d.ihdr.bit_depth)
+        .or_else(|| doc.parse_ihdr().map(|h| h.bit_depth))
+        .unwrap_or(8)
+}
 
-    let remaining_for_payload = HEX_PEEK_MAX_BYTES.saturating_sub(wire.len());
-    let payload_take = chunk.data.len().min(remaining_for_payload);
-    wire.extend_from_slice(&chunk.data[..payload_take]);
-
-    if payload_take == chunk.data.len() && wire.len() + 4 <= HEX_PEEK_MAX_BYTES {
-        wire.extend_from_slice(&chunk.crc.to_be_bytes());
+/// Returns `true` if `chunk` matches the selected `ChunkFilterKind` category and search `query`
+/// (case-insensitive substring match against 4-char tag or Chinese/English chunk name).
+fn chunk_matches_filter(chunk: &PngChunk, filter: ChunkFilterKind, query: &str) -> bool {
+    let ct = chunk.chunk_type;
+    let cat = ct.category();
+    let cat_ok = match filter {
+        ChunkFilterKind::All => true,
+        ChunkFilterKind::Critical => cat == ChunkCategory::Critical,
+        ChunkFilterKind::Color => {
+            matches!(cat, ChunkCategory::Color | ChunkCategory::Transparency)
+                || ct == ChunkType::PLTE
+        }
+        ChunkFilterKind::Text => cat == ChunkCategory::Metadata,
+        ChunkFilterKind::Apng => cat == ChunkCategory::Animation,
+        ChunkFilterKind::BadCrc => !chunk.crc_valid,
+    };
+    if !cat_ok {
+        return false;
     }
 
-    let mut lines = Vec::new();
-    for (row_idx, slice) in wire.chunks(8).enumerate() {
-        let off = row_idx * 8;
-        let mut hex_part = String::with_capacity(23);
-        let mut ascii_part = String::with_capacity(8);
-        for col in 0..8 {
-            if col > 0 {
-                hex_part.push(' ');
-            }
-            if let Some(&b) = slice.get(col) {
-                hex_part.push_str(&format!("{b:02X}"));
-                ascii_part.push(if (0x20..=0x7E).contains(&b) {
-                    b as char
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+
+    let tag = ct.display_string().to_lowercase();
+    if tag.contains(&q) {
+        return true;
+    }
+    let zh_drawer = drawer_chunk_label(&ct, Lang::Zh).to_lowercase();
+    let zh_plain = chunk_plain_name(&ct, Lang::Zh).to_lowercase();
+    let en_drawer = drawer_chunk_label(&ct, Lang::En).to_lowercase();
+    let en_plain = chunk_plain_name(&ct, Lang::En).to_lowercase();
+
+    zh_drawer.contains(&q)
+        || zh_plain.contains(&q)
+        || en_drawer.contains(&q)
+        || en_plain.contains(&q)
+}
+
+/// Groups contiguous `IDAT` runs (`>= 3`) and contiguous APNG `fcTL`/`fdAT` runs (`>= 4`)
+/// into expandable summary headers while preserving individual order for all other chunks.
+fn build_chunk_display_items(
+    chunks: &[PngChunk],
+    visible_indices: &[usize],
+    group_runs: bool,
+    expanded_run_keys: &HashSet<ChunkId>,
+) -> Vec<ChunkDisplayItem> {
+    if !group_runs {
+        return visible_indices
+            .iter()
+            .copied()
+            .map(|chunk_index| ChunkDisplayItem::Single {
+                chunk_index,
+                in_expanded_group: false,
+            })
+            .collect();
+    }
+
+    let mut items = Vec::with_capacity(visible_indices.len());
+    let mut pos = 0usize;
+
+    while pos < visible_indices.len() {
+        let start_idx = visible_indices[pos];
+        let Some(first_chunk) = chunks.get(start_idx) else {
+            pos += 1;
+            continue;
+        };
+
+        if first_chunk.chunk_type == ChunkType::IDAT {
+            let mut end = pos + 1;
+            while end < visible_indices.len() {
+                let next_idx = visible_indices[end];
+                let prev_idx = visible_indices[end - 1];
+                if next_idx == prev_idx + 1
+                    && chunks
+                        .get(next_idx)
+                        .is_some_and(|c| c.chunk_type == ChunkType::IDAT)
+                {
+                    end += 1;
                 } else {
-                    '.'
+                    break;
+                }
+            }
+            let run_len = end - pos;
+            if run_len >= IDAT_MIN_COLLAPSE_RUN {
+                let indices: Vec<usize> = visible_indices[pos..end].to_vec();
+                let total_data_bytes = indices.iter().map(|&i| chunks[i].data.len()).sum();
+                let total_disk_bytes = indices.iter().map(|&i| chunks[i].total_disk_len()).sum();
+                let bad_crc_count = indices.iter().filter(|&&i| !chunks[i].crc_valid).count();
+                let first_chunk_id = first_chunk.id;
+                let expanded = expanded_run_keys.contains(&first_chunk_id);
+
+                items.push(ChunkDisplayItem::GroupHeader {
+                    kind: ChunkRunKind::Idat,
+                    first_chunk_id,
+                    indices: indices.clone(),
+                    total_data_bytes,
+                    total_disk_bytes,
+                    frame_count: 0,
+                    bad_crc_count,
+                    expanded,
                 });
-            } else {
-                hex_part.push_str("  ");
-                ascii_part.push(' ');
+                if expanded {
+                    for chunk_index in indices {
+                        items.push(ChunkDisplayItem::Single {
+                            chunk_index,
+                            in_expanded_group: true,
+                        });
+                    }
+                }
+                pos = end;
+                continue;
+            }
+        } else if matches!(first_chunk.chunk_type, ChunkType::FCTL | ChunkType::FDAT) {
+            let mut end = pos + 1;
+            while end < visible_indices.len() {
+                let next_idx = visible_indices[end];
+                let prev_idx = visible_indices[end - 1];
+                if next_idx == prev_idx + 1
+                    && chunks
+                        .get(next_idx)
+                        .is_some_and(|c| matches!(c.chunk_type, ChunkType::FCTL | ChunkType::FDAT))
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let run_len = end - pos;
+            if run_len >= APNG_MIN_COLLAPSE_RUN {
+                let indices: Vec<usize> = visible_indices[pos..end].to_vec();
+                let total_data_bytes = indices.iter().map(|&i| chunks[i].data.len()).sum();
+                let total_disk_bytes = indices.iter().map(|&i| chunks[i].total_disk_len()).sum();
+                let fctl_count = indices
+                    .iter()
+                    .filter(|&&i| chunks[i].chunk_type == ChunkType::FCTL)
+                    .count();
+                let frame_count = if fctl_count > 0 {
+                    fctl_count
+                } else {
+                    indices.len()
+                };
+                let bad_crc_count = indices.iter().filter(|&&i| !chunks[i].crc_valid).count();
+                let first_chunk_id = first_chunk.id;
+                let expanded = expanded_run_keys.contains(&first_chunk_id);
+
+                items.push(ChunkDisplayItem::GroupHeader {
+                    kind: ChunkRunKind::ApngFrames,
+                    first_chunk_id,
+                    indices: indices.clone(),
+                    total_data_bytes,
+                    total_disk_bytes,
+                    frame_count,
+                    bad_crc_count,
+                    expanded,
+                });
+                if expanded {
+                    for chunk_index in indices {
+                        items.push(ChunkDisplayItem::Single {
+                            chunk_index,
+                            in_expanded_group: true,
+                        });
+                    }
+                }
+                pos = end;
+                continue;
             }
         }
-        lines.push(format!("{off:04X} {hex_part} {ascii_part}"));
+
+        items.push(ChunkDisplayItem::Single {
+            chunk_index: start_idx,
+            in_expanded_group: false,
+        });
+        pos += 1;
     }
-    lines
+
+    items
+}
+
+/// Merges the selected `IDAT` chunks (requires at least 2) into the first selected `IDAT` slot,
+/// recalculating CRC-32 cleanly and returning `(merged_chunk_id, merged_count)`.
+fn merge_selected_idat_chunks(
+    doc: &mut PngDocument,
+    selected_ids: &HashSet<ChunkId>,
+) -> Option<(ChunkId, usize)> {
+    let idat_indices: Vec<usize> = doc
+        .chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.chunk_type == ChunkType::IDAT && selected_ids.contains(&c.id))
+        .map(|(i, _)| i)
+        .collect();
+    if idat_indices.len() < 2 {
+        return None;
+    }
+    let merged_count = idat_indices.len();
+    let first_idx = idat_indices[0];
+    let mut combined = Vec::new();
+    for &idx in &idat_indices {
+        combined.extend_from_slice(&doc.chunks[idx].data);
+    }
+    let target_id = doc.chunks[first_idx].id;
+    for &idx in idat_indices[1..].iter().rev() {
+        doc.chunks.remove(idx);
+    }
+    if let Some(chunk) = doc.chunks.get_mut(first_idx) {
+        chunk.data = combined;
+        chunk.crc = compute_crc(&chunk.chunk_type.0, &chunk.data);
+        chunk.crc_valid = true;
+    }
+    Some((target_id, merged_count))
 }
 
 /// Concise chunk display label for 316px/296px drawer rows without redundant parenthetical suffixes
@@ -6229,7 +7580,7 @@ fn short_color_tag(color_type: ColorType, bit_depth: u8) -> String {
         ColorType::GrayscaleAlpha => "GrayA",
         ColorType::Rgba => "RGBA",
     };
-    format!("{name} {bit_depth}b")
+    format!("{name} {bit_depth}-bit")
 }
 
 fn utc_now_ymd_hms() -> (u16, u8, u8, u8, u8, u8) {
@@ -6281,28 +7632,6 @@ fn insert_index_pre_plte(doc: &PngDocument) -> usize {
         })
         .unwrap_or(doc.chunks.len());
     limit.max(after_ihdr).min(doc.chunks.len())
-}
-
-fn insert_index_post_plte_pre_idat(doc: &PngDocument) -> usize {
-    let after_ihdr = doc
-        .chunks
-        .iter()
-        .position(|c| c.chunk_type == ChunkType::IHDR)
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    if let Some(plte) = doc
-        .chunks
-        .iter()
-        .position(|c| c.chunk_type == ChunkType::PLTE)
-    {
-        return (plte + 1).max(after_ihdr).min(doc.chunks.len());
-    }
-    let before_idat = doc
-        .chunks
-        .iter()
-        .position(|c| matches!(c.chunk_type, ChunkType::IDAT | ChunkType::FCTL | ChunkType::IEND))
-        .unwrap_or(doc.chunks.len());
-    before_idat.max(after_ihdr).min(doc.chunks.len())
 }
 
 fn preset_kind_key(kind: PresetBlockKind) -> u64 {
@@ -6485,16 +7814,15 @@ mod tests {
     use super::*;
     use lovely_png_core::generate_sample_png;
 
-    #[test]
-    fn hex_peek_formats_aligned_8_byte_rows_for_ihdr() {
-        let doc = generate_sample_png("studio_demo").expect("studio_demo should build");
-        let ihdr = doc.first_chunk(ChunkType::IHDR).expect("IHDR exists");
-        let lines = build_chunk_hex_peek_lines(ihdr);
-        // 4B len + 4B type + 13B payload + 4B CRC = 25 bytes => 4 rows of 8 bytes
-        assert_eq!(lines.len(), 4);
-        assert!(lines[0].starts_with("0000 00 00 00 0D 49 48 44 52 ....IHDR"));
-        for line in &lines {
-            assert_eq!(line.len(), 37);
+    fn make_synthetic_chunk(id: u64, ct: ChunkType, data: Vec<u8>, crc_valid: bool) -> PngChunk {
+        let crc = compute_crc(&ct.0, &data);
+        PngChunk {
+            id: ChunkId(id),
+            chunk_type: ct,
+            data,
+            crc: if crc_valid { crc } else { crc ^ 0xDEAD_BEEF },
+            crc_valid,
+            original_offset: 0,
         }
     }
 
@@ -6515,7 +7843,8 @@ mod tests {
     fn short_color_tag_and_bkgd_resolution_work_on_indexed_sample() {
         let doc = generate_sample_png("pixel_palette").expect("pixel_palette should build");
         let ihdr = doc.parse_ihdr().expect("valid IHDR");
-        assert_eq!(short_color_tag(ihdr.color_type, ihdr.bit_depth), "Idx 8b");
+        assert_eq!(short_color_tag(ihdr.color_type, ihdr.bit_depth), "Idx 8-bit");
+        assert_eq!(resolve_bit_depth(&doc, None), 8);
         assert!(resolve_doc_bkgd_rgb(&doc).is_some());
     }
 
@@ -6536,6 +7865,175 @@ mod tests {
                 assert!(lbl.chars().count() <= 14, "{ct:?} label too long: {lbl}");
             }
         }
+    }
+
+    #[test]
+    fn chunk_grouping_collapses_contiguous_idat_and_apng_runs_and_expands_cleanly() {
+        let chunks = vec![
+            make_synthetic_chunk(1, ChunkType::IHDR, vec![0; 13], true),
+            // 2 contiguous IDATs (< 3) -> should NOT collapse
+            make_synthetic_chunk(2, ChunkType::IDAT, vec![1; 10], true),
+            make_synthetic_chunk(3, ChunkType::IDAT, vec![2; 10], true),
+            make_synthetic_chunk(4, ChunkType::TEXT, b"k\0v".to_vec(), true),
+            // 4 contiguous IDATs (>= 3) -> SHOULD collapse
+            make_synthetic_chunk(5, ChunkType::IDAT, vec![3; 100], true),
+            make_synthetic_chunk(6, ChunkType::IDAT, vec![4; 200], false),
+            make_synthetic_chunk(7, ChunkType::IDAT, vec![5; 300], true),
+            make_synthetic_chunk(8, ChunkType::IDAT, vec![6; 400], true),
+            // acTL + 6 contiguous fcTL/fdAT chunks (3 frames, >= 4) -> SHOULD collapse
+            make_synthetic_chunk(9, ChunkType::ACTL, vec![0; 8], true),
+            make_synthetic_chunk(10, ChunkType::FCTL, vec![0; 26], true),
+            make_synthetic_chunk(11, ChunkType::FDAT, vec![0; 50], true),
+            make_synthetic_chunk(12, ChunkType::FCTL, vec![0; 26], true),
+            make_synthetic_chunk(13, ChunkType::FDAT, vec![0; 60], true),
+            make_synthetic_chunk(14, ChunkType::FCTL, vec![0; 26], true),
+            make_synthetic_chunk(15, ChunkType::FDAT, vec![0; 70], true),
+            make_synthetic_chunk(16, ChunkType::IEND, vec![], true),
+        ];
+        let all_indices: Vec<usize> = (0..chunks.len()).collect();
+        let mut expanded = HashSet::new();
+
+        // Collapsed view
+        let collapsed = build_chunk_display_items(&chunks, &all_indices, true, &expanded);
+        // Expected: IHDR, IDAT#2, IDAT#3, tEXt, [IDAT Group x4], acTL, [APNG Group 3f / 6ch], IEND => 8 items
+        assert_eq!(collapsed.len(), 8);
+        assert!(matches!(
+            collapsed[0],
+            ChunkDisplayItem::Single { chunk_index: 0, in_expanded_group: false }
+        ));
+        assert!(matches!(
+            collapsed[1],
+            ChunkDisplayItem::Single { chunk_index: 1, in_expanded_group: false }
+        ));
+        assert!(matches!(
+            collapsed[2],
+            ChunkDisplayItem::Single { chunk_index: 2, in_expanded_group: false }
+        ));
+        assert!(matches!(
+            collapsed[3],
+            ChunkDisplayItem::Single { chunk_index: 3, in_expanded_group: false }
+        ));
+        match &collapsed[4] {
+            ChunkDisplayItem::GroupHeader {
+                kind,
+                first_chunk_id,
+                indices,
+                total_data_bytes,
+                bad_crc_count,
+                expanded,
+                ..
+            } => {
+                assert_eq!(*kind, ChunkRunKind::Idat);
+                assert_eq!(*first_chunk_id, ChunkId(5));
+                assert_eq!(indices, &[4, 5, 6, 7]);
+                assert_eq!(*total_data_bytes, 1000);
+                assert_eq!(*bad_crc_count, 1);
+                assert!(!expanded);
+            }
+            other => panic!("expected IDAT group header, got {other:?}"),
+        }
+        match &collapsed[6] {
+            ChunkDisplayItem::GroupHeader {
+                kind,
+                first_chunk_id,
+                indices,
+                frame_count,
+                expanded,
+                ..
+            } => {
+                assert_eq!(*kind, ChunkRunKind::ApngFrames);
+                assert_eq!(*first_chunk_id, ChunkId(10));
+                assert_eq!(indices, &[9, 10, 11, 12, 13, 14]);
+                assert_eq!(*frame_count, 3);
+                assert!(!expanded);
+            }
+            other => panic!("expected APNG group header, got {other:?}"),
+        }
+
+        // Expanding the IDAT group reveals its 4 children right after the header
+        expanded.insert(ChunkId(5));
+        let with_idat_open = build_chunk_display_items(&chunks, &all_indices, true, &expanded);
+        assert_eq!(with_idat_open.len(), 8 + 4);
+        assert!(matches!(
+            with_idat_open[4],
+            ChunkDisplayItem::GroupHeader { expanded: true, .. }
+        ));
+        assert!(matches!(
+            with_idat_open[5],
+            ChunkDisplayItem::Single { chunk_index: 4, in_expanded_group: true }
+        ));
+        assert!(matches!(
+            with_idat_open[8],
+            ChunkDisplayItem::Single { chunk_index: 7, in_expanded_group: true }
+        ));
+
+        // Disabling group_runs returns all 16 chunks flat
+        let flat = build_chunk_display_items(&chunks, &all_indices, false, &expanded);
+        assert_eq!(flat.len(), chunks.len());
+        assert!(flat
+            .iter()
+            .all(|it| matches!(it, ChunkDisplayItem::Single { in_expanded_group: false, .. })));
+    }
+
+    #[test]
+    fn chunk_search_and_category_filters_match_tags_chinese_english_and_bad_crc() {
+        let ihdr = make_synthetic_chunk(1, ChunkType::IHDR, vec![0; 13], true);
+        let plte = make_synthetic_chunk(2, ChunkType::PLTE, vec![0; 12], true);
+        let gama = make_synthetic_chunk(3, ChunkType::GAMA, vec![0; 4], true);
+        let text = make_synthetic_chunk(4, ChunkType::TEXT, b"Author\0Alice".to_vec(), false);
+        let fctl = make_synthetic_chunk(5, ChunkType::FCTL, vec![0; 26], true);
+
+        // Category chips
+        assert!(chunk_matches_filter(&ihdr, ChunkFilterKind::Critical, ""));
+        assert!(!chunk_matches_filter(&gama, ChunkFilterKind::Critical, ""));
+        assert!(chunk_matches_filter(&plte, ChunkFilterKind::Color, ""));
+        assert!(chunk_matches_filter(&gama, ChunkFilterKind::Color, ""));
+        assert!(!chunk_matches_filter(&text, ChunkFilterKind::Color, ""));
+        assert!(chunk_matches_filter(&text, ChunkFilterKind::Text, ""));
+        assert!(!chunk_matches_filter(&fctl, ChunkFilterKind::Text, ""));
+        assert!(chunk_matches_filter(&fctl, ChunkFilterKind::Apng, ""));
+        assert!(chunk_matches_filter(&text, ChunkFilterKind::BadCrc, ""));
+        assert!(!chunk_matches_filter(&ihdr, ChunkFilterKind::BadCrc, ""));
+
+        // Search queries: 4-char tag (case-insensitive), Chinese plain name, English plain name
+        assert!(chunk_matches_filter(&text, ChunkFilterKind::All, "text"));
+        assert!(chunk_matches_filter(&text, ChunkFilterKind::All, "纯文本"));
+        assert!(chunk_matches_filter(&text, ChunkFilterKind::All, "plain text"));
+        assert!(chunk_matches_filter(&plte, ChunkFilterKind::All, "调色板"));
+        assert!(chunk_matches_filter(&fctl, ChunkFilterKind::Apng, "frame"));
+        assert!(!chunk_matches_filter(&fctl, ChunkFilterKind::Text, "frame"));
+    }
+
+    #[test]
+    fn batch_merge_selected_idat_chunks_merges_only_selected_idats_with_valid_crc() {
+        let mut doc = generate_sample_png("studio_demo").expect("studio_demo should build");
+        let ids = doc.split_idat_chunks(256).expect("split into multiple IDATs");
+        assert!(ids.len() >= 3, "expected at least 3 IDAT chunks after split");
+        let initial_idat_count = doc.chunks_of_type(ChunkType::IDAT).count();
+        let original_stream: Vec<u8> = doc
+            .chunks_of_type(ChunkType::IDAT)
+            .flat_map(|c| c.data.iter().copied())
+            .collect();
+
+        let mut selected = HashSet::new();
+        selected.insert(ids[0]);
+        selected.insert(ids[1]);
+
+        let (merged_id, merged_count) =
+            merge_selected_idat_chunks(&mut doc, &selected).expect("should merge 2 selected IDATs");
+        assert_eq!(merged_id, ids[0]);
+        assert_eq!(merged_count, 2);
+        assert_eq!(
+            doc.chunks_of_type(ChunkType::IDAT).count(),
+            initial_idat_count - 1
+        );
+        let merged_chunk = doc.chunk_by_id(merged_id).expect("merged IDAT exists");
+        assert!(merged_chunk.crc_valid);
+        let after_stream: Vec<u8> = doc
+            .chunks_of_type(ChunkType::IDAT)
+            .flat_map(|c| c.data.iter().copied())
+            .collect();
+        assert_eq!(original_stream, after_stream);
     }
 }
 
