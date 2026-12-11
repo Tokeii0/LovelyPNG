@@ -1,22 +1,25 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{RenderImage, Window};
+use lovely_png_core::ai_detect::{AiCanvasVisualMode, AiDetectionReport};
 use lovely_png_core::forensics::{CustomLsbConfig, CustomLsbResult, DeepSearchReport};
+use lovely_png_core::similarity::{SimilarityAlignMode, SimilarityReport, SimilarityVerdict};
 use lovely_png_core::{
     CandidateSource, ChannelView, ChunkCategory, ChunkId, ChunkType, ColorType, CoreError,
     DecodeOutput, DeepSearchFinding, DeepSearchTarget, DimensionCandidate, EditSafetyMode,
-    IhdrInfo, PixelInspectorSample, PngChunk, PngDocument, PresetBlockKind, PreviewOptions,
-    RepairActionLog, RgbaImageBuffer, StegoOverlayVisualMode, apply_dimension_candidate,
-    apply_preset_block_to_doc, decode_document, diagnose_png_repair, generate_sample_png,
-    list_preset_blocks, list_sample_presets, render_diff_heatmap, scanline_stride_bytes,
-    transfer_chunk_to_doc,
+    IhdrInfo, ImageSourceFormat, PixelInspectorSample, PngChunk, PngDocument, PresetBlockKind,
+    PreviewOptions, RepairActionLog, RgbaImageBuffer, StegoOverlayVisualMode,
+    apply_dimension_candidate, apply_preset_block_to_doc, decode_document, diagnose_png_repair,
+    encode_rgba_to_png_bytes, generate_sample_png, list_preset_blocks, list_sample_presets,
+    render_diff_heatmap, scanline_stride_bytes, transfer_chunk_to_doc,
 };
 
 use crate::components::thumbnail::rgba_to_render_image;
 use crate::components::toast::{ToastLevel, ToastMessage};
 use crate::i18n::{Lang, tr};
+use crate::onnx_ai::{AiModelPreset, DownloadStage};
 use crate::theme::{ThemeColors, ThemeMode};
 use crate::updater::{
     PersistedSettings, ReleaseInfo, load_persisted_settings, save_persisted_settings,
@@ -54,6 +57,7 @@ pub enum ToolRailTab {
     Optimize,
     Privacy,
     Forensics,
+    AiDetect,
 }
 
 impl ToolRailTab {
@@ -65,6 +69,7 @@ impl ToolRailTab {
         ToolRailTab::Optimize,
         ToolRailTab::Privacy,
         ToolRailTab::Forensics,
+        ToolRailTab::AiDetect,
     ];
 
     #[allow(dead_code)]
@@ -74,8 +79,11 @@ impl ToolRailTab {
     pub const IMAGE_TABS: &'static [ToolRailTab] = &[ToolRailTab::Palette, ToolRailTab::Optimize];
 
     #[allow(dead_code)]
-    pub const ANALYSIS_TABS: &'static [ToolRailTab] =
-        &[ToolRailTab::Forensics, ToolRailTab::Repair];
+    pub const ANALYSIS_TABS: &'static [ToolRailTab] = &[
+        ToolRailTab::Forensics,
+        ToolRailTab::AiDetect,
+        ToolRailTab::Repair,
+    ];
 
     /// Returns the 3-group IA section owning this rail tab.
     #[allow(dead_code)]
@@ -83,7 +91,7 @@ impl ToolRailTab {
         match self {
             Self::Blocks | Self::Privacy => ToolRailGroup::Structure,
             Self::Palette | Self::Optimize => ToolRailGroup::Image,
-            Self::Forensics | Self::Repair => ToolRailGroup::Analysis,
+            Self::Forensics | Self::AiDetect | Self::Repair => ToolRailGroup::Analysis,
         }
     }
 
@@ -142,6 +150,8 @@ pub enum CanvasOverlayMode {
     SubtleDiff,
     /// 2D scatter plot of APNG `fcTL (x_offset, y_offset)` coordinates (`apng::render_apng_offset_plot`).
     ApngOffsetPlot,
+    /// Offline AI forensics visual overlay (`ai_detect::render_ai_visual_overlay`).
+    AiVisual(AiCanvasVisualMode),
 }
 
 /// Semantic visual tone for live drag-and-drop insertion, deletion, or preset injection previews.
@@ -428,12 +438,136 @@ pub struct DeepSearchTabCache {
     pub stride_noise_expanded: bool,
 }
 
-/// Complete document, undo history, viewport, and GPU texture cache state for one open PNG tab.
+/// Detects an image's container format from raw magic bytes first, falling back to file extension.
+#[allow(dead_code)]
+pub fn detect_image_format(bytes: &[u8], path: Option<&Path>) -> ImageSourceFormat {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    if bytes.starts_with(&PNG_SIG) {
+        return ImageSourceFormat::Png;
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return ImageSourceFormat::Jpeg;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return ImageSourceFormat::Webp;
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return ImageSourceFormat::Gif;
+    }
+    if bytes.starts_with(b"BM") {
+        return ImageSourceFormat::Bmp;
+    }
+    if bytes.starts_with(&[b'I', b'I', 0x2A, 0x00]) || bytes.starts_with(&[b'M', b'M', 0x00, 0x2A])
+    {
+        return ImageSourceFormat::Tiff;
+    }
+
+    if let Some(ext) = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    {
+        return match ext.as_str() {
+            "png" | "apng" => ImageSourceFormat::Png,
+            "jpg" | "jpeg" | "jpe" | "jfif" => ImageSourceFormat::Jpeg,
+            "webp" => ImageSourceFormat::Webp,
+            "gif" => ImageSourceFormat::Gif,
+            "bmp" | "dib" => ImageSourceFormat::Bmp,
+            "tif" | "tiff" => ImageSourceFormat::Tiff,
+            _ => ImageSourceFormat::Other,
+        };
+    }
+
+    ImageSourceFormat::Other
+}
+
+fn title_with_png_extension(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "converted.png".to_string();
+    }
+    match Path::new(trimmed).file_stem().and_then(|s| s.to_str()) {
+        Some(stem) if !stem.is_empty() => format!("{stem}.png"),
+        _ => format!("{trimmed}.png"),
+    }
+}
+
+/// Per-tab cached AI detection report and drawer UI state (persists across tab switches).
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct AiDetectTabCache {
+    pub doc_fingerprint: u64,
+    pub has_decoded_image: bool,
+    pub report: AiDetectionReport,
+    pub details_expanded: bool,
+    pub strip_stealth_alpha: bool,
+    /// Tracks which `(preset, custom_path, logit_index, tta)` configuration has already been fused
+    /// into `report`, so changing model or TTA triggers a fresh background ONNX inference.
+    pub neural_config_key: Option<String>,
+    /// True while a background ONNX neural inference pass is running for this tab.
+    pub neural_running: bool,
+    /// Most recent ONNX inference error message for this tab, if any.
+    pub neural_error: Option<String>,
+}
+
+#[allow(dead_code)]
+impl AiDetectTabCache {
+    pub fn new(
+        doc_fingerprint: u64,
+        has_decoded_image: bool,
+        report: AiDetectionReport,
+        details_expanded: bool,
+        strip_stealth_alpha: bool,
+    ) -> Self {
+        Self {
+            doc_fingerprint,
+            has_decoded_image,
+            report,
+            details_expanded,
+            strip_stealth_alpha,
+            neural_config_key: None,
+            neural_running: false,
+            neural_error: None,
+        }
+    }
+}
+
+/// Compact similarity metric summary displayed on the canvas toolbar and A/B comparison badge.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompareSimilaritySummary {
+    pub name_b: String,
+    pub overall_score: f32,
+    pub ssim_pct: f32,
+    pub phash_similarity_pct: f32,
+    pub verdict: SimilarityVerdict,
+    pub dims_matched: bool,
+}
+
+#[allow(dead_code)]
+impl CompareSimilaritySummary {
+    /// Builds a compact canvas comparison summary from a full [`SimilarityReport`].
+    pub fn from_report(name_b: impl Into<String>, report: &SimilarityReport) -> Self {
+        Self {
+            name_b: name_b.into(),
+            overall_score: report.overall_score,
+            ssim_pct: report.ssim_pct,
+            phash_similarity_pct: report.phash_similarity_pct,
+            verdict: report.verdict,
+            dims_matched: report.dims_matched,
+        }
+    }
+}
+
+/// Complete document, undo history, viewport, and GPU texture cache state for one open image tab.
 #[derive(Clone)]
 pub struct DocumentTab {
     pub id: u64,
     pub title: String,
     pub file_path: Option<PathBuf>,
+    /// Original container format (`Png` for full chunk-editable tabs; `Jpeg`/`Webp`/etc. for generic image tabs).
+    pub source_format: ImageSourceFormat,
     pub is_sample: bool,
     pub dirty: bool,
 
@@ -464,6 +598,9 @@ pub struct DocumentTab {
     /// Per-tab cached Deep Search report and expanded proof state (survives tab switches).
     #[allow(dead_code)]
     pub deep_search_cache: Option<DeepSearchTabCache>,
+    /// Per-tab cached AI detection report and drawer toggle state (survives tab switches).
+    #[allow(dead_code)]
+    pub ai_detect_cache: Option<AiDetectTabCache>,
     /// Per-tab Stegsolve-style custom LSB extraction configuration.
     #[allow(dead_code)]
     pub custom_lsb_config: CustomLsbConfig,
@@ -482,8 +619,14 @@ pub struct DocumentTab {
     pub hold_original: bool,
     pub pixel_sample: Option<PixelInspectorSample>,
 
-    /// Optional external PNG loaded for side-by-side / split / diff comparison.
+    /// Optional external image loaded for side-by-side / split / diff comparison.
     pub compare_external: Option<(String, RgbaImageBuffer, Arc<RenderImage>)>,
+    /// Alignment strategy used when comparing images of differing dimensions.
+    #[allow(dead_code)]
+    pub similarity_align_mode: SimilarityAlignMode,
+    /// Cached compact similarity summary for the active external A/B comparison image.
+    #[allow(dead_code)]
+    pub compare_similarity_summary: Option<CompareSimilaritySummary>,
 
     pub apng_playing: bool,
     pub apng_frame_index: usize,
@@ -526,6 +669,7 @@ impl DocumentTab {
             id,
             title: title.into(),
             file_path,
+            source_format: ImageSourceFormat::Png,
             is_sample,
             dirty: false,
 
@@ -547,6 +691,7 @@ impl DocumentTab {
             live_align: None,
             stego_spotlight: None,
             deep_search_cache: None,
+            ai_detect_cache: None,
             custom_lsb_config: CustomLsbConfig::default(),
             custom_lsb_result: None,
             last_repair_actions: Vec::new(),
@@ -560,6 +705,8 @@ impl DocumentTab {
             pixel_sample: None,
 
             compare_external: None,
+            similarity_align_mode: SimilarityAlignMode::ResizeToA,
+            compare_similarity_summary: None,
 
             apng_playing: false,
             apng_frame_index: 0,
@@ -581,10 +728,17 @@ impl DocumentTab {
         }
     }
 
+    /// Returns `true` when this tab holds a native chunk-editable PNG document.
+    pub fn is_png(&self) -> bool {
+        self.source_format == ImageSourceFormat::Png
+    }
+
     /// Invalidates per-tab derived forensics caches and canvas spotlight when `self.doc` changes.
     fn invalidate_forensics_caches(&mut self) {
         self.deep_search_cache = None;
+        self.ai_detect_cache = None;
         self.custom_lsb_result = None;
+        self.compare_similarity_summary = None;
         self.clear_stego_spotlight();
     }
 
@@ -811,6 +965,16 @@ impl DocumentTab {
         }
     }
 
+    /// Resets `CanvasOverlayMode::AiVisual(_)` back to `CanvasOverlayMode::Normal` and marks dirty
+    /// without clearing `ai_detect_cache`.
+    #[allow(dead_code)]
+    pub fn clear_ai_visual_overlay(&mut self) {
+        if matches!(self.overlay_mode, CanvasOverlayMode::AiVisual(_)) {
+            self.overlay_mode = CanvasOverlayMode::Normal;
+            self.mark_dirty_render();
+        }
+    }
+
     /// Synchronizes `preview_options.disabled_chunk_ids` from `muted_chunk_ids`.
     fn sync_muted_preview_options(&mut self) {
         self.preview_options.disabled_chunk_ids = self.muted_chunk_ids.clone();
@@ -922,9 +1086,38 @@ impl DocumentTab {
         &mut self,
         external: Option<(String, RgbaImageBuffer, Arc<RenderImage>)>,
     ) {
+        let clearing = external.is_none();
         if let Some((_, _, old_img)) = std::mem::replace(&mut self.compare_external, external) {
             self.stale_images.push(old_img);
         }
+        if clearing {
+            self.compare_similarity_summary = None;
+        }
+        self.mark_dirty_render();
+    }
+
+    /// Uploads `buf` to a GPUI `RenderImage`, replaces `compare_external`, queues any replaced
+    /// GPU texture onto `stale_images` for VRAM-safe drop, and marks the tab dirty.
+    #[allow(dead_code)]
+    pub fn set_compare_external_rgba(&mut self, name: String, buf: RgbaImageBuffer) {
+        let render_img = rgba_to_render_image(&buf);
+        if let Some((_, _, old_img)) = self.compare_external.replace((name, buf, render_img)) {
+            self.stale_images.push(old_img);
+        }
+        self.compare_similarity_summary = None;
+        self.mark_dirty_render();
+    }
+
+    /// Clears `compare_external` and `compare_similarity_summary`, queues any previous external
+    /// GPU texture onto `stale_images`, resets `compare_mode` to `CompareMode::SingleModified`,
+    /// and marks the tab dirty.
+    #[allow(dead_code)]
+    pub fn clear_compare_external(&mut self) {
+        if let Some((_, _, old_img)) = self.compare_external.take() {
+            self.stale_images.push(old_img);
+        }
+        self.compare_similarity_summary = None;
+        self.compare_mode = CompareMode::SingleModified;
         self.mark_dirty_render();
     }
 
@@ -938,6 +1131,7 @@ impl DocumentTab {
         if let Some((_, _, old_ext)) = self.compare_external.take() {
             self.stale_images.push(old_ext);
         }
+        self.compare_similarity_summary = None;
     }
 
     /// Frees all queued stale GPU textures on the active window (`window.drop_image`).
@@ -974,8 +1168,11 @@ impl DocumentTab {
             .and_then(|id| self.doc.chunk_by_id(id))
     }
 
-    /// Estimated serialized disk size in bytes of the current `doc`.
+    /// Estimated serialized disk size in bytes of the current `doc` (or raw source bytes for non-PNG tabs).
     pub fn estimated_disk_size(&self) -> usize {
+        if !self.is_png() {
+            return self.raw_source_bytes.as_ref().map_or(0, Vec::len);
+        }
         8 + self
             .doc
             .chunks
@@ -985,8 +1182,11 @@ impl DocumentTab {
             + self.doc.trailing_data.len()
     }
 
-    /// Estimated serialized disk size in bytes of `original_doc`.
+    /// Estimated serialized disk size in bytes of `original_doc` (or raw source bytes for non-PNG tabs).
     pub fn original_disk_size(&self) -> usize {
+        if !self.is_png() {
+            return self.raw_source_bytes.as_ref().map_or(0, Vec::len);
+        }
         8 + self
             .original_doc
             .chunks
@@ -1038,6 +1238,21 @@ impl UpdateState {
     }
 }
 
+/// Live download progress state for ONNX Runtime DLL and AI detection models.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AiModelDownloadState {
+    #[default]
+    Idle,
+    Downloading {
+        preset: AiModelPreset,
+        stage: DownloadStage,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Error(String),
+}
+
 /// Global UI preferences shared across all open document tabs.
 #[derive(Debug, Clone)]
 pub struct GlobalUiPrefs {
@@ -1064,12 +1279,28 @@ pub struct GlobalUiPrefs {
     /// Selected scanline row index inside the Scanline Filter Workbench modal.
     #[allow(dead_code)]
     pub scanline_selected_row: Option<usize>,
+    /// Whether the Image Similarity Comparison modal is currently open.
+    #[allow(dead_code)]
+    pub similarity_modal_open: bool,
     /// Whether to silently check GitHub Releases shortly after app startup.
     pub auto_check_updates: bool,
     /// Whether GitHub pre-release versions are included when checking for updates.
     pub check_prereleases: bool,
     /// Default edit safety mode assigned to newly opened document tabs.
     pub default_safety_mode: EditSafetyMode,
+    /// Selected ONNX neural AI detection model preset.
+    pub ai_model_preset: AiModelPreset,
+    /// Whether to use the Hugging Face China mirror (`hf-mirror.com`) for model downloads.
+    pub ai_use_cn_mirror: bool,
+    /// Whether Multi-Crop Test-Time Augmentation (TTA) is enabled during ONNX inference.
+    pub ai_tta_enabled: bool,
+    /// Optional user-selected local `.onnx` model path when `ai_model_preset == Custom`.
+    pub ai_custom_model_path: Option<PathBuf>,
+    /// Output logit index representing the AI class for custom local `.onnx` models.
+    pub ai_custom_logit_index: usize,
+    /// Live runtime/model download state for the AI detection panel.
+    #[allow(dead_code)]
+    pub ai_model_download_state: AiModelDownloadState,
     /// Current GitHub update check / download / install state.
     pub update_state: UpdateState,
     pub toast: Option<ToastMessage>,
@@ -1091,9 +1322,16 @@ impl Default for GlobalUiPrefs {
             chunk_editor_modal: None,
             scanline_modal_open: false,
             scanline_selected_row: None,
+            similarity_modal_open: false,
             auto_check_updates: true,
             check_prereleases: false,
             default_safety_mode: EditSafetyMode::Guided,
+            ai_model_preset: AiModelPreset::DistilledInt8,
+            ai_use_cn_mirror: false,
+            ai_tta_enabled: true,
+            ai_custom_model_path: None,
+            ai_custom_logit_index: 0,
+            ai_model_download_state: AiModelDownloadState::Idle,
             update_state: UpdateState::Idle,
             toast: None,
             next_toast_id: 1,
@@ -1165,6 +1403,25 @@ impl GlobalUiPrefs {
 
         self.auto_check_updates = persisted.auto_check_updates;
         self.check_prereleases = persisted.check_prereleases;
+        self.ai_model_preset = match persisted
+            .ai_model_preset
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "smogy_int8" | "smogy" => AiModelPreset::SmogyInt8,
+            "custom_onnx" | "custom" => AiModelPreset::Custom,
+            _ => AiModelPreset::DistilledInt8,
+        };
+        self.ai_use_cn_mirror = persisted.ai_use_cn_mirror;
+        self.ai_tta_enabled = persisted.ai_tta_enabled;
+        self.ai_custom_model_path = persisted
+            .ai_custom_model_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        self.ai_custom_logit_index = persisted.ai_custom_logit_index;
     }
 
     /// Exports current persistable UI preferences into a `PersistedSettings` struct for JSON storage.
@@ -1185,7 +1442,39 @@ impl GlobalUiPrefs {
             },
             auto_check_updates: self.auto_check_updates,
             check_prereleases: self.check_prereleases,
+            ai_model_preset: match self.ai_model_preset {
+                AiModelPreset::DistilledInt8 => "distilled_int8".to_string(),
+                AiModelPreset::SmogyInt8 => "smogy_int8".to_string(),
+                AiModelPreset::Custom => "custom_onnx".to_string(),
+            },
+            ai_use_cn_mirror: self.ai_use_cn_mirror,
+            ai_tta_enabled: self.ai_tta_enabled,
+            ai_custom_model_path: self
+                .ai_custom_model_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            ai_custom_logit_index: self.ai_custom_logit_index,
         }
+    }
+
+    /// Returns a deterministic configuration key for the active ONNX model settings
+    /// `(preset, custom_path, logit_index, tta)` to compare against `AiDetectTabCache::neural_config_key`.
+    #[allow(dead_code)]
+    pub fn ai_neural_config_key(&self) -> String {
+        let preset_id = match self.ai_model_preset {
+            AiModelPreset::DistilledInt8 => "distilled_int8",
+            AiModelPreset::SmogyInt8 => "smogy_int8",
+            AiModelPreset::Custom => "custom_onnx",
+        };
+        let custom = self
+            .ai_custom_model_path
+            .as_ref()
+            .map(|p| p.to_string_lossy())
+            .unwrap_or_default();
+        format!(
+            "{preset_id}|{custom}|{}|{}",
+            self.ai_custom_logit_index, self.ai_tta_enabled
+        )
     }
 
     /// Displays a new floating Bento toast and returns its unique ID.
@@ -1298,6 +1587,158 @@ impl AppStore {
         Ok(idx)
     }
 
+    /// Opens any supported image format (`PNG`, `JPEG`, `WebP`, `BMP`, `GIF`, `TIFF`) in a new tab.
+    ///
+    /// - PNG inputs delegate directly to [`Self::open_bytes`] (100% existing PNG behavior).
+    /// - Non-PNG inputs decode to RGBA8, populate `orig_decode`/`mod_decode` and `orig_img`/`mod_img`,
+    ///   preserve `raw_source_bytes`, switch the rail drawer to `ToolRailTab::AiDetect`, and open as
+    ///   a generic image tab (`is_png() == false`).
+    #[allow(dead_code)]
+    pub fn open_any_image_bytes(
+        &mut self,
+        title: impl Into<String>,
+        path: Option<PathBuf>,
+        bytes: &[u8],
+    ) -> Result<usize, String> {
+        let fmt = detect_image_format(bytes, path.as_deref());
+        if fmt == ImageSourceFormat::Png {
+            return self
+                .open_bytes(title, path, bytes)
+                .map_err(|err| err.to_string());
+        }
+
+        let buf = Self::decode_comparison_image_bytes(bytes)?;
+        let ihdr = IhdrInfo {
+            width: buf.width,
+            height: buf.height,
+            bit_depth: 8,
+            color_type: ColorType::Rgba,
+            compression: 0,
+            filter: 0,
+            interlace: 0,
+        };
+        let dec = DecodeOutput {
+            image: buf.clone(),
+            native_samples: None,
+            ihdr,
+            raw_scanline_filters: Vec::new(),
+            palette_indices: None,
+            palette_rgb: None,
+            trns_raw: None,
+            gamma: None,
+            bkgd_rgb: None,
+            phys: None,
+            has_srgb: None,
+            has_iccp: None,
+            warnings: Vec::new(),
+            order_notes: Vec::new(),
+            partial_rows: None,
+        };
+        let img = rgba_to_render_image(&buf);
+
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let mut tab = DocumentTab::new(id, title, path, false, PngDocument::new_empty());
+        tab.source_format = fmt;
+        tab.safety_mode = self.prefs.default_safety_mode;
+        tab.raw_source_bytes = Some(bytes.to_vec());
+        tab.orig_decode = Some(dec.clone());
+        tab.mod_decode = Some(dec);
+        tab.orig_img = Some(img.clone());
+        tab.mod_img = Some(img);
+        tab.cached_render_revision = tab.render_revision;
+
+        if let Some(prev_tab) = self.active_tab_mut() {
+            prev_tab.clear_live_align();
+        }
+        let idx = self.tabs.len();
+        self.tabs.push(tab);
+        self.active_tab = Some(idx);
+        self.show_welcome_overlay = false;
+        self.sync_chunk_editor_modal_after_tab_change(true);
+
+        let rail_changed =
+            self.prefs.active_rail_tab != ToolRailTab::AiDetect || !self.prefs.drawer_open;
+        self.prefs.active_rail_tab = ToolRailTab::AiDetect;
+        self.prefs.drawer_open = true;
+        if rail_changed {
+            self.mode_transition_seq = self.mode_transition_seq.saturating_add(1);
+        }
+        self.clear_active_live_align_if_not_repair();
+        self.clear_active_stego_spotlight_if_not_forensics();
+
+        Ok(idx)
+    }
+
+    /// Converts the active non-PNG generic image tab into a new editable lossless PNG tab,
+    /// activates it, switches to `ToolRailTab::Blocks`, displays a localized success toast,
+    /// and returns the new tab index.
+    #[allow(dead_code)]
+    pub fn convert_active_tab_to_png(&mut self) -> Result<usize, String> {
+        let lang = self.prefs.lang;
+        let (source_fmt, orig_title, rgba_buf) = {
+            let Some(tab) = self.active_tab() else {
+                return Err(tr(
+                    lang,
+                    "当前没有打开的图像标签页",
+                    "No active image tab to convert",
+                )
+                .to_string());
+            };
+            if tab.is_png() {
+                return Err(tr(
+                    lang,
+                    "当前标签页已经是 PNG 格式",
+                    "The active tab is already a PNG image",
+                )
+                .to_string());
+            }
+            let Some(dec) = tab.mod_decode.as_ref() else {
+                return Err(tr(
+                    lang,
+                    "当前图像尚未解码，无法转换为 PNG",
+                    "Active image has no decoded pixels to convert to PNG",
+                )
+                .to_string());
+            };
+            (tab.source_format, tab.title.clone(), dec.image.clone())
+        };
+
+        let png_bytes = encode_rgba_to_png_bytes(&rgba_buf)
+            .map_err(|err| format!("Failed to encode lossless PNG: {err}"))?;
+        let new_title = title_with_png_extension(&orig_title);
+        let new_idx = self
+            .open_bytes(new_title.clone(), None, &png_bytes)
+            .map_err(|err| err.to_string())?;
+
+        let rail_changed =
+            self.prefs.active_rail_tab != ToolRailTab::Blocks || !self.prefs.drawer_open;
+        self.prefs.active_rail_tab = ToolRailTab::Blocks;
+        self.prefs.drawer_open = true;
+        if rail_changed {
+            self.mode_transition_seq = self.mode_transition_seq.saturating_add(1);
+        }
+        self.clear_active_live_align_if_not_repair();
+        self.clear_active_stego_spotlight_if_not_forensics();
+        self.clear_active_ai_visual_overlay_if_not_ai_detect();
+
+        let toast_msg = match lang {
+            Lang::Zh => format!(
+                "已将 {} 图像无损转换为 PNG（{}）",
+                source_fmt.label(),
+                new_title
+            ),
+            Lang::En => format!(
+                "Converted {} image to lossless PNG ({})",
+                source_fmt.label(),
+                new_title
+            ),
+        };
+        self.prefs.show_toast(ToastLevel::Success, toast_msg);
+
+        Ok(new_idx)
+    }
+
     /// Opens an extracted embedded PNG byte slice in a new document tab.
     pub fn open_extracted_png(
         &mut self,
@@ -1367,7 +1808,8 @@ impl AppStore {
     }
 
     /// Opens the Dedicated Chunk Editor Modal for `chunk_id` on `tab`, closing any competing
-    /// modal (`settings_open`, `scanline_modal_open`) and selecting `chunk_id` on the active tab.
+    /// modal (`settings_open`, `scanline_modal_open`, `similarity_modal_open`) and selecting
+    /// `chunk_id` on the active tab.
     #[allow(dead_code)]
     pub fn open_chunk_editor_modal(&mut self, chunk_id: ChunkId, tab: ChunkEditorModalTab) {
         let exists = self
@@ -1378,6 +1820,7 @@ impl AppStore {
         }
         self.prefs.settings_open = false;
         self.prefs.scanline_modal_open = false;
+        self.prefs.similarity_modal_open = false;
         self.show_welcome_overlay = false;
         if let Some(active) = self.active_tab_mut() {
             active.selected_chunk_id = Some(chunk_id);
@@ -1405,6 +1848,7 @@ impl AppStore {
         let page_offset = (byte_offset_in_chunk / 512) * 512;
         self.prefs.settings_open = false;
         self.prefs.scanline_modal_open = false;
+        self.prefs.similarity_modal_open = false;
         self.show_welcome_overlay = false;
         if let Some(active) = self.active_tab_mut() {
             active.selected_chunk_id = Some(chunk_id);
@@ -1459,11 +1903,12 @@ impl AppStore {
     }
 
     /// Opens the Scanline Filter Workbench modal, closing any competing modal
-    /// (`settings_open`, `chunk_editor_modal`).
+    /// (`settings_open`, `chunk_editor_modal`, `similarity_modal_open`).
     #[allow(dead_code)]
     pub fn open_scanline_modal(&mut self) {
         self.prefs.settings_open = false;
         self.prefs.chunk_editor_modal = None;
+        self.prefs.similarity_modal_open = false;
         self.prefs.scanline_modal_open = true;
     }
 
@@ -1471,6 +1916,108 @@ impl AppStore {
     #[allow(dead_code)]
     pub fn close_scanline_modal(&mut self) {
         self.prefs.scanline_modal_open = false;
+    }
+
+    /// Opens the Image Similarity Comparison modal, closing any competing modal
+    /// (`settings_open`, `chunk_editor_modal`, `scanline_modal_open`).
+    #[allow(dead_code)]
+    pub fn open_similarity_modal(&mut self) {
+        self.prefs.settings_open = false;
+        self.prefs.chunk_editor_modal = None;
+        self.prefs.scanline_modal_open = false;
+        self.prefs.similarity_modal_open = true;
+    }
+
+    /// Closes the Image Similarity Comparison modal.
+    #[allow(dead_code)]
+    pub fn close_similarity_modal(&mut self) {
+        self.prefs.similarity_modal_open = false;
+    }
+
+    /// Maximum pixel count permitted when decoding external comparison images (64M pixels).
+    const MAX_COMPARISON_IMAGE_PIXELS: u64 = 64_000_000;
+
+    /// Decodes an external comparison image from raw bytes into an RGBA8 [`RgbaImageBuffer`].
+    ///
+    /// Uses `lovely-png-core` (`PngDocument::from_bytes` + `decode_document`) first whenever the
+    /// PNG signature matches, then falls back cleanly to `image::load_from_memory` for PNG/JPEG/
+    /// WebP/BMP/GIF/etc., enforcing a 64M-pixel sanity cap.
+    #[allow(dead_code)]
+    pub fn decode_comparison_image_bytes(bytes: &[u8]) -> Result<RgbaImageBuffer, String> {
+        const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+        if bytes.is_empty() {
+            return Err("Image data is empty".to_string());
+        }
+
+        let check_dims = |w: u32, h: u32| -> Result<(), String> {
+            if w == 0 || h == 0 {
+                return Err(format!("Invalid image dimensions: {w}×{h}"));
+            }
+            let pixels = (w as u64).saturating_mul(h as u64);
+            if pixels > Self::MAX_COMPARISON_IMAGE_PIXELS {
+                return Err(format!(
+                    "Image dimensions {w}×{h} ({pixels} px) exceed the 64M-pixel safety limit"
+                ));
+            }
+            Ok(())
+        };
+
+        if bytes.starts_with(&PNG_SIGNATURE) {
+            if let Ok(doc) = PngDocument::from_bytes(bytes) {
+                if let Some(ihdr) = doc.parse_ihdr() {
+                    check_dims(ihdr.width, ihdr.height)?;
+                }
+                if let Ok(decoded) = decode_document(&doc, &PreviewOptions::default()) {
+                    check_dims(decoded.image.width, decoded.image.height)?;
+                    return Ok(decoded.image);
+                }
+            }
+        }
+
+        if let Ok(reader) =
+            image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+        {
+            if let Ok((w, h)) = reader.into_dimensions() {
+                check_dims(w, h)?;
+            }
+        }
+
+        let dyn_img = image::load_from_memory(bytes)
+            .map_err(|e| format!("Failed to decode comparison image: {e}"))?;
+        let rgba = dyn_img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        check_dims(w, h)?;
+        Ok(RgbaImageBuffer {
+            width: w,
+            height: h,
+            pixels: rgba.into_raw(),
+        })
+    }
+
+    /// Applies an external comparison image and its computed similarity summary onto the active
+    /// tab's canvas, switches to `mode`, resets conflicting canvas overlays when entering
+    /// `CompareMode::DiffHeatmap`, closes the similarity modal, and bumps `render_revision`.
+    #[allow(dead_code)]
+    pub fn apply_compare_external_to_canvas(
+        &mut self,
+        name_b: String,
+        buf: RgbaImageBuffer,
+        summary: CompareSimilaritySummary,
+        mode: CompareMode,
+    ) {
+        self.prefs.similarity_modal_open = false;
+        if let Some(tab) = self.active_tab_mut() {
+            tab.clear_stego_spotlight();
+            tab.set_compare_external_rgba(name_b, buf);
+            tab.compare_similarity_summary = Some(summary);
+            tab.compare_mode = mode;
+            tab.hold_original = false;
+            if mode == CompareMode::DiffHeatmap && tab.overlay_mode != CanvasOverlayMode::Normal {
+                tab.overlay_mode = CanvasOverlayMode::Normal;
+            }
+            tab.mark_dirty_render();
+        }
     }
 
     /// Clears `live_align` on the active tab whenever the Repair drawer is not open and active.
@@ -1507,6 +2054,16 @@ impl AppStore {
         }
     }
 
+    /// Resets `CanvasOverlayMode::AiVisual(_)` on the active tab whenever the AI Detect drawer
+    /// is not open and active (preserving `ai_detect_cache`).
+    fn clear_active_ai_visual_overlay_if_not_ai_detect(&mut self) {
+        if !self.prefs.drawer_open || self.prefs.active_rail_tab != ToolRailTab::AiDetect {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.clear_ai_visual_overlay();
+            }
+        }
+    }
+
     /// Activates tab `idx` if valid and hides the welcome overlay, preserving each tab's
     /// own `deep_search_cache` and `stego_spotlight`.
     pub fn select_tab(&mut self, idx: usize) {
@@ -1540,6 +2097,7 @@ impl AppStore {
         }
         self.clear_active_live_align_if_not_repair();
         self.clear_active_stego_spotlight_if_not_forensics();
+        self.clear_active_ai_visual_overlay_if_not_ai_detect();
     }
 
     /// Opens a V2 Icon Rail tab and ensures the drawer stays open (never toggles closed on repeat click).
@@ -1556,6 +2114,7 @@ impl AppStore {
         }
         self.clear_active_live_align_if_not_repair();
         self.clear_active_stego_spotlight_if_not_forensics();
+        self.clear_active_ai_visual_overlay_if_not_ai_detect();
     }
 
     /// Explicitly expands or collapses the V2 single-focus side drawer.
@@ -1568,6 +2127,7 @@ impl AppStore {
         }
         self.clear_active_live_align_if_not_repair();
         self.clear_active_stego_spotlight_if_not_forensics();
+        self.clear_active_ai_visual_overlay_if_not_ai_detect();
     }
 
     /// Writes `(width, height)` into the active tab's `IHDR` chunk using
@@ -1690,6 +2250,9 @@ impl AppStore {
     #[allow(dead_code)]
     pub fn is_active_tab_damaged(&self) -> bool {
         self.active_tab().is_some_and(|tab| {
+            if !tab.is_png() {
+                return false;
+            }
             !tab.doc.signature_valid
                 || tab.doc.chunks.iter().any(|c| !c.crc_valid)
                 || diagnose_png_repair(None, &tab.doc).is_damaged
@@ -1708,6 +2271,7 @@ impl AppStore {
                 self.mode_transition_seq = self.mode_transition_seq.saturating_add(1);
             }
             self.clear_active_stego_spotlight_if_not_forensics();
+            self.clear_active_ai_visual_overlay_if_not_ai_detect();
         }
     }
 
@@ -1734,9 +2298,11 @@ impl AppStore {
         self.prefs.expert_inspector_tab = tab_focus;
         self.prefs.active_rail_tab = ToolRailTab::from_expert_inspector_tab(tab_focus);
         self.prefs.drawer_open = true;
+        self.prefs.similarity_modal_open = false;
         self.show_welcome_overlay = false;
         self.clear_active_live_align_if_not_repair();
         self.clear_active_stego_spotlight_if_not_forensics();
+        self.clear_active_ai_visual_overlay_if_not_ai_detect();
 
         let found_id = self
             .active_tab()
@@ -1781,9 +2347,11 @@ impl AppStore {
         self.prefs.expert_inspector_tab = tab_focus;
         self.prefs.active_rail_tab = ToolRailTab::from_expert_inspector_tab(tab_focus);
         self.prefs.drawer_open = true;
+        self.prefs.similarity_modal_open = false;
         self.show_welcome_overlay = false;
         self.clear_active_live_align_if_not_repair();
         self.clear_active_stego_spotlight_if_not_forensics();
+        self.clear_active_ai_visual_overlay_if_not_ai_detect();
 
         let chunk_tag = self
             .active_tab()
@@ -1812,6 +2380,7 @@ impl AppStore {
         self.prefs.expert_inspector_tab = ExpertInspectorTab::Repair;
         self.mode_transition_seq = self.mode_transition_seq.saturating_add(1);
         self.clear_active_stego_spotlight_if_not_forensics();
+        self.clear_active_ai_visual_overlay_if_not_ai_detect();
         let msg = match self.prefs.lang {
             Lang::Zh => "已打开「PNG 修复工坊」",
             Lang::En => "Opened PNG Repair Studio",
@@ -2018,6 +2587,40 @@ impl AppStore {
             return;
         };
         if !tab.needs_render_refresh() {
+            return;
+        }
+
+        if !tab.is_png() {
+            // Non-PNG generic image tabs already carry their decoded `orig_decode`/`mod_decode`
+            // and GPU textures (`orig_img`/`mod_img`). Do NOT call `decode_document(&tab.doc, ...)`
+            // on the placeholder empty `PngDocument`.
+            if tab.orig_img.is_none() {
+                if let Some(orig_dec) = tab.orig_decode.as_ref() {
+                    let orig_handle = rgba_to_render_image(&orig_dec.image);
+                    tab.replace_orig_img(Some(orig_handle));
+                }
+            }
+            if tab.mod_img.is_none() {
+                if let Some(mod_dec) = tab.mod_decode.as_ref() {
+                    let mod_handle = rgba_to_render_image(&mod_dec.image);
+                    tab.replace_mod_img(Some(mod_handle));
+                }
+            }
+            if let Some(mod_dec) = tab.mod_decode.as_ref() {
+                let baseline_img = tab
+                    .compare_external
+                    .as_ref()
+                    .map(|(_, buf, _)| buf)
+                    .or_else(|| tab.orig_decode.as_ref().map(|d| &d.image));
+                if let Some(base_buf) = baseline_img {
+                    let diff_buf = render_diff_heatmap(base_buf, &mod_dec.image);
+                    let diff_handle = rgba_to_render_image(&diff_buf);
+                    tab.replace_diff_img(Some(diff_handle));
+                } else {
+                    tab.replace_diff_img(None);
+                }
+            }
+            tab.cached_render_revision = tab.render_revision;
             return;
         }
 
@@ -2886,8 +3489,13 @@ mod tests {
         );
         assert_eq!(
             ToolRailTab::ANALYSIS_TABS,
-            &[ToolRailTab::Forensics, ToolRailTab::Repair]
+            &[
+                ToolRailTab::Forensics,
+                ToolRailTab::AiDetect,
+                ToolRailTab::Repair,
+            ]
         );
+        assert_eq!(ToolRailTab::AiDetect.group(), ToolRailGroup::Analysis);
         for &t in ToolRailTab::STRUCTURE_TABS {
             assert_eq!(t.group(), ToolRailGroup::Structure);
         }
@@ -3003,6 +3611,11 @@ mod tests {
             safety_mode: "free".to_string(),
             auto_check_updates: false,
             check_prereleases: true,
+            ai_model_preset: "smogy_int8".to_string(),
+            ai_use_cn_mirror: true,
+            ai_tta_enabled: false,
+            ai_custom_model_path: Some(r"C:\onnx\custom.onnx".to_string()),
+            ai_custom_logit_index: 1,
         };
         store.prefs.apply_persisted_settings(&persisted);
 
@@ -3015,6 +3628,18 @@ mod tests {
         );
         assert!(!store.prefs.auto_check_updates);
         assert!(store.prefs.check_prereleases);
+        assert_eq!(store.prefs.ai_model_preset, AiModelPreset::SmogyInt8);
+        assert!(store.prefs.ai_use_cn_mirror);
+        assert!(!store.prefs.ai_tta_enabled);
+        assert_eq!(
+            store.prefs.ai_custom_model_path,
+            Some(PathBuf::from(r"C:\onnx\custom.onnx"))
+        );
+        assert_eq!(store.prefs.ai_custom_logit_index, 1);
+        assert_eq!(
+            store.prefs.ai_neural_config_key(),
+            r"smogy_int8|C:\onnx\custom.onnx|1|false"
+        );
         assert_eq!(store.prefs.to_persisted_settings(), persisted);
 
         // Newly opened tabs inherit `prefs.default_safety_mode`.
@@ -3031,12 +3656,18 @@ mod tests {
             safety_mode: "guided".to_string(),
             auto_check_updates: true,
             check_prereleases: false,
+            ..PersistedSettings::default()
         };
         store.prefs.apply_persisted_settings(&light_persisted);
         assert_eq!(store.prefs.theme_mode, ThemeMode::Light);
         assert!(store.prefs.theme_progress.abs() < f32::EPSILON);
         assert_eq!(store.prefs.lang, Lang::Zh);
         assert_eq!(store.prefs.default_safety_mode, EditSafetyMode::Guided);
+        assert_eq!(store.prefs.ai_model_preset, AiModelPreset::DistilledInt8);
+        assert!(!store.prefs.ai_use_cn_mirror);
+        assert!(store.prefs.ai_tta_enabled);
+        assert_eq!(store.prefs.ai_custom_model_path, None);
+        assert_eq!(store.prefs.ai_custom_logit_index, 0);
 
         let tab_idx2 = store.open_sample("pixel_palette").unwrap();
         assert_eq!(store.tabs[tab_idx2].safety_mode, EditSafetyMode::Guided);
@@ -3098,5 +3729,597 @@ mod tests {
         let err = UpdateState::Error("network error".to_string());
         assert!(!err.has_actionable_update());
         assert!(!err.is_busy());
+    }
+
+    #[test]
+    fn ai_detect_cache_persists_across_tab_and_rail_switches_and_invalidates_on_edits() {
+        let mut store = AppStore::new();
+        let tab0 = store.open_sample("ai_artwork").unwrap();
+        store.open_rail_tab(ToolRailTab::AiDetect);
+
+        let report = lovely_png_core::detect_ai_image(&store.tabs[tab0].doc, None);
+        store.tabs[tab0].ai_detect_cache = Some(AiDetectTabCache::new(
+            0xA1_DE7EC7,
+            false,
+            report.clone(),
+            true,
+            true,
+        ));
+
+        // Opening another tab / extracted PNG and switching back preserves ai_detect_cache
+        let other_bytes = sample_doc("studio_demo").to_bytes();
+        let tab1 = store
+            .open_extracted_png("other.png", &other_bytes)
+            .expect("extracted PNG should open");
+        assert!(store.tabs[tab1].ai_detect_cache.is_none());
+
+        store.select_tab(tab0);
+        let cache = store.tabs[tab0]
+            .ai_detect_cache
+            .as_ref()
+            .expect("ai_detect_cache must survive tab switches and open_extracted_png");
+        assert_eq!(cache.doc_fingerprint, 0xA1_DE7EC7);
+        assert!(cache.details_expanded);
+        assert!(cache.strip_stealth_alpha);
+
+        // Switching rail tabs and collapsing the drawer preserves ai_detect_cache
+        store.open_rail_tab(ToolRailTab::Blocks);
+        assert!(store.tabs[tab0].ai_detect_cache.is_some());
+        store.set_drawer_open(false);
+        assert!(store.tabs[tab0].ai_detect_cache.is_some());
+        store.select_rail_tab(ToolRailTab::AiDetect);
+        assert!(store.tabs[tab0].ai_detect_cache.is_some());
+
+        // push_edit invalidates ai_detect_cache
+        let text_id = store.tabs[tab0]
+            .doc
+            .first_chunk(ChunkType::TEXT)
+            .expect("ai_artwork should contain a tEXt chunk")
+            .id;
+        let mut edited = store.tabs[tab0].doc.clone();
+        edited.remove_chunk(text_id).unwrap();
+        store.tabs[tab0].push_edit("Remove AI metadata", edited);
+        assert!(store.tabs[tab0].ai_detect_cache.is_none());
+
+        // undo invalidates ai_detect_cache
+        store.tabs[tab0].ai_detect_cache = Some(AiDetectTabCache::new(
+            1,
+            false,
+            report.clone(),
+            false,
+            false,
+        ));
+        assert!(store.tabs[tab0].undo().is_some());
+        assert!(store.tabs[tab0].ai_detect_cache.is_none());
+
+        // redo invalidates ai_detect_cache
+        store.tabs[tab0].ai_detect_cache = Some(AiDetectTabCache::new(
+            2,
+            false,
+            report.clone(),
+            false,
+            false,
+        ));
+        assert!(store.tabs[tab0].redo().is_some());
+        assert!(store.tabs[tab0].ai_detect_cache.is_none());
+
+        // apply_live_doc invalidates ai_detect_cache
+        store.tabs[tab0].ai_detect_cache = Some(AiDetectTabCache::new(
+            3,
+            false,
+            report,
+            false,
+            false,
+        ));
+        let orig = store.tabs[tab0].original_doc.clone();
+        store.tabs[tab0].apply_live_doc(orig);
+        assert!(store.tabs[tab0].ai_detect_cache.is_none());
+    }
+
+    #[test]
+    fn ai_visual_overlay_auto_resets_when_leaving_ai_detect_or_collapsing_drawer() {
+        let mut store = AppStore::new();
+        let tab0 = store.open_sample("ai_artwork").unwrap();
+        store.open_rail_tab(ToolRailTab::AiDetect);
+
+        let report = lovely_png_core::detect_ai_image(&store.tabs[tab0].doc, None);
+        store.tabs[tab0].ai_detect_cache = Some(AiDetectTabCache::new(
+            42,
+            true,
+            report,
+            false,
+            false,
+        ));
+
+        // Staying on open AiDetect tab keeps AiVisual overlay intact
+        store.tabs[tab0].overlay_mode =
+            CanvasOverlayMode::AiVisual(AiCanvasVisualMode::PatchHeatmap);
+        let rev0 = store.tabs[tab0].render_revision;
+        store.open_rail_tab(ToolRailTab::AiDetect);
+        assert_eq!(
+            store.tabs[tab0].overlay_mode,
+            CanvasOverlayMode::AiVisual(AiCanvasVisualMode::PatchHeatmap)
+        );
+        assert_eq!(store.tabs[tab0].render_revision, rev0);
+
+        // Switching away via open_rail_tab resets AiVisual -> Normal, bumps render_revision, keeps cache
+        store.open_rail_tab(ToolRailTab::Forensics);
+        assert_eq!(store.tabs[tab0].overlay_mode, CanvasOverlayMode::Normal);
+        assert!(store.tabs[tab0].render_revision > rev0);
+        assert!(store.tabs[tab0].ai_detect_cache.is_some());
+
+        // Switching away via select_rail_tab (toggling AiDetect closed) resets AiVisual -> Normal
+        store.open_rail_tab(ToolRailTab::AiDetect);
+        store.tabs[tab0].overlay_mode =
+            CanvasOverlayMode::AiVisual(AiCanvasVisualMode::NoiseResidual);
+        let rev1 = store.tabs[tab0].render_revision;
+        store.select_rail_tab(ToolRailTab::AiDetect);
+        assert!(!store.prefs.drawer_open);
+        assert_eq!(store.tabs[tab0].overlay_mode, CanvasOverlayMode::Normal);
+        assert!(store.tabs[tab0].render_revision > rev1);
+        assert!(store.tabs[tab0].ai_detect_cache.is_some());
+
+        // Switching to a different tab via select_rail_tab resets AiVisual -> Normal
+        store.open_rail_tab(ToolRailTab::AiDetect);
+        store.tabs[tab0].overlay_mode =
+            CanvasOverlayMode::AiVisual(AiCanvasVisualMode::FftSpectrum);
+        let rev2 = store.tabs[tab0].render_revision;
+        store.select_rail_tab(ToolRailTab::Blocks);
+        assert_eq!(store.tabs[tab0].overlay_mode, CanvasOverlayMode::Normal);
+        assert!(store.tabs[tab0].render_revision > rev2);
+        assert!(store.tabs[tab0].ai_detect_cache.is_some());
+
+        // Collapsing drawer via set_drawer_open(false) resets AiVisual -> Normal
+        store.open_rail_tab(ToolRailTab::AiDetect);
+        store.tabs[tab0].overlay_mode =
+            CanvasOverlayMode::AiVisual(AiCanvasVisualMode::PatchHeatmap);
+        let rev3 = store.tabs[tab0].render_revision;
+        store.set_drawer_open(false);
+        assert_eq!(store.tabs[tab0].overlay_mode, CanvasOverlayMode::Normal);
+        assert!(store.tabs[tab0].render_revision > rev3);
+        assert!(store.tabs[tab0].ai_detect_cache.is_some());
+
+        // Non-AiVisual overlay modes are NOT disturbed when leaving AiDetect
+        store.open_rail_tab(ToolRailTab::AiDetect);
+        store.tabs[tab0].overlay_mode = CanvasOverlayMode::LsbHighlight;
+        let rev4 = store.tabs[tab0].render_revision;
+        store.open_rail_tab(ToolRailTab::Blocks);
+        assert_eq!(
+            store.tabs[tab0].overlay_mode,
+            CanvasOverlayMode::LsbHighlight
+        );
+        assert_eq!(store.tabs[tab0].render_revision, rev4);
+    }
+
+    #[test]
+    fn similarity_modal_enforces_mutual_exclusion_with_other_modals() {
+        let mut store = AppStore::new();
+        let tab0 = store.open_sample("studio_demo").unwrap();
+        let chunk0 = store.tabs[tab0].doc.chunks[0].id;
+        assert!(!store.prefs.similarity_modal_open);
+
+        // open_similarity_modal closes settings, chunk editor, and scanline modals
+        store.prefs.settings_open = true;
+        store.open_chunk_editor_modal(chunk0, ChunkEditorModalTab::Structured);
+        store.prefs.settings_open = true;
+        store.prefs.scanline_modal_open = true;
+        store.open_similarity_modal();
+        assert!(store.prefs.similarity_modal_open);
+        assert!(!store.prefs.settings_open);
+        assert!(store.prefs.chunk_editor_modal.is_none());
+        assert!(!store.prefs.scanline_modal_open);
+
+        // open_chunk_editor_modal closes similarity_modal_open
+        store.open_chunk_editor_modal(chunk0, ChunkEditorModalTab::Hex);
+        assert!(!store.prefs.similarity_modal_open);
+        assert!(store.prefs.chunk_editor_modal.is_some());
+
+        // open_chunk_hex_at closes similarity_modal_open
+        store.open_similarity_modal();
+        assert!(store.prefs.similarity_modal_open);
+        store.open_chunk_hex_at(0, 0);
+        assert!(!store.prefs.similarity_modal_open);
+        assert!(store.prefs.chunk_editor_modal.is_some());
+
+        // open_scanline_modal closes similarity_modal_open
+        store.open_similarity_modal();
+        assert!(store.prefs.similarity_modal_open);
+        store.open_scanline_modal();
+        assert!(!store.prefs.similarity_modal_open);
+        assert!(store.prefs.scanline_modal_open);
+
+        // jump_to_chunk_in_expert closes similarity_modal_open (both present and absent chunks)
+        store.open_similarity_modal();
+        assert!(store.prefs.similarity_modal_open);
+        store.jump_to_chunk_in_expert(ChunkType::GAMA, ExpertInspectorTab::Structured);
+        assert!(!store.prefs.similarity_modal_open);
+
+        store.open_similarity_modal();
+        assert!(store.prefs.similarity_modal_open);
+        store.jump_to_chunk_in_expert(ChunkType(*b"zZZz"), ExpertInspectorTab::Structured);
+        assert!(!store.prefs.similarity_modal_open);
+
+        // jump_to_chunk_id_in_expert closes similarity_modal_open
+        store.open_similarity_modal();
+        assert!(store.prefs.similarity_modal_open);
+        store.jump_to_chunk_id_in_expert(chunk0, ExpertInspectorTab::Hex);
+        assert!(!store.prefs.similarity_modal_open);
+
+        // close_similarity_modal closes cleanly
+        store.open_similarity_modal();
+        assert!(store.prefs.similarity_modal_open);
+        store.close_similarity_modal();
+        assert!(!store.prefs.similarity_modal_open);
+    }
+
+    #[test]
+    fn decode_comparison_image_bytes_supports_png_bmp_jpeg_and_enforces_pixel_cap() {
+        // 1. PNG fast path via lovely-png-core
+        let png_bytes = sample_doc("studio_demo").to_bytes();
+        let decoded_png = AppStore::decode_comparison_image_bytes(&png_bytes)
+            .expect("valid PNG bytes should decode");
+        assert!(decoded_png.width > 0 && decoded_png.height > 0);
+        assert_eq!(
+            decoded_png.pixels.len(),
+            (decoded_png.width as usize) * (decoded_png.height as usize) * 4
+        );
+
+        // 2. BMP fallback path via image crate (exact pixel match)
+        let mut src_rgb = image::RgbImage::new(4, 3);
+        for y in 0..3 {
+            for x in 0..4 {
+                src_rgb.put_pixel(x, y, image::Rgb([(x * 60) as u8, (y * 80) as u8, 200]));
+            }
+        }
+        let mut bmp_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(src_rgb.clone())
+            .write_to(&mut std::io::Cursor::new(&mut bmp_bytes), image::ImageFormat::Bmp)
+            .expect("encode BMP");
+        let decoded_bmp = AppStore::decode_comparison_image_bytes(&bmp_bytes)
+            .expect("valid BMP bytes should decode");
+        assert_eq!((decoded_bmp.width, decoded_bmp.height), (4, 3));
+        assert_eq!(decoded_bmp.get_pixel(2, 1), Some([120, 80, 200, 255]));
+
+        // 3. JPEG fallback path via image crate
+        let mut jpeg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(src_rgb)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg_bytes),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("encode JPEG");
+        let decoded_jpeg = AppStore::decode_comparison_image_bytes(&jpeg_bytes)
+            .expect("valid JPEG bytes should decode");
+        assert_eq!((decoded_jpeg.width, decoded_jpeg.height), (4, 3));
+        assert_eq!(decoded_jpeg.pixels.len(), 4 * 3 * 4);
+
+        // 4. Empty and corrupt inputs fail cleanly
+        assert!(AppStore::decode_comparison_image_bytes(&[]).is_err());
+        assert!(AppStore::decode_comparison_image_bytes(b"not an image").is_err());
+
+        // 5. >64M-pixel PNG IHDR is rejected immediately without allocating
+        let mut huge_doc = sample_doc("studio_demo");
+        let ihdr_id = huge_doc.first_chunk(ChunkType::IHDR).unwrap().id;
+        let ihdr_chunk = huge_doc.chunk_by_id_mut(ihdr_id).unwrap();
+        ihdr_chunk.data[0..4].copy_from_slice(&10_000u32.to_be_bytes());
+        ihdr_chunk.data[4..8].copy_from_slice(&10_000u32.to_be_bytes());
+        huge_doc.recalc_chunk_crc(ihdr_id).unwrap();
+        let huge_png_bytes = huge_doc.to_bytes();
+        let err = AppStore::decode_comparison_image_bytes(&huge_png_bytes)
+            .expect_err("100M-pixel image must be rejected by 64M-pixel cap");
+        assert!(err.contains("64M"));
+    }
+
+    #[test]
+    fn apply_and_clear_compare_external_queues_stale_textures_and_invalidates_summary() {
+        let mut store = AppStore::new();
+        let tab0 = store.open_sample("studio_demo").unwrap();
+        assert_eq!(
+            store.tabs[tab0].similarity_align_mode,
+            SimilarityAlignMode::ResizeToA
+        );
+        assert!(store.tabs[tab0].compare_similarity_summary.is_none());
+
+        let buf_a = RgbaImageBuffer {
+            width: 8,
+            height: 8,
+            pixels: [120, 140, 160, 255].repeat(64),
+        };
+        let mut buf_b1 = buf_a.clone();
+        buf_b1.pixels[0] = 250;
+        let report1 = lovely_png_core::similarity::compute_image_similarity(
+            &buf_a,
+            &buf_b1,
+            SimilarityAlignMode::ResizeToA,
+        );
+        let summary1 = CompareSimilaritySummary::from_report("candidate_b1.png", &report1);
+        assert_eq!(summary1.name_b, "candidate_b1.png");
+        assert_eq!(summary1.overall_score, report1.overall_score);
+        assert_eq!(summary1.ssim_pct, report1.ssim_pct);
+        assert_eq!(summary1.phash_similarity_pct, report1.phash_similarity_pct);
+        assert_eq!(summary1.verdict, report1.verdict);
+        assert!(summary1.dims_matched);
+
+        // Enter DiffHeatmap while a competing overlay is active and similarity modal is open
+        store.open_similarity_modal();
+        store.tabs[tab0].overlay_mode = CanvasOverlayMode::FilterHeatmap;
+        store.tabs[tab0].hold_original = true;
+        let rev0 = store.tabs[tab0].render_revision;
+
+        store.apply_compare_external_to_canvas(
+            "candidate_b1.png".to_string(),
+            buf_b1,
+            summary1.clone(),
+            CompareMode::DiffHeatmap,
+        );
+
+        assert!(!store.prefs.similarity_modal_open);
+        {
+            let tab = &store.tabs[tab0];
+            assert_eq!(
+                tab.compare_external.as_ref().map(|(n, _, _)| n.as_str()),
+                Some("candidate_b1.png")
+            );
+            assert_eq!(tab.compare_similarity_summary.as_ref(), Some(&summary1));
+            assert_eq!(tab.compare_mode, CompareMode::DiffHeatmap);
+            assert_eq!(tab.overlay_mode, CanvasOverlayMode::Normal);
+            assert!(!tab.hold_original);
+            assert!(tab.render_revision > rev0);
+            assert!(tab.stale_images.is_empty());
+        }
+
+        // Replacing with a second external image queues the old Arc<RenderImage> onto stale_images
+        let buf_b2 = RgbaImageBuffer {
+            width: 4,
+            height: 4,
+            pixels: [30, 60, 90, 255].repeat(16),
+        };
+        let report2 = lovely_png_core::similarity::compute_image_similarity(
+            &buf_a,
+            &buf_b2,
+            SimilarityAlignMode::ResizeToA,
+        );
+        let summary2 = CompareSimilaritySummary::from_report("candidate_b2.jpg", &report2);
+        assert!(!summary2.dims_matched);
+
+        store.apply_compare_external_to_canvas(
+            "candidate_b2.jpg".to_string(),
+            buf_b2,
+            summary2.clone(),
+            CompareMode::Split,
+        );
+        {
+            let tab = &store.tabs[tab0];
+            assert_eq!(tab.stale_images.len(), 1);
+            assert_eq!(
+                tab.compare_external.as_ref().map(|(n, _, _)| n.as_str()),
+                Some("candidate_b2.jpg")
+            );
+            assert_eq!(tab.compare_similarity_summary.as_ref(), Some(&summary2));
+            assert_eq!(tab.compare_mode, CompareMode::Split);
+        }
+
+        // push_edit, undo, redo, apply_live_doc clear compare_similarity_summary while keeping compare_external alive
+        let text_id = store.tabs[tab0].doc.first_chunk(ChunkType::TEXT).unwrap().id;
+        let mut edited = store.tabs[tab0].doc.clone();
+        edited.remove_chunk(text_id).unwrap();
+        store.tabs[tab0].push_edit("Remove tEXt", edited);
+        assert!(store.tabs[tab0].compare_similarity_summary.is_none());
+        assert!(store.tabs[tab0].compare_external.is_some());
+
+        store.tabs[tab0].compare_similarity_summary = Some(summary2.clone());
+        assert!(store.tabs[tab0].undo().is_some());
+        assert!(store.tabs[tab0].compare_similarity_summary.is_none());
+        assert!(store.tabs[tab0].compare_external.is_some());
+
+        store.tabs[tab0].compare_similarity_summary = Some(summary2.clone());
+        assert!(store.tabs[tab0].redo().is_some());
+        assert!(store.tabs[tab0].compare_similarity_summary.is_none());
+        assert!(store.tabs[tab0].compare_external.is_some());
+
+        store.tabs[tab0].compare_similarity_summary = Some(summary2);
+        let orig = store.tabs[tab0].original_doc.clone();
+        store.tabs[tab0].apply_live_doc(orig);
+        assert!(store.tabs[tab0].compare_similarity_summary.is_none());
+        assert!(store.tabs[tab0].compare_external.is_some());
+
+        // clear_compare_external queues active external Arc<RenderImage> onto stale_images,
+        // clears compare_external & summary, resets compare_mode = SingleModified, bumps render_revision
+        let rev_before_clear = store.tabs[tab0].render_revision;
+        store.tabs[tab0].clear_compare_external();
+        {
+            let tab = &store.tabs[tab0];
+            assert_eq!(tab.stale_images.len(), 2);
+            assert!(tab.compare_external.is_none());
+            assert!(tab.compare_similarity_summary.is_none());
+            assert_eq!(tab.compare_mode, CompareMode::SingleModified);
+            assert!(tab.render_revision > rev_before_clear);
+        }
+    }
+
+    #[test]
+    fn detect_image_format_checks_magic_bytes_then_extension() {
+        assert_eq!(
+            detect_image_format(
+                &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00],
+                Some(Path::new("misnamed.jpg"))
+            ),
+            ImageSourceFormat::Png
+        );
+        assert_eq!(
+            detect_image_format(&[0xFF, 0xD8, 0xFF, 0xE0], Some(Path::new("misnamed.png"))),
+            ImageSourceFormat::Jpeg
+        );
+        assert_eq!(
+            detect_image_format(b"RIFF\x24\x00\x00\x00WEBPVP8 ", None),
+            ImageSourceFormat::Webp
+        );
+        assert_eq!(
+            detect_image_format(b"GIF87a\x01\x00", None),
+            ImageSourceFormat::Gif
+        );
+        assert_eq!(
+            detect_image_format(b"GIF89a\x01\x00", None),
+            ImageSourceFormat::Gif
+        );
+        assert_eq!(
+            detect_image_format(b"BM\x36\x00\x00\x00", None),
+            ImageSourceFormat::Bmp
+        );
+        assert_eq!(
+            detect_image_format(&[b'I', b'I', 0x2A, 0x00, 0x08], None),
+            ImageSourceFormat::Tiff
+        );
+        assert_eq!(
+            detect_image_format(&[b'M', b'M', 0x00, 0x2A, 0x00], None),
+            ImageSourceFormat::Tiff
+        );
+
+        // Extension fallbacks when magic bytes are unknown or damaged (e.g. broken PNG header)
+        assert_eq!(
+            detect_image_format(b"CORRUPT_HEADER", Some(Path::new("damaged.png"))),
+            ImageSourceFormat::Png
+        );
+        assert_eq!(
+            detect_image_format(b"UNKNOWN", Some(Path::new("photo.JPEG"))),
+            ImageSourceFormat::Jpeg
+        );
+        assert_eq!(
+            detect_image_format(b"UNKNOWN", Some(Path::new("pic.webp"))),
+            ImageSourceFormat::Webp
+        );
+        assert_eq!(
+            detect_image_format(b"UNKNOWN", Some(Path::new("anim.gif"))),
+            ImageSourceFormat::Gif
+        );
+        assert_eq!(
+            detect_image_format(b"UNKNOWN", Some(Path::new("icon.bmp"))),
+            ImageSourceFormat::Bmp
+        );
+        assert_eq!(
+            detect_image_format(b"UNKNOWN", Some(Path::new("scan.tif"))),
+            ImageSourceFormat::Tiff
+        );
+        assert_eq!(
+            detect_image_format(b"UNKNOWN", Some(Path::new("archive.bin"))),
+            ImageSourceFormat::Other
+        );
+        assert_eq!(detect_image_format(b"UNKNOWN", None), ImageSourceFormat::Other);
+    }
+
+    #[test]
+    fn open_any_image_bytes_jpeg_survives_texture_refresh_and_converts_to_png() {
+        let mut src_rgb = image::RgbImage::new(16, 12);
+        for y in 0..12 {
+            for x in 0..16 {
+                src_rgb.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([(x * 15) as u8, (y * 20) as u8, 180]),
+                );
+            }
+        }
+        let mut jpeg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(src_rgb)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg_bytes),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("encode synthetic JPEG");
+
+        let mut store = AppStore::new();
+        store.prefs.active_rail_tab = ToolRailTab::Blocks;
+        store.prefs.drawer_open = false;
+
+        let jpg_idx = store
+            .open_any_image_bytes(
+                "photo.jpg",
+                Some(PathBuf::from(r"C:\Pictures\photo.jpg")),
+                &jpeg_bytes,
+            )
+            .expect("JPEG should open as generic image tab");
+
+        assert_eq!(store.active_tab, Some(jpg_idx));
+        assert!(!store.show_welcome_overlay);
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::AiDetect);
+        assert!(store.prefs.drawer_open);
+        assert!(!store.is_active_tab_damaged());
+
+        {
+            let tab = store.active_tab().expect("active JPEG tab");
+            assert_eq!(tab.source_format, ImageSourceFormat::Jpeg);
+            assert!(!tab.is_png());
+            assert_eq!(tab.raw_source_bytes.as_deref(), Some(jpeg_bytes.as_slice()));
+            assert_eq!(tab.estimated_disk_size(), jpeg_bytes.len());
+            assert_eq!(tab.original_disk_size(), jpeg_bytes.len());
+            assert_eq!(
+                tab.mod_decode
+                    .as_ref()
+                    .map(|d| (d.image.width, d.image.height)),
+                Some((16, 12))
+            );
+            assert_eq!(
+                tab.orig_decode
+                    .as_ref()
+                    .map(|d| (d.image.width, d.image.height)),
+                Some((16, 12))
+            );
+            assert!(tab.orig_img.is_some());
+            assert!(tab.mod_img.is_some());
+            assert_eq!(tab.cached_render_revision, tab.render_revision);
+        }
+
+        // CRITICAL GUARD: dirtying render_revision and running ensure_active_base_textures()
+        // must NOT overwrite mod_decode/mod_img with an error on the empty placeholder PngDocument!
+        store.active_tab_mut().unwrap().mark_dirty_render();
+        assert!(store.active_tab().unwrap().needs_render_refresh());
+        store.ensure_active_base_textures();
+        {
+            let tab = store.active_tab().unwrap();
+            assert!(!tab.needs_render_refresh());
+            assert_eq!(
+                tab.mod_decode
+                    .as_ref()
+                    .map(|d| (d.image.width, d.image.height)),
+                Some((16, 12))
+            );
+            assert!(tab.orig_img.is_some());
+            assert!(tab.mod_img.is_some());
+        }
+
+        // Convert active JPEG tab to lossless editable PNG tab
+        let png_idx = store
+            .convert_active_tab_to_png()
+            .expect("convert_active_tab_to_png should succeed");
+        assert_ne!(png_idx, jpg_idx);
+        assert_eq!(store.active_tab, Some(png_idx));
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Blocks);
+        assert!(store.prefs.drawer_open);
+        assert!(store
+            .prefs
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.level == ToastLevel::Success && t.text.contains("photo.png")));
+
+        {
+            let png_tab = store.active_tab().unwrap();
+            assert_eq!(png_tab.title, "photo.png");
+            assert_eq!(png_tab.source_format, ImageSourceFormat::Png);
+            assert!(png_tab.is_png());
+            assert!(png_tab.doc.signature_valid);
+            let ihdr = png_tab.doc.parse_ihdr().expect("valid PNG IHDR");
+            assert_eq!((ihdr.width, ihdr.height), (16, 12));
+        }
+
+        // Converting an already-PNG tab returns an error cleanly
+        assert!(store.convert_active_tab_to_png().is_err());
+
+        // PNG bytes through open_any_image_bytes delegate to open_bytes cleanly
+        let png_bytes = sample_doc("studio_demo").to_bytes();
+        let png2_idx = store
+            .open_any_image_bytes("studio.png", None, &png_bytes)
+            .expect("PNG via open_any_image_bytes");
+        assert!(store.tabs[png2_idx].is_png());
+        assert_eq!(store.tabs[png2_idx].source_format, ImageSourceFormat::Png);
     }
 }

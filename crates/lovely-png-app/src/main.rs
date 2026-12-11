@@ -4,6 +4,7 @@ mod app;
 mod assets;
 mod components;
 mod i18n;
+mod onnx_ai;
 mod state;
 mod theme;
 mod updater;

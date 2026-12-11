@@ -4,8 +4,10 @@ pub mod easy_mode;
 pub mod expert_mode;
 pub mod scanline_modal;
 pub mod settings_modal;
+pub mod similarity_modal;
 pub mod topbar;
 pub mod welcome;
 
 pub use chunk_editor_modal::ChunkEditorModalView;
 pub use scanline_modal::ScanlineModalView;
+pub use similarity_modal::SimilarityModalView;

@@ -59,6 +59,7 @@ pub enum IconName {
     Edit3,
     Activity,
     Maximize2,
+    Cpu,
 }
 
 impl IconName {
@@ -114,6 +115,7 @@ impl IconName {
         IconName::Edit3,
         IconName::Activity,
         IconName::Maximize2,
+        IconName::Cpu,
     ];
 
     /// Asset path recognized by `crate::assets::LovelyAssets`.
@@ -169,6 +171,7 @@ impl IconName {
             IconName::Edit3 => "icons/edit-3.svg",
             IconName::Activity => "icons/activity.svg",
             IconName::Maximize2 => "icons/maximize-2.svg",
+            IconName::Cpu => "icons/cpu.svg",
         }
     }
 }

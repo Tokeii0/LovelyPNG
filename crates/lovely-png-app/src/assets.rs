@@ -64,6 +64,7 @@ impl AssetSource for LovelyAssets {
             "icons/edit-3.svg" => Some(include_bytes!("../assets/icons/edit-3.svg")),
             "icons/activity.svg" => Some(include_bytes!("../assets/icons/activity.svg")),
             "icons/maximize-2.svg" => Some(include_bytes!("../assets/icons/maximize-2.svg")),
+            "icons/cpu.svg" => Some(include_bytes!("../assets/icons/cpu.svg")),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -89,7 +90,7 @@ mod tests {
 
     #[test]
     fn every_icon_variant_loads_valid_svg_bytes() {
-        assert_eq!(IconName::ALL.len(), 50);
+        assert_eq!(IconName::ALL.len(), 51);
 
         let mut seen_paths = HashSet::new();
         for &variant in IconName::ALL {

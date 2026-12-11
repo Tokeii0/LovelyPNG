@@ -12,8 +12,8 @@ use gpui::{
 };
 use lovely_png_core::metadata::scan_privacy_report;
 use lovely_png_core::{
-    CoreError, EditSafetyMode, PNG_SIGNATURE, PreviewOptions, RgbaImageBuffer, ValidationSeverity,
-    auto_repair_png, decode_document, diagnose_png_repair, generate_sample_png,
+    AiVerdict, EditSafetyMode, ImageSourceFormat, PNG_SIGNATURE, PreviewOptions, RgbaImageBuffer,
+    ValidationSeverity, auto_repair_png, decode_document, diagnose_png_repair, generate_sample_png,
     list_sample_presets, repair_raw_file_bytes, validate_document,
 };
 
@@ -24,7 +24,7 @@ use crate::components::{
 use crate::i18n::{Lang, format_bytes, tr};
 use crate::state::{
     AppStore, CanvasOverlayMode, CompareMode, ExpertInspectorTab, ToolRailTab, UpdateState,
-    WorkspaceMode,
+    WorkspaceMode, detect_image_format,
 };
 use crate::theme::{
     RADIUS_CARD, RADIUS_PILL, ThemeColors, ThemeMode, mono_font, ui_font, ui_font_medium,
@@ -37,7 +37,7 @@ use crate::views::expert_mode::ExpertInspectorView;
 use crate::views::settings_modal::render_settings_modal;
 use crate::views::topbar::render_topbar;
 use crate::views::welcome::render_welcome_view;
-use crate::views::{ChunkEditorModalView, ScanlineModalView};
+use crate::views::{ChunkEditorModalView, ScanlineModalView, SimilarityModalView};
 
 /// Localized native window title matching the active UI language.
 pub fn localized_window_title(lang: Lang) -> &'static str {
@@ -154,6 +154,7 @@ pub struct LovelyPngApp {
     pub expert_inspector: Entity<ExpertInspectorView>,
     pub chunk_editor_modal: Entity<ChunkEditorModalView>,
     pub scanline_modal: Entity<ScanlineModalView>,
+    pub similarity_modal: Entity<SimilarityModalView>,
     pub focus_handle: FocusHandle,
     pub(crate) logo_img: Arc<RenderImage>,
     pub sample_thumbs: Vec<(String, Arc<RenderImage>)>,
@@ -175,6 +176,7 @@ pub struct LovelyPngApp {
     last_drawer_open: bool,
     last_chunk_editor_open: bool,
     last_scanline_modal_open: bool,
+    last_similarity_modal_open: bool,
 }
 
 impl LovelyPngApp {
@@ -259,6 +261,9 @@ impl LovelyPngApp {
                 let mut repaired_count = 0usize;
 
                 for tab in &mut s.tabs {
+                    if !tab.is_png() {
+                        continue;
+                    }
                     let before_dims = tab.doc.parse_ihdr().map(|i| (i.width, i.height));
                     match auto_repair_png(tab.raw_source_bytes.as_deref(), &tab.doc) {
                         Ok(result) => {
@@ -353,6 +358,7 @@ impl LovelyPngApp {
         let expert_inspector = cx.new(|cx| ExpertInspectorView::new(store.clone(), window, cx));
         let chunk_editor_modal = cx.new(|cx| ChunkEditorModalView::new(store.clone(), window, cx));
         let scanline_modal = cx.new(|cx| ScanlineModalView::new(store.clone(), window, cx));
+        let similarity_modal = cx.new(|cx| SimilarityModalView::new(store.clone(), window, cx));
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
@@ -376,6 +382,7 @@ impl LovelyPngApp {
             initial_drawer_open,
             initial_chunk_editor_open,
             initial_scanline_modal_open,
+            initial_similarity_modal_open,
         ) = {
             let s = store.read(cx);
             (
@@ -388,6 +395,7 @@ impl LovelyPngApp {
                 s.prefs.drawer_open,
                 s.prefs.chunk_editor_modal.is_some(),
                 s.prefs.scanline_modal_open,
+                s.prefs.similarity_modal_open,
             )
         };
 
@@ -400,6 +408,7 @@ impl LovelyPngApp {
             expert_inspector,
             chunk_editor_modal,
             scanline_modal,
+            similarity_modal,
             focus_handle,
             logo_img,
             sample_thumbs,
@@ -421,6 +430,7 @@ impl LovelyPngApp {
             last_drawer_open: initial_drawer_open,
             last_chunk_editor_open: initial_chunk_editor_open,
             last_scanline_modal_open: initial_scanline_modal_open,
+            last_similarity_modal_open: initial_similarity_modal_open,
         };
 
         app.sync_toast_timer(&store, cx);
@@ -453,20 +463,19 @@ impl LovelyPngApp {
                 .get(&tab.id)
                 .is_none_or(|(cached_rev, _)| *cached_rev != rev);
             if needs_update {
-                let is_damaged = !tab.doc.signature_valid
-                    || tab.doc.chunks.iter().any(|c| !c.crc_valid)
-                    || diagnose_png_repair(None, &tab.doc).is_damaged;
-                let has_privacy = !scan_privacy_report(&tab.doc).items.is_empty();
-                self.tab_health_cache.insert(
-                    tab.id,
-                    (
-                        rev,
-                        TabHealthStatus {
-                            is_damaged,
-                            has_privacy,
-                        },
-                    ),
-                );
+                let status = if !tab.is_png() {
+                    TabHealthStatus::default()
+                } else {
+                    let is_damaged = !tab.doc.signature_valid
+                        || tab.doc.chunks.iter().any(|c| !c.crc_valid)
+                        || diagnose_png_repair(None, &tab.doc).is_damaged;
+                    let has_privacy = !scan_privacy_report(&tab.doc).items.is_empty();
+                    TabHealthStatus {
+                        is_damaged,
+                        has_privacy,
+                    }
+                };
+                self.tab_health_cache.insert(tab.id, (rev, status));
             }
         }
     }
@@ -629,6 +638,7 @@ impl LovelyPngApp {
             if next {
                 s.close_chunk_editor_modal();
                 s.close_scanline_modal();
+                s.close_similarity_modal();
             }
             cx.notify();
         });
@@ -1018,19 +1028,39 @@ impl LovelyPngApp {
         });
     }
 
-    /// Opens a native multi-file picker (`rfd`) on the background executor so the UI stays fluid.
+    /// Opens a native multi-file picker (`rfd`) on a dedicated STA thread inside the background
+    /// executor so Windows COM STA never fails and the UI stays fluid.
     pub fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
         let lang = self.store.read(cx).prefs.lang;
-        let dialog_title = tr(lang, "选择 PNG / APNG 文件", "Open PNG / APNG Files").to_string();
+        let dialog_title = tr(lang, "选择图片文件", "Open Image Files").to_string();
+        let all_images_label = tr(
+            lang,
+            "图片文件 (PNG/JPG/WebP/BMP/GIF/TIFF)",
+            "Image Files (PNG/JPG/WebP/BMP/GIF/TIFF)",
+        )
+        .to_string();
 
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
                 .spawn(async move {
-                    rfd::FileDialog::new()
-                        .set_title(&dialog_title)
-                        .add_filter("PNG / APNG", &["png", "apng"])
-                        .pick_files()
+                    std::thread::spawn(move || {
+                        rfd::FileDialog::new()
+                            .set_title(&dialog_title)
+                            .add_filter(
+                                &all_images_label,
+                                &[
+                                    "png", "apng", "jpg", "jpeg", "webp", "bmp", "gif", "tif",
+                                    "tiff",
+                                ],
+                            )
+                            .add_filter("PNG / APNG", &["png", "apng"])
+                            .add_filter("JPEG / WebP", &["jpg", "jpeg", "webp"])
+                            .pick_files()
+                    })
+                    .join()
+                    .ok()
+                    .flatten()
                 })
                 .await;
 
@@ -1043,7 +1073,8 @@ impl LovelyPngApp {
         .detach();
     }
 
-    /// Reads and opens one or more local PNG / APNG files in new tabs with clear toast feedback.
+    /// Reads and opens one or more local image files (PNG, APNG, JPEG, WebP, BMP, GIF, TIFF)
+    /// in new tabs with clear toast feedback.
     pub fn open_files_from_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
@@ -1053,7 +1084,7 @@ impl LovelyPngApp {
             let lang = s.prefs.lang;
             let mut opened_titles = Vec::new();
             let mut rescued_files: Vec<(String, usize)> = Vec::new();
-            let mut skipped_non_png = Vec::new();
+            let mut skipped_unsupported = Vec::new();
             let mut last_error: Option<String> = None;
 
             for path in paths {
@@ -1077,11 +1108,12 @@ impl LovelyPngApp {
                     }
                 };
 
-                let has_png_ext = is_png_extension(&path);
+                let detected_fmt = detect_image_format(&bytes, Some(&path));
+                let has_supported_ext = is_supported_image_extension(&path);
                 let has_png_sig = bytes.starts_with(&PNG_SIGNATURE)
                     || bytes.windows(4).take(1024).any(|w| w == b"\x89PNG");
-                if !has_png_ext && !has_png_sig {
-                    skipped_non_png.push(file_name);
+                if detected_fmt == ImageSourceFormat::Other && !has_supported_ext && !has_png_sig {
+                    skipped_unsupported.push(file_name);
                     continue;
                 }
 
@@ -1117,10 +1149,10 @@ impl LovelyPngApp {
                         let rescued = rescued_files.len();
                         match lang {
                             Lang::Zh => format!(
-                                "已打开 {total_opened} 个 PNG 文件（其中 {rescued} 个经原始字节重同步抢救恢复）"
+                                "已打开 {total_opened} 个图片文件（其中 {rescued} 个经原始字节重同步抢救恢复）"
                             ),
                             Lang::En => format!(
-                                "Opened {total_opened} PNG files ({rescued} rescued via raw byte recovery)"
+                                "Opened {total_opened} image files ({rescued} rescued via raw byte recovery)"
                             ),
                         }
                     }
@@ -1132,18 +1164,22 @@ impl LovelyPngApp {
                     }
                 } else {
                     match lang {
-                        Lang::Zh => format!("已批量打开 {total_opened} 个 PNG 文件"),
-                        Lang::En => format!("Opened {total_opened} PNG files"),
+                        Lang::Zh => format!("已批量打开 {total_opened} 个图片文件"),
+                        Lang::En => format!("Opened {total_opened} image files"),
                     }
                 };
                 s.prefs.show_toast(ToastLevel::Success, msg);
             } else if let Some(err_msg) = last_error {
                 s.prefs.show_toast(ToastLevel::Error, err_msg);
-            } else if !skipped_non_png.is_empty() {
-                let first = &skipped_non_png[0];
+            } else if !skipped_unsupported.is_empty() {
+                let first = &skipped_unsupported[0];
                 let msg = match lang {
-                    Lang::Zh => format!("请拖入 PNG / APNG 格式文件（已忽略 `{first}`）"),
-                    Lang::En => format!("Only PNG / APNG files are supported (skipped `{first}`)"),
+                    Lang::Zh => format!(
+                        "暂不支持该文件格式（已忽略 `{first}`），支持 PNG / JPG / WebP / BMP / GIF / TIFF"
+                    ),
+                    Lang::En => format!(
+                        "Unsupported file format (skipped `{first}`). Supported: PNG / JPG / WebP / BMP / GIF / TIFF"
+                    ),
                 };
                 s.prefs.show_toast(ToastLevel::Warning, msg);
             }
@@ -1152,11 +1188,33 @@ impl LovelyPngApp {
         });
     }
 
+    /// Converts the active non-PNG generic image tab into a new editable lossless PNG tab.
+    pub fn convert_active_tab_to_png(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            if let Err(err) = s.convert_active_tab_to_png() {
+                s.prefs.show_toast(ToastLevel::Warning, err);
+            }
+            cx.notify();
+        });
+    }
+
     /// Saves or exports the active document tab.
+    ///
+    /// On non-PNG generic inspection tabs, converts the image into a new editable lossless PNG tab
+    /// instead of exporting raw PNG chunks.
     ///
     /// Checks `validate_document`: if spec errors exist and `safety_mode != FreeExperiment`,
     /// warns via Toast instead of writing a broken file. In `FreeExperiment`, exports raw bytes cleanly.
     pub fn save_active_tab(&mut self, save_as: bool, cx: &mut Context<Self>) {
+        let is_non_png = self
+            .store
+            .read(cx)
+            .active_tab()
+            .is_some_and(|tab| !tab.is_png());
+        if is_non_png {
+            self.convert_active_tab_to_png(cx);
+            return;
+        }
         let (lang, tab_snapshot) = {
             let store = self.store.read(cx);
             let lang = store.prefs.lang;
@@ -1234,17 +1292,22 @@ impl LovelyPngApp {
             } else {
                 cx.background_executor()
                     .spawn(async move {
-                        let mut dialog = rfd::FileDialog::new()
-                            .set_title(&dialog_title)
-                            .add_filter("PNG Image", &["png"])
-                            .add_filter("APNG Animation", &["apng"])
-                            .set_file_name(&suggested_name);
-                        if let Some(dir) = initial_dir {
-                            if dir.exists() {
-                                dialog = dialog.set_directory(dir);
+                        std::thread::spawn(move || {
+                            let mut dialog = rfd::FileDialog::new()
+                                .set_title(&dialog_title)
+                                .add_filter("PNG Image", &["png"])
+                                .add_filter("APNG Animation", &["apng"])
+                                .set_file_name(&suggested_name);
+                            if let Some(dir) = initial_dir {
+                                if dir.exists() {
+                                    dialog = dialog.set_directory(dir);
+                                }
                             }
-                        }
-                        dialog.save_file().map(ensure_png_extension)
+                            dialog.save_file().map(ensure_png_extension)
+                        })
+                        .join()
+                        .ok()
+                        .flatten()
                     })
                     .await
             };
@@ -1352,6 +1415,26 @@ impl LovelyPngApp {
                     cx.stop_propagation();
                     return;
                 }
+                "c" if mods.shift && !is_any_text_input_focused(window) => {
+                    let changed = self.store.update(cx, |s, cx| {
+                        if s.prefs.similarity_modal_open {
+                            s.close_similarity_modal();
+                            cx.notify();
+                            true
+                        } else if s.active_tab().is_some() && !s.show_welcome_overlay {
+                            s.open_similarity_modal();
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if changed {
+                        window.focus(&self.focus_handle);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 "," => {
                     self.toggle_settings(window, cx);
                     cx.stop_propagation();
@@ -1383,6 +1466,11 @@ impl LovelyPngApp {
                     return;
                 }
                 "6" => {
+                    self.select_rail_tab(ToolRailTab::AiDetect, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "7" => {
                     self.select_rail_tab(ToolRailTab::Repair, window, cx);
                     cx.stop_propagation();
                     return;
@@ -1398,6 +1486,7 @@ impl LovelyPngApp {
                         if s.prefs.settings_open
                             || s.prefs.chunk_editor_modal.is_some()
                             || s.prefs.scanline_modal_open
+                            || s.prefs.similarity_modal_open
                             || s.show_welcome_overlay
                         {
                             return false;
@@ -1431,6 +1520,10 @@ impl LovelyPngApp {
                             s.close_scanline_modal();
                             cx.notify();
                             true
+                        } else if s.prefs.similarity_modal_open {
+                            s.close_similarity_modal();
+                            cx.notify();
+                            true
                         } else {
                             false
                         }
@@ -1461,8 +1554,8 @@ impl LovelyPngApp {
     }
 
     /// Renders the 56px far-left Calm Icon Rail organized into 3 semantic groups
-    /// (`结构` / `图像` / `检测`), optional rose/amber health dots, subtle 3px active left
-    /// accent bar, and 2 bottom global controls (`Home` and `Settings`).
+    /// (`结构` / `图像` / `检测`), optional rose/amber/accent indicator dots, subtle 3px active
+    /// left accent bar, and 2 bottom global controls (`Home` and `Settings`).
     #[allow(clippy::too_many_arguments)]
     fn render_icon_rail(
         &self,
@@ -1475,8 +1568,23 @@ impl LovelyPngApp {
         has_update_badge: bool,
         has_tabs: bool,
         active_health: TabHealthStatus,
+        active_ai_confirmed: bool,
+        viewport_h: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let compact_rail = viewport_h > 0.0 && viewport_h < 560.0;
+        let btn_size = if compact_rail { 34.0 } else { 40.0 };
+        let btn_radius = if compact_rail { 8.0 } else { 10.0 };
+        let icon_size = if compact_rail { 16.0 } else { 18.0 };
+        let settings_icon_size = if compact_rail { 18.0 } else { 20.0 };
+        let section_gap = if compact_rail { 2.0 } else { 4.0 };
+        let divider_my = if compact_rail { 2.0 } else { 4.0 };
+        let bottom_gap = if compact_rail { 4.0 } else { 6.0 };
+        let rail_py = if compact_rail { 6.0 } else { 8.0 };
+        let indicator_h = if compact_rail { 18.0 } else { 22.0 };
+        let bottom_indicator_h = if compact_rail { 16.0 } else { 20.0 };
+        let dot_inset = if compact_rail { 4.0 } else { 6.0 };
+
         let rail_groups: &[(&str, &str, &[ToolRailTab])] = &[
             ("结构", "STR", ToolRailTab::STRUCTURE_TABS),
             ("图像", "IMG", ToolRailTab::IMAGE_TABS),
@@ -1493,15 +1601,20 @@ impl LovelyPngApp {
         let mut btn_idx = 0usize;
         for (group_idx, &(group_zh, group_en, tabs)) in rail_groups.iter().enumerate() {
             if group_idx > 0 {
-                top_group =
-                    top_group.child(div().w(px(24.0)).h(px(1.0)).bg(theme.border).my(px(4.0)));
+                top_group = top_group.child(
+                    div()
+                        .w(px(24.0))
+                        .h(px(1.0))
+                        .bg(theme.border)
+                        .my(px(divider_my)),
+                );
             }
 
             let mut section = div()
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(section_gap))
                 .w_full()
                 .child(
                     div()
@@ -1518,6 +1631,7 @@ impl LovelyPngApp {
                     ToolRailTab::Privacy if has_tabs && active_health.has_privacy => {
                         Some(theme.warning)
                     }
+                    ToolRailTab::AiDetect if has_tabs && active_ai_confirmed => Some(theme.accent),
                     ToolRailTab::Repair if has_tabs && active_health.is_damaged => {
                         Some(theme.danger)
                     }
@@ -1565,8 +1679,8 @@ impl LovelyPngApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(40.0))
-                    .rounded(px(10.0))
+                    .size(px(btn_size))
+                    .rounded(px(btn_radius))
                     .bg(bg)
                     .border_1()
                     .border_color(border)
@@ -1579,15 +1693,15 @@ impl LovelyPngApp {
                         this.select_rail_tab(tab, window, cx);
                     }))
                     .child(
-                        icon(icon_name, 18.0, icon_color)
+                        icon(icon_name, icon_size, icon_color)
                             .group_hover(group_name, move |s| s.text_color(hover_icon_color)),
                     )
                     .when_some(badge_dot, |el, dot_color| {
                         el.child(
                             div()
                                 .absolute()
-                                .top(px(6.0))
-                                .right(px(6.0))
+                                .top(px(dot_inset))
+                                .right(px(dot_inset))
                                 .size(px(7.0))
                                 .rounded(px(RADIUS_PILL))
                                 .bg(dot_color)
@@ -1608,7 +1722,7 @@ impl LovelyPngApp {
                                 .absolute()
                                 .left_0()
                                 .w(px(3.0))
-                                .h(px(22.0))
+                                .h(px(indicator_h))
                                 .rounded_r(px(3.0))
                                 .bg(theme.accent),
                         )
@@ -1664,7 +1778,7 @@ impl LovelyPngApp {
                         .absolute()
                         .left_0()
                         .w(px(3.0))
-                        .h(px(20.0))
+                        .h(px(bottom_indicator_h))
                         .rounded_r(px(3.0))
                         .bg(theme.accent),
                 )
@@ -1676,8 +1790,8 @@ impl LovelyPngApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(40.0))
-                    .rounded(px(10.0))
+                    .size(px(btn_size))
+                    .rounded(px(btn_radius))
                     .bg(home_bg)
                     .border_1()
                     .border_color(home_border)
@@ -1690,7 +1804,7 @@ impl LovelyPngApp {
                         this.toggle_welcome_overlay(window, cx);
                     }))
                     .child(
-                        icon(IconName::Home, 18.0, home_icon_col)
+                        icon(IconName::Home, icon_size, home_icon_col)
                             .group_hover(home_group, move |s| s.text_color(home_hover_icon)),
                     ),
             );
@@ -1735,7 +1849,7 @@ impl LovelyPngApp {
                         .absolute()
                         .left_0()
                         .w(px(3.0))
-                        .h(px(20.0))
+                        .h(px(bottom_indicator_h))
                         .rounded_r(px(3.0))
                         .bg(theme.accent),
                 )
@@ -1748,8 +1862,8 @@ impl LovelyPngApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(40.0))
-                    .rounded(px(10.0))
+                    .size(px(btn_size))
+                    .rounded(px(btn_radius))
                     .bg(settings_bg)
                     .border_1()
                     .border_color(settings_border)
@@ -1762,17 +1876,17 @@ impl LovelyPngApp {
                         this.toggle_settings(window, cx);
                     }))
                     .child(
-                        icon(IconName::Settings, 20.0, settings_icon_col).group_hover(
-                            settings_group,
-                            move |s| s.text_color(settings_hover_icon),
-                        ),
+                        icon(IconName::Settings, settings_icon_size, settings_icon_col)
+                            .group_hover(settings_group, move |s| {
+                                s.text_color(settings_hover_icon)
+                            }),
                     )
                     .when(has_update_badge, |el| {
                         el.child(
                             div()
                                 .absolute()
-                                .top(px(6.0))
-                                .right(px(6.0))
+                                .top(px(dot_inset))
+                                .right(px(dot_inset))
                                 .size(px(7.0))
                                 .rounded(px(RADIUS_PILL))
                                 .bg(theme.success)
@@ -1786,9 +1900,15 @@ impl LovelyPngApp {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(bottom_gap))
             .w_full()
-            .child(div().w(px(24.0)).h(px(1.0)).bg(theme.border).mb(px(4.0)))
+            .child(
+                div()
+                    .w(px(24.0))
+                    .h(px(1.0))
+                    .bg(theme.border)
+                    .mb(px(divider_my)),
+            )
             .child(home_row)
             .child(settings_row);
 
@@ -1797,10 +1917,11 @@ impl LovelyPngApp {
             .w(px(56.0))
             .h_full()
             .flex_shrink_0()
+            .overflow_hidden()
             .bg(theme.card_bg)
             .border_r_1()
             .border_color(theme.border)
-            .py(px(8.0))
+            .py(px(rail_py))
             .flex()
             .flex_col()
             .items_center()
@@ -1817,7 +1938,13 @@ fn rail_tab_meta(tab: ToolRailTab) -> (IconName, &'static str, &'static str, &'s
         ToolRailTab::Palette => (IconName::Palette, "色彩与调色板", "Palette", "Ctrl+3"),
         ToolRailTab::Optimize => (IconName::Sparkles, "优化与动图", "Optimize & APNG", "Ctrl+4"),
         ToolRailTab::Forensics => (IconName::Scan, "深度分析", "Deep Analysis", "Ctrl+5"),
-        ToolRailTab::Repair => (IconName::Wrench, "智能修复", "Smart Repair", "Ctrl+6"),
+        ToolRailTab::AiDetect => (
+            IconName::Cpu,
+            "AI 生成图片识别",
+            "AI Image Detection",
+            "Ctrl+6",
+        ),
+        ToolRailTab::Repair => (IconName::Wrench, "智能修复", "Smart Repair", "Ctrl+7"),
     }
 }
 
@@ -1848,9 +1975,11 @@ impl Render for LovelyPngApp {
             settings_open,
             chunk_editor_open,
             scanline_modal_open,
+            similarity_modal_open,
             has_update_badge,
             has_tabs,
             active_tab_id,
+            active_ai_confirmed,
             show_welcome,
             mode_seq,
             toast,
@@ -1865,9 +1994,14 @@ impl Render for LovelyPngApp {
                 store.prefs.settings_open,
                 store.prefs.chunk_editor_modal.is_some(),
                 store.prefs.scanline_modal_open,
+                store.prefs.similarity_modal_open,
                 store.prefs.update_state.has_actionable_update(),
                 !store.tabs.is_empty(),
                 store.active_tab().map(|t| t.id),
+                store
+                    .active_tab()
+                    .and_then(|t| t.ai_detect_cache.as_ref())
+                    .is_some_and(|c| c.report.verdict == AiVerdict::ConfirmedAi),
                 store.show_welcome_overlay,
                 store.mode_transition_seq,
                 store.prefs.toast.clone(),
@@ -1876,8 +2010,10 @@ impl Render for LovelyPngApp {
 
         // Prevent dangling focus on an unmounted `BentoTextInput` whenever the active panel,
         // drawer visibility, modal state, tab, or welcome gallery changes.
+        let similarity_just_closed = self.last_similarity_modal_open && !similarity_modal_open;
         let modal_closed = (self.last_chunk_editor_open && !chunk_editor_open)
-            || (self.last_scanline_modal_open && !scanline_modal_open);
+            || (self.last_scanline_modal_open && !scanline_modal_open)
+            || similarity_just_closed;
         if mode != self.last_workspace_mode
             || active_tab_id != self.last_active_tab_id
             || show_welcome != self.last_show_welcome
@@ -1894,13 +2030,16 @@ impl Render for LovelyPngApp {
         }
         self.last_chunk_editor_open = chunk_editor_open;
         self.last_scanline_modal_open = scanline_modal_open;
+        self.last_similarity_modal_open = similarity_modal_open;
 
         let welcome_visible = show_welcome || !has_tabs;
         let active_health = active_tab_id
             .map(|id| self.tab_health(id))
             .unwrap_or_default();
 
-        let viewport_w = f32::from(window.viewport_size().width);
+        let viewport = window.viewport_size();
+        let viewport_w = f32::from(viewport.width);
+        let viewport_h = f32::from(viewport.height);
         let drawer_w = if viewport_w > 0.0 && viewport_w < 1220.0 {
             296.0
         } else {
@@ -1918,6 +2057,8 @@ impl Render for LovelyPngApp {
             has_update_badge,
             has_tabs,
             active_health,
+            active_ai_confirmed,
+            viewport_h,
             cx,
         );
 
@@ -1928,7 +2069,7 @@ impl Render for LovelyPngApp {
                 | ToolRailTab::Palette
                 | ToolRailTab::Optimize
                 | ToolRailTab::Privacy => self.easy_mode.clone().into_any_element(),
-                ToolRailTab::Repair | ToolRailTab::Forensics => {
+                ToolRailTab::Forensics | ToolRailTab::AiDetect | ToolRailTab::Repair => {
                     self.expert_inspector.clone().into_any_element()
                 }
             };
@@ -2033,7 +2174,7 @@ impl Render for LovelyPngApp {
                     .child(right_stage),
             )
             // Subtle floating OS file-drop banner when dragging external files over the window
-            .when(self.is_dragging_external, |root| {
+            .when(self.is_dragging_external && !similarity_modal_open, |root| {
                 root.child(
                     div()
                         .absolute()
@@ -2067,14 +2208,14 @@ impl Render for LovelyPngApp {
                                         .text_color(theme.text_primary)
                                         .child(tr(
                                             lang,
-                                            "松开鼠标即可在新标签页打开 PNG / APNG 文件",
-                                            "Release to open PNG / APNG files in new tabs",
+                                            "松开鼠标即可在新标签页打开图片（PNG / JPG / WebP / BMP / GIF / TIFF）",
+                                            "Release to open images in new tabs (PNG / JPG / WebP / BMP / GIF / TIFF)",
                                         )),
                                 ),
                         ),
                 )
             })
-            // Native V2 Settings (`设置`), Chunk Editor, and Scanline Workbench modal overlays
+            // Native V2 Settings (`设置`), Chunk Editor, Scanline, and Similarity modal overlays
             .when(settings_open, |root| {
                 root.child(render_settings_modal(self, window, cx))
             })
@@ -2083,6 +2224,11 @@ impl Render for LovelyPngApp {
             })
             .when(scanline_modal_open, |root| {
                 root.child(self.scanline_modal.clone())
+            })
+            // Keep mounted on the closing frame too so `SimilarityModalView::render` releases
+            // cached preview GPU textures via `window.drop_image(...)`.
+            .when(similarity_modal_open || similarity_just_closed, |root| {
+                root.child(self.similarity_modal.clone())
             })
             // Floating Toast Overlay (top-right below titlebar, collision-free with canvas bottom pill)
             .when_some(toast, |root, toast_msg| {
@@ -2114,19 +2260,25 @@ fn open_bytes_with_raw_rescue(
     title: String,
     path: Option<PathBuf>,
     bytes: &[u8],
-) -> Result<OpenBytesOutcome, CoreError> {
-    match store.open_bytes(title.clone(), path.clone(), bytes) {
+) -> Result<OpenBytesOutcome, String> {
+    let fmt = detect_image_format(bytes, path.as_deref());
+    match store.open_any_image_bytes(title.clone(), path.clone(), bytes) {
         Ok(_) => Ok(OpenBytesOutcome::Opened),
-        Err(orig_err) => match repair_raw_file_bytes(bytes) {
-            Ok((recovered_doc, actions)) => {
-                let idx = store.open_document(title, path, false, recovered_doc);
-                if let Some(tab) = store.tabs.get_mut(idx) {
-                    tab.raw_source_bytes = Some(bytes.to_vec());
+        Err(orig_err) => {
+            let maybe_damaged_png = fmt == ImageSourceFormat::Png
+                || bytes.starts_with(&PNG_SIGNATURE)
+                || bytes.windows(4).take(1024).any(|w| w == b"\x89PNG");
+            if maybe_damaged_png {
+                if let Ok((recovered_doc, actions)) = repair_raw_file_bytes(bytes) {
+                    let idx = store.open_document(title, path, false, recovered_doc);
+                    if let Some(tab) = store.tabs.get_mut(idx) {
+                        tab.raw_source_bytes = Some(bytes.to_vec());
+                    }
+                    return Ok(OpenBytesOutcome::RescuedByRawRepair(actions.len()));
                 }
-                Ok(OpenBytesOutcome::RescuedByRawRepair(actions.len()))
             }
-            Err(_) => Err(orig_err),
-        },
+            Err(orig_err)
+        }
     }
 }
 
@@ -2169,6 +2321,18 @@ fn is_png_extension(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("apng"))
 }
 
+fn is_supported_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "apng" | "jpg" | "jpeg" | "jpe" | "jfif" | "webp" | "bmp" | "dib" | "gif"
+                    | "tif" | "tiff"
+            )
+        })
+}
+
 fn ensure_png_extension(path: PathBuf) -> PathBuf {
     if is_png_extension(&path) {
         path
@@ -2198,5 +2362,119 @@ fn sanitize_suggested_filename(title: &str) -> String {
         base.to_string()
     } else {
         format!("{base}.png")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rail_tab_meta_shortcuts_match_visual_order_ctrl_1_to_7() {
+        let visual_tabs: Vec<ToolRailTab> = ToolRailTab::STRUCTURE_TABS
+            .iter()
+            .chain(ToolRailTab::IMAGE_TABS.iter())
+            .chain(ToolRailTab::ANALYSIS_TABS.iter())
+            .copied()
+            .collect();
+
+        assert_eq!(
+            visual_tabs,
+            vec![
+                ToolRailTab::Blocks,
+                ToolRailTab::Privacy,
+                ToolRailTab::Palette,
+                ToolRailTab::Optimize,
+                ToolRailTab::Forensics,
+                ToolRailTab::AiDetect,
+                ToolRailTab::Repair,
+            ]
+        );
+
+        for (idx, tab) in visual_tabs.iter().enumerate() {
+            let (icon_name, zh, en, shortcut) = rail_tab_meta(*tab);
+            assert_eq!(shortcut, format!("Ctrl+{}", idx + 1));
+            assert!(!zh.contains('!') && !zh.contains('！'));
+            assert!(!en.contains('!') && !en.contains('！'));
+            if *tab == ToolRailTab::AiDetect {
+                assert_eq!(icon_name, IconName::Cpu);
+            }
+        }
+    }
+
+    #[test]
+    fn supported_image_extensions_cover_all_multiformat_targets() {
+        for ext in [
+            "png", "PNG", "apng", "jpg", "JPG", "jpeg", "JPEG", "webp", "WEBP", "bmp", "gif",
+            "tif", "tiff",
+        ] {
+            let p = PathBuf::from(format!("sample.{ext}"));
+            assert!(
+                is_supported_image_extension(&p),
+                "expected extension .{ext} to be supported"
+            );
+        }
+        for ext in ["txt", "pdf", "zip", "rs"] {
+            let p = PathBuf::from(format!("file.{ext}"));
+            assert!(
+                !is_supported_image_extension(&p),
+                "expected extension .{ext} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn open_bytes_with_raw_rescue_routes_jpeg_and_png_cleanly() {
+        let mut store = AppStore::new();
+
+        // 1. Encode a tiny 4x4 JPEG in memory and verify it opens as a generic inspection tab.
+        let mut jpeg_bytes = Vec::new();
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([42, 128, 220]));
+        let mut cursor = std::io::Cursor::new(&mut jpeg_bytes);
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut cursor, image::ImageFormat::Jpeg)
+            .expect("encode test jpeg");
+
+        let outcome = open_bytes_with_raw_rescue(
+            &mut store,
+            "photo.jpg".to_string(),
+            Some(PathBuf::from("photo.jpg")),
+            &jpeg_bytes,
+        )
+        .expect("open jpeg via multi-format route");
+        assert!(matches!(outcome, OpenBytesOutcome::Opened));
+        assert_eq!(store.tabs.len(), 1);
+        assert_eq!(store.tabs[0].source_format, ImageSourceFormat::Jpeg);
+        assert!(!store.tabs[0].is_png());
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::AiDetect);
+        assert!(store.prefs.drawer_open);
+
+        // 2. Convert that JPEG tab into a lossless PNG tab and verify editable PNG state.
+        let new_idx = store
+            .convert_active_tab_to_png()
+            .expect("convert active jpeg tab to png");
+        assert_eq!(new_idx, 1);
+        assert!(store.tabs[1].is_png());
+        assert_eq!(store.tabs[1].source_format, ImageSourceFormat::Png);
+        assert_eq!(store.prefs.active_rail_tab, ToolRailTab::Blocks);
+
+        // 3. Verify tab format badge mapping for all formats.
+        use crate::views::topbar::tab_format_badge_label;
+        assert_eq!(tab_format_badge_label(ImageSourceFormat::Png), None);
+        assert_eq!(tab_format_badge_label(ImageSourceFormat::Jpeg), Some("JPG"));
+        assert_eq!(
+            tab_format_badge_label(ImageSourceFormat::Webp),
+            Some("WEBP")
+        );
+        assert_eq!(tab_format_badge_label(ImageSourceFormat::Bmp), Some("BMP"));
+        assert_eq!(tab_format_badge_label(ImageSourceFormat::Gif), Some("GIF"));
+        assert_eq!(
+            tab_format_badge_label(ImageSourceFormat::Tiff),
+            Some("TIFF")
+        );
+        assert_eq!(
+            tab_format_badge_label(ImageSourceFormat::Other),
+            Some("IMG")
+        );
     }
 }

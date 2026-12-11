@@ -28,7 +28,7 @@ use lovely_png_core::optimize::{
 };
 use lovely_png_core::{
     ChrmInfo, ChunkCategory, ChunkId, ChunkType, ColorType, DecodeOutput, EditSafetyMode, IhdrInfo,
-    PngChunk, PngDocument, PresetBlockKind, PreviewOptions, RgbaImageBuffer,
+    ImageSourceFormat, PngChunk, PngDocument, PresetBlockKind, PreviewOptions, RgbaImageBuffer,
     apply_preset_block_to_doc, compute_crc, decode_document, evaluate_chunk_drop,
     list_preset_blocks,
 };
@@ -651,7 +651,7 @@ impl EasyModeView {
 
         let (theme, lang, rail_tab, active_key) = {
             let s = self.store.read(cx);
-            let key = s.active_tab().map(|t| (t.id, t.render_revision));
+            let key = s.active_tab().map(|t| (t.id, t.render_revision, t.is_png()));
             (
                 s.prefs.theme_colors(),
                 s.prefs.lang,
@@ -674,7 +674,7 @@ impl EasyModeView {
         self.ai_negative_input
             .update(cx, |inp, _| inp.set_theme(theme));
 
-        let Some((tab_id, render_revision)) = active_key else {
+        let Some((tab_id, render_revision, is_png)) = active_key else {
             if let Some(mut old) = self.cache.take() {
                 old.drop_thumbnails(window);
             }
@@ -686,6 +686,13 @@ impl EasyModeView {
             self.expanded_run_keys.clear();
             return;
         };
+
+        if !is_png {
+            if let Some(mut old) = self.cache.take() {
+                old.drop_thumbnails(window);
+            }
+            return;
+        }
 
         let cache_matches = self
             .cache
@@ -783,6 +790,156 @@ impl EasyModeView {
             });
             self.ai_synced_snapshot = Some(next_snapshot);
         }
+    }
+
+    /// Renders a calm V2 notice card in PNG-only drawers when a generic non-PNG image tab is active.
+    fn render_non_png_notice_card(
+        &self,
+        source_format: ImageSourceFormat,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let fmt_label = source_format.label();
+        let headline = match lang {
+            Lang::Zh => format!("当前打开的是 {fmt_label} 通用图像（只读检测模式）"),
+            Lang::En => format!("{fmt_label} Generic Image (Read-Only Analysis Mode)"),
+        };
+        let description = tr(
+            lang,
+            "当前面板用于 PNG 数据块、调色板与结构编辑。此图像完整支持 AI 识别与图像相似度对比，也可一键转为无损 PNG 标签页进行深度编辑。",
+            "This panel edits native PNG chunks, palettes, and metadata. Full AI detection and image similarity comparison are available, or convert to a lossless PNG tab to edit.",
+        );
+        let supported_line = tr(
+            lang,
+            "完整支持 AI 识别与图像相似度对比",
+            "Full support for AI detection and image similarity comparison",
+        );
+
+        drawer_section_last().pt(px(20.0)).child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.0))
+                .w_full()
+                .min_w_0()
+                .px(px(14.0))
+                .py(px(18.0))
+                .rounded(px(12.0))
+                .bg(theme.subcard_bg)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(38.0))
+                        .rounded(px(10.0))
+                        .bg(theme.indigo_soft)
+                        .child(icon(IconName::Image, 18.0, theme.indigo)),
+                )
+                .child(
+                    pill_badge(
+                        format!("{fmt_label} · {}", tr(lang, "通用图像", "Generic Image")),
+                        theme.indigo_soft,
+                        theme.indigo,
+                    )
+                    .px(px(8.0))
+                    .py(px(2.5)),
+                )
+                .child(
+                    div()
+                        .font(ui_font_semibold())
+                        .text_size(px(13.0))
+                        .line_height(px(18.5))
+                        .text_color(theme.text_primary)
+                        .text_center()
+                        .w_full()
+                        .child(headline),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(px(17.5))
+                        .text_color(theme.text_secondary)
+                        .text_center()
+                        .w_full()
+                        .child(description),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(9.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(theme.card_bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .child(icon(IconName::CheckCircle, 12.5, theme.success))
+                        .child(
+                            div()
+                                .font(ui_font_medium())
+                                .text_size(px(11.0))
+                                .line_height(px(15.0))
+                                .text_color(theme.text_secondary)
+                                .flex_1()
+                                .min_w_0()
+                                .child(supported_line),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.0))
+                        .w_full()
+                        .min_w_0()
+                        .pt(px(4.0))
+                        .child(
+                            rounded_button_with_icon(
+                                "v2-easy-non-png-go-ai",
+                                IconName::Cpu,
+                                tr(lang, "前往 AI 识别", "Open AI Detection"),
+                                ButtonVariant::Primary,
+                                false,
+                                theme,
+                            )
+                            .w_full()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |store, cx| {
+                                    store.open_rail_tab(ToolRailTab::AiDetect);
+                                    cx.notify();
+                                });
+                            })),
+                        )
+                        .child(
+                            rounded_button_with_icon(
+                                "v2-easy-non-png-convert",
+                                IconName::RefreshCw,
+                                tr(lang, "转为 PNG 标签页编辑", "Convert to PNG Tab"),
+                                ButtonVariant::Secondary,
+                                false,
+                                theme,
+                            )
+                            .w_full()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |store, cx| {
+                                    if let Err(err) = store.convert_active_tab_to_png() {
+                                        store.prefs.show_toast(ToastLevel::Error, err);
+                                    }
+                                    cx.notify();
+                                });
+                            })),
+                        ),
+                ),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -6560,8 +6717,9 @@ impl EasyModeView {
         } else {
             drawer_section_last()
         };
+        let ai_detect_strip = self.render_ai_detect_jump_strip(lang, theme, cx);
         let sec2 = if let Some(ai) = ai_opt {
-            self.render_ai_workshop_section(sec2_base, ai, lang, theme, cx)
+            self.render_ai_workshop_section(sec2_base, ai, ai_detect_strip, lang, theme, cx)
         } else {
             sec2_base
                 .child(drawer_section_header(
@@ -6569,6 +6727,7 @@ impl EasyModeView {
                     Some(tr(lang, "未检出", "None").into()),
                     theme,
                 ))
+                .child(ai_detect_strip)
                 .child(
                     div()
                         .text_xs()
@@ -6749,10 +6908,63 @@ impl EasyModeView {
             .when_some(sec3, |el, s| el.child(s))
     }
 
+    fn render_ai_detect_jump_strip(
+        &self,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let hover_bg = theme.indigo.opacity(if theme.is_dark { 0.26 } else { 0.14 });
+        div()
+            .id("v2-privacy-open-ai-detect")
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(theme.indigo_soft)
+            .border_1()
+            .border_color(theme.indigo.opacity(if theme.is_dark { 0.34 } else { 0.22 }))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.store.update(cx, |store, cx| {
+                    store.open_rail_tab(ToolRailTab::AiDetect);
+                    cx.notify();
+                });
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(icon(IconName::Cpu, 13.0, theme.indigo))
+                    .child(
+                        div()
+                            .font(ui_font_medium())
+                            .text_size(px(11.5))
+                            .text_color(theme.indigo)
+                            .min_w_0()
+                            .truncate()
+                            .child(tr(
+                                lang,
+                                "前往「AI 识别」查看多维鉴别报告 →",
+                                "Open AI Detect Report →",
+                            )),
+                    ),
+            )
+    }
+
     fn render_ai_workshop_section(
         &self,
         base: Div,
         ai: &AiGenerationInfo,
+        ai_detect_strip: Stateful<Div>,
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
@@ -6924,6 +7136,7 @@ impl EasyModeView {
                 )
                 .child(source_pills),
         )
+        .child(ai_detect_strip)
         .when(any_param, |el| el.child(params_wrap))
         .child(self.ai_positive_input.clone())
         .child(self.ai_negative_input.clone())
@@ -7074,6 +7287,8 @@ impl Render for EasyModeView {
             let s = self.store.read(cx);
             s.active_tab().map(|tab| {
                 (
+                    tab.is_png(),
+                    tab.source_format,
                     tab.original_disk_size(),
                     tab.doc.clone(),
                     tab.mod_decode.clone(),
@@ -7088,6 +7303,8 @@ impl Render for EasyModeView {
         };
 
         let Some((
+            is_png,
+            source_format,
             original_disk_size,
             doc,
             decoded,
@@ -7119,10 +7336,44 @@ impl Render for EasyModeView {
                         .p(px(20.0))
                         .text_xs()
                         .text_color(theme.text_muted)
-                        .child(tr(lang, "请先打开一张 PNG 图像", "Open a PNG image first")),
+                        .child(tr(lang, "请先打开一张图像", "Open an image first")),
                 )
                 .into_any_element();
         };
+
+        if !is_png {
+            let panel_title = match active_rail_tab {
+                ToolRailTab::Palette => tr(lang, "色彩与调色板", "Color & Palette"),
+                ToolRailTab::Optimize => tr(lang, "优化与动图", "Optimize & APNG"),
+                ToolRailTab::Privacy => tr(lang, "元数据与隐私", "Metadata & Privacy"),
+                _ => tr(lang, "块管理", "Chunk Manager"),
+            };
+            let panel_stats: SharedString = format!(
+                "{} · {}",
+                source_format.label(),
+                tr(lang, "只读", "Read-only")
+            )
+            .into();
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(theme.card_bg)
+                .overflow_hidden()
+                .child(self.render_drawer_header(panel_title, panel_stats, &theme, cx))
+                .child(
+                    div()
+                        .id("v2-drawer-creative-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll_handle)
+                        .pb(px(14.0))
+                        .child(self.render_non_png_notice_card(source_format, lang, &theme, cx)),
+                )
+                .into_any_element();
+        }
 
         let Some(cache) = self.cache.as_ref() else {
             return div().size_full().bg(theme.card_bg).into_any_element();

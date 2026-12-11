@@ -7,11 +7,15 @@ use gpui::{
     point, px, quad, rgb, size, transparent_black,
 };
 
+use lovely_png_core::ImageSourceFormat;
+
 use crate::app::{LovelyPngApp, build_studio_tooltip};
 use crate::components::{IconName, ToastLevel, bento_vdivider, icon};
 use crate::i18n::{Lang, tr};
 use crate::state::{DraggedChunk, DraggedPresetBlock};
-use crate::theme::{RADIUS_PILL, ThemeColors, ThemeMode, ui_font_medium, ui_font_semibold};
+use crate::theme::{
+    RADIUS_PILL, ThemeColors, ThemeMode, mono_font, ui_font_medium, ui_font_semibold,
+};
 
 /// Transparent LovelyPNG chibi mascot brand emblem (24px crisp V2 titlebar size).
 fn render_brand_logo(logo_img: &Arc<RenderImage>) -> Div {
@@ -245,6 +249,19 @@ fn hairline_vdivider(theme: &ThemeColors) -> Div {
     bento_vdivider(theme).h(px(16.0)).flex_shrink_0()
 }
 
+/// Returns a short uppercase format badge label for non-PNG tabs (`None` for native PNG tabs).
+pub(crate) const fn tab_format_badge_label(fmt: ImageSourceFormat) -> Option<&'static str> {
+    match fmt {
+        ImageSourceFormat::Png => None,
+        ImageSourceFormat::Jpeg => Some("JPG"),
+        ImageSourceFormat::Webp => Some("WEBP"),
+        ImageSourceFormat::Bmp => Some("BMP"),
+        ImageSourceFormat::Gif => Some("GIF"),
+        ImageSourceFormat::Tiff => Some("TIFF"),
+        ImageSourceFormat::Other => Some("IMG"),
+    }
+}
+
 /// Renders the 42px Ultra-Minimal V2 Custom Draggable Titlebar:
 /// - Left: Draggable 24px Brand + Interactive Multi-Tab Strip (with cross-tab drag-drop) + `+`
 /// - Center: Flexible Draggable Spacer (`WindowControlArea::Drag`)
@@ -270,8 +287,14 @@ pub fn render_topbar(
     let active_has_direct_path = store
         .active_tab()
         .is_some_and(|t| !t.is_sample && t.file_path.is_some());
+    let active_is_non_png = store.active_tab().is_some_and(|t| !t.is_png());
+    let active_non_png_fmt = store
+        .active_tab()
+        .filter(|t| !t.is_png())
+        .map(|t| t.source_format.label())
+        .unwrap_or("Image");
 
-    let tab_summaries: Vec<(u64, SharedString, bool, bool)> = store
+    let tab_summaries: Vec<(u64, SharedString, bool, bool, ImageSourceFormat)> = store
         .tabs
         .iter()
         .map(|t| {
@@ -281,6 +304,7 @@ pub fn render_topbar(
                 SharedString::from(t.title.clone()),
                 t.dirty,
                 health.is_damaged,
+                t.source_format,
             )
         })
         .collect();
@@ -338,9 +362,15 @@ pub fn render_topbar(
             }),
         );
 
-    for (idx, (tab_id, title, dirty, is_damaged)) in tab_summaries.into_iter().enumerate() {
+    for (idx, (tab_id, title, dirty, is_damaged, source_format)) in
+        tab_summaries.into_iter().enumerate()
+    {
         let is_active = active_idx == Some(idx) && !show_welcome;
-        let dot_color = if is_damaged {
+        let is_png = source_format == ImageSourceFormat::Png;
+        let format_badge = tab_format_badge_label(source_format);
+        let dot_color = if !is_png {
+            theme.accent
+        } else if is_damaged {
             theme.danger
         } else if dirty {
             theme.warning
@@ -372,6 +402,13 @@ pub fn render_topbar(
         let drop_bg = theme.accent_soft;
         let preset_drop_accent = theme.success;
         let preset_drop_bg = theme.success_soft;
+        let tab_max_w = if format_badge.is_some() {
+            if ultra_compact { 172.0 } else { 214.0 }
+        } else if ultra_compact {
+            152.0
+        } else {
+            190.0
+        };
 
         let tab_pill = div()
             .id(("topbar-tab", tab_id))
@@ -381,7 +418,7 @@ pub fn render_topbar(
             .h(px(28.0))
             .pl(px(9.0))
             .pr(px(5.0))
-            .max_w(px(if ultra_compact { 152.0 } else { 190.0 }))
+            .max_w(px(tab_max_w))
             .rounded(px(7.0))
             .bg(bg)
             .border_1()
@@ -391,7 +428,7 @@ pub fn render_topbar(
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
             .drag_over::<DraggedChunk>(move |s, _, _, _| {
-                if is_different_tab {
+                if is_different_tab && is_png {
                     s.border_2().border_color(drop_accent).bg(drop_bg)
                 } else {
                     s
@@ -402,6 +439,17 @@ pub fn render_topbar(
                 this.store.update(cx, |store, cx| {
                     if store.active_tab == Some(idx) {
                         store.clear_all_drag_simulations();
+                        cx.notify();
+                        return;
+                    }
+                    if store.tabs.get(idx).is_some_and(|t| !t.is_png()) {
+                        let lang = store.prefs.lang;
+                        let msg = tr(
+                            lang,
+                            "非 PNG 标签页不支持直接套用 PNG 数据块，请先转为 PNG",
+                            "Cannot transfer PNG chunks into a non-PNG tab. Convert it to PNG first",
+                        );
+                        store.prefs.show_toast(ToastLevel::Warning, msg);
                         cx.notify();
                         return;
                     }
@@ -417,14 +465,29 @@ pub fn render_topbar(
                 });
             }))
             .drag_over::<DraggedPresetBlock>(move |s, _, _, _| {
-                s.border_2()
-                    .border_color(preset_drop_accent)
-                    .bg(preset_drop_bg)
+                if is_png {
+                    s.border_2()
+                        .border_color(preset_drop_accent)
+                        .bg(preset_drop_bg)
+                } else {
+                    s
+                }
             })
             .on_drop(cx.listener(
                 move |this, dragged: &DraggedPresetBlock, _window, cx| {
                     cx.stop_propagation();
                     this.store.update(cx, |store, cx| {
+                        if store.tabs.get(idx).is_some_and(|t| !t.is_png()) {
+                            let lang = store.prefs.lang;
+                            let msg = tr(
+                                lang,
+                                "非 PNG 标签页不支持直接套用预设块，请先转为 PNG",
+                                "Cannot apply PNG preset blocks to a non-PNG tab. Convert it to PNG first",
+                            );
+                            store.prefs.show_toast(ToastLevel::Warning, msg);
+                            cx.notify();
+                            return;
+                        }
                         if let Err(err) = store.apply_preset_block_to_tab(idx, dragged.kind, None) {
                             let lang = store.prefs.lang;
                             let msg = match lang {
@@ -460,6 +523,24 @@ pub fn render_topbar(
                     .flex_1()
                     .child(title),
             )
+            .when_some(format_badge, |el, badge_label| {
+                el.child(
+                    div()
+                        .px(px(4.5))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(theme.slate_badge_bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .font(mono_font())
+                        .text_size(px(9.5))
+                        .line_height(px(12.0))
+                        .text_color(theme.slate_badge_fg)
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .child(badge_label),
+                )
+            })
             .child({
                 let close_group = SharedString::from(format!("topbar-tab-close-{tab_id}"));
                 div()
@@ -574,8 +655,12 @@ pub fn render_topbar(
     let open_group: SharedString = "topbar-open-group".into();
     let open_hover_bg = theme.subcard_bg;
     let open_hover_fg = theme.text_primary;
-    let open_tip: SharedString =
-        tr(lang, "打开本地 PNG / APNG 文件", "Open local PNG / APNG files").into();
+    let open_tip: SharedString = tr(
+        lang,
+        "打开本地图片（PNG / JPG / WebP / BMP / GIF / TIFF）",
+        "Open local images (PNG / JPG / WebP / BMP / GIF / TIFF)",
+    )
+    .into();
     let open_btn = div()
         .id("topbar-open")
         .group(open_group.clone())
@@ -606,18 +691,34 @@ pub fn render_topbar(
         )
         .child(tr(lang, "打开", "Open"));
 
-    let save_label = if active_has_direct_path {
-        tr(lang, "保存", "Save")
-    } else {
-        tr(lang, "导出", "Export")
-    };
+    let (save_icon, save_label, save_tip): (IconName, &'static str, SharedString) =
+        if has_tabs && active_is_non_png {
+            let tip = match lang {
+                Lang::Zh => format!("将当前 {active_non_png_fmt} 图像无损转换为可编辑 PNG 标签页"),
+                Lang::En => {
+                    format!("Convert this {active_non_png_fmt} image to an editable lossless PNG tab")
+                }
+            };
+            (
+                IconName::RefreshCw,
+                tr(lang, "转为 PNG", "Convert to PNG"),
+                SharedString::from(tip),
+            )
+        } else {
+            let label = if active_has_direct_path {
+                tr(lang, "保存", "Save")
+            } else {
+                tr(lang, "导出", "Export")
+            };
+            let tip = tr(
+                lang,
+                "保存或导出当前 PNG（Shift 点击另存为）",
+                "Save or export PNG (Shift+Click for Save As)",
+            )
+            .into();
+            (IconName::Download, label, tip)
+        };
     let save_hover_bg = theme.accent_hover;
-    let save_tip: SharedString = tr(
-        lang,
-        "保存或导出当前 PNG（Shift 点击另存为）",
-        "Save or export PNG (Shift+Click for Save As)",
-    )
-    .into();
     let mut save_btn = div()
         .id("topbar-save")
         .flex()
@@ -633,7 +734,7 @@ pub fn render_topbar(
         .text_xs()
         .whitespace_nowrap()
         .flex_shrink_0()
-        .child(icon(IconName::Download, 14.0, theme.text_on_accent))
+        .child(icon(save_icon, 14.0, theme.text_on_accent))
         .child(save_label);
 
     if has_tabs {
@@ -643,9 +744,13 @@ pub fn render_topbar(
             .tooltip(move |_window, cx| {
                 build_studio_tooltip(save_tip.clone(), Some("Ctrl+S"), &tip_theme, cx)
             })
-            .on_click(cx.listener(|this, ev: &ClickEvent, _window, cx| {
-                let save_as = ev.modifiers().shift;
-                this.save_active_tab(save_as, cx);
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _window, cx| {
+                if active_is_non_png {
+                    this.convert_active_tab_to_png(cx);
+                } else {
+                    let save_as = ev.modifiers().shift;
+                    this.save_active_tab(save_as, cx);
+                }
             }));
     } else {
         save_btn = save_btn.opacity(0.42).cursor_not_allowed();

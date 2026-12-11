@@ -1,3 +1,4 @@
+pub mod ai_detect;
 pub mod apng;
 pub mod carving;
 pub mod color_lab;
@@ -10,9 +11,16 @@ pub mod preset_blocks;
 pub mod repair;
 pub mod samples;
 pub mod scanline;
+pub mod similarity;
 pub mod types;
 pub mod validator;
 
+pub use ai_detect::{
+    detect_ai_generic_image, detect_ai_image, format_ai_report_summary, fuse_neural_result,
+    render_ai_visual_overlay, strip_all_ai_traces, AiCanvasVisualMode, AiDetectionReport,
+    AiEvidenceItem, AiEvidenceKind, AiEvidenceStrength, AiSignalScores, AiStripSummary, AiVerdict,
+    C2paInfo, ImageSourceFormat, NationalAigcInfo, NeuralModelResult, StealthWatermarkInfo,
+};
 pub use carving::*;
 pub use decoder::{
     build_png_document_from_rgba, decode_document, decode_document_fast_preview,
@@ -33,6 +41,12 @@ pub use scanline::{
     export_raw_unfiltered_scanlines, format_scanline_hex_lines, inspect_scanlines,
     patch_scanline_filter_bytes, reencode_idat_with_filter, zero_scanline_padding_bits,
     FilterReencodeResult, ScanlineReport, ScanlineRowInfo,
+};
+pub use similarity::{
+    align_image_pair, center_crop_rgba, compute_dhash, compute_image_similarity, compute_phash,
+    encode_rgba_to_png_bytes, format_similarity_report_text, render_similarity_diff_image,
+    resize_rgba_bilinear, SimilarityAlignMode, SimilarityDiffVisualMode, SimilarityReport,
+    SimilarityVerdict,
 };
 pub use types::*;
 pub use validator::{evaluate_chunk_drop, validate_document};

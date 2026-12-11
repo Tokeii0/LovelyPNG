@@ -362,7 +362,7 @@ pub fn render_welcome_view(
         3
     };
 
-    // Clean Dashed Local PNG Dropzone inside the header card
+    // Clean Dashed Local Image Dropzone inside the header card
     let drop_hover_border = theme.accent;
     let drop_hover_bg = theme.accent_soft;
     let dropzone = div()
@@ -419,7 +419,7 @@ pub fn render_welcome_view(
                         .text_size(px(13.0))
                         .line_height(px(18.0))
                         .text_color(theme.text_primary)
-                        .child(tr(lang, "选择本地 PNG", "Choose Local PNG")),
+                        .child(tr(lang, "选择本地图片", "Choose Local Image")),
                 )
                 .child(
                     div()
@@ -428,8 +428,8 @@ pub fn render_welcome_view(
                         .text_color(theme.text_muted)
                         .child(tr(
                             lang,
-                            "或拖放 PNG / APNG 文件到此处",
-                            "Or drop PNG / APNG files here",
+                            "或拖放 PNG / JPG / WebP / BMP 文件到此处",
+                            "Or drop PNG / JPG / WebP / BMP files here",
                         )),
                 ),
         );
@@ -494,8 +494,8 @@ pub fn render_welcome_view(
                                 .text_color(theme.text_secondary)
                                 .child(tr(
                                     lang,
-                                    "选择内置交互样本或拖入本地 PNG，在单焦点工作台中完成结构重组、调色、瘦身与智能修复。",
-                                    "Open a built-in sample or drop a local PNG to inspect chunks, tune palettes, optimize, and repair.",
+                                    "选择内置交互样本或拖入本地图片，在单焦点工作台中完成结构分析、调色、AI 识别与智能修复。",
+                                    "Open a built-in sample or drop a local image to inspect chunks, tune palettes, detect AI, and repair.",
                                 )),
                         ),
                 ),

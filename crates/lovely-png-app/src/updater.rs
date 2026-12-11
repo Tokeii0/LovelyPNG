@@ -1234,6 +1234,26 @@ const fn default_check_prereleases() -> bool {
     false
 }
 
+fn default_ai_model_preset() -> String {
+    "distilled_int8".to_string()
+}
+
+const fn default_ai_use_cn_mirror() -> bool {
+    false
+}
+
+const fn default_ai_tta_enabled() -> bool {
+    true
+}
+
+const fn default_ai_custom_model_path() -> Option<String> {
+    None
+}
+
+const fn default_ai_custom_logit_index() -> usize {
+    0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedSettings {
@@ -1247,6 +1267,16 @@ pub struct PersistedSettings {
     pub auto_check_updates: bool,
     #[serde(default = "default_check_prereleases")]
     pub check_prereleases: bool,
+    #[serde(default = "default_ai_model_preset")]
+    pub ai_model_preset: String,
+    #[serde(default = "default_ai_use_cn_mirror")]
+    pub ai_use_cn_mirror: bool,
+    #[serde(default = "default_ai_tta_enabled")]
+    pub ai_tta_enabled: bool,
+    #[serde(default = "default_ai_custom_model_path")]
+    pub ai_custom_model_path: Option<String>,
+    #[serde(default = "default_ai_custom_logit_index")]
+    pub ai_custom_logit_index: usize,
 }
 
 impl Default for PersistedSettings {
@@ -1257,6 +1287,11 @@ impl Default for PersistedSettings {
             safety_mode: default_safety_mode(),
             auto_check_updates: default_auto_check_updates(),
             check_prereleases: default_check_prereleases(),
+            ai_model_preset: default_ai_model_preset(),
+            ai_use_cn_mirror: default_ai_use_cn_mirror(),
+            ai_tta_enabled: default_ai_tta_enabled(),
+            ai_custom_model_path: default_ai_custom_model_path(),
+            ai_custom_logit_index: default_ai_custom_logit_index(),
         }
     }
 }
@@ -1371,8 +1406,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn current_version_is_bumped_to_0_0_2() {
-        assert_eq!(CURRENT_VERSION, "0.0.2");
+    fn current_version_is_bumped_to_0_0_3() {
+        assert_eq!(CURRENT_VERSION, "0.0.3");
         assert_eq!(GITHUB_OWNER, "Tokeii0");
         assert_eq!(GITHUB_REPO, "LovelyPNG");
         assert_eq!(GITHUB_REPO_URL, "https://github.com/Tokeii0/LovelyPNG");
@@ -1638,6 +1673,11 @@ mod tests {
             safety_mode: "free_experiment".to_string(),
             auto_check_updates: false,
             check_prereleases: true,
+            ai_model_preset: "smogy_int8".to_string(),
+            ai_use_cn_mirror: true,
+            ai_tta_enabled: false,
+            ai_custom_model_path: Some(r"C:\models\detector.onnx".to_string()),
+            ai_custom_logit_index: 1,
         };
         save_persisted_settings_to(&path, &custom).expect("save settings");
         assert_eq!(load_persisted_settings_from(&path), custom);
@@ -1650,7 +1690,7 @@ mod tests {
         save_persisted_settings_to(&path, &updated).expect("overwrite settings");
         assert_eq!(load_persisted_settings_from(&path), updated);
 
-        // Partial older JSON fills missing fields from defaults.
+        // Partial older JSON fills missing fields (including new ai_* fields) from defaults.
         fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
         let partial = load_persisted_settings_from(&path);
         assert_eq!(partial.theme, "dark");
@@ -1658,6 +1698,36 @@ mod tests {
         assert_eq!(partial.safety_mode, "guided");
         assert!(partial.auto_check_updates);
         assert!(!partial.check_prereleases);
+        assert_eq!(partial.ai_model_preset, "distilled_int8");
+        assert!(!partial.ai_use_cn_mirror);
+        assert!(partial.ai_tta_enabled);
+        assert_eq!(partial.ai_custom_model_path, None);
+        assert_eq!(partial.ai_custom_logit_index, 0);
+
+        // Legacy v0.0.2 settings.json (with all 5 old fields, zero ai_* fields) keeps old values
+        // intact while populating new ONNX defaults cleanly without resetting.
+        fs::write(
+            &path,
+            r#"{
+                "theme": "dark",
+                "lang": "en",
+                "safety_mode": "expert_warn",
+                "auto_check_updates": false,
+                "check_prereleases": true
+            }"#,
+        )
+        .unwrap();
+        let legacy = load_persisted_settings_from(&path);
+        assert_eq!(legacy.theme, "dark");
+        assert_eq!(legacy.lang, "en");
+        assert_eq!(legacy.safety_mode, "expert_warn");
+        assert!(!legacy.auto_check_updates);
+        assert!(legacy.check_prereleases);
+        assert_eq!(legacy.ai_model_preset, "distilled_int8");
+        assert!(!legacy.ai_use_cn_mirror);
+        assert!(legacy.ai_tta_enabled);
+        assert_eq!(legacy.ai_custom_model_path, None);
+        assert_eq!(legacy.ai_custom_logit_index, 0);
 
         // Corrupted JSON falls back cleanly to defaults.
         fs::write(&path, "{not valid json").unwrap();

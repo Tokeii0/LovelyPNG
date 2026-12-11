@@ -13,13 +13,16 @@ use gpui::{
     SharedString, Stateful, Task, WeakEntity, Window, bounds, canvas, div, fill, point, px, quad,
     rgb, rgba, size,
 };
+use lovely_png_core::similarity::{
+    SimilarityAlignMode, SimilarityVerdict, align_image_pair, compute_image_similarity,
+};
 use lovely_png_core::{
-    ChannelView, ChunkId, ChunkType, ColorType, DecodeOutput, DeepSearchTarget, OrderEffectNote,
-    PixelInspectorSample, PixelStegoLocation, PngDocument, PresetBlockKind, PreviewOptions,
-    RepairActionLog, RepairDiagnosis, RgbaImageBuffer, StegoOverlayVisualMode, ValidationSeverity,
-    apng, apply_preset_block_to_doc, auto_repair_png, decode_document,
-    decode_document_fast_preview, diagnose_png_repair, forensics, inspect_pixel,
-    list_preset_blocks, repair,
+    AiCanvasVisualMode, AiDetectionReport, ChannelView, ChunkId, ChunkType, ColorType,
+    DecodeOutput, DeepSearchTarget, ImageSourceFormat, OrderEffectNote, PixelInspectorSample,
+    PixelStegoLocation, PngDocument, PresetBlockKind, PreviewOptions, RepairActionLog,
+    RepairDiagnosis, RgbaImageBuffer, StegoOverlayVisualMode, ValidationSeverity, ai_detect, apng,
+    apply_preset_block_to_doc, auto_repair_png, decode_document, decode_document_fast_preview,
+    diagnose_png_repair, forensics, inspect_pixel, list_preset_blocks, render_diff_heatmap, repair,
 };
 
 use crate::components::bento::{bento_vdivider, floating_pill_bar, pill_badge, status_dot};
@@ -31,9 +34,9 @@ use crate::components::thumbnail::rgba_to_render_image;
 use crate::components::toast::ToastLevel;
 use crate::i18n::{Lang, filter_short_name, format_bytes, tr};
 use crate::state::{
-    ActiveStegoSpotlight, AppStore, CanvasOverlayMode, CompareMode, DocumentTab, DragInsertionTone,
-    DraggedApngFrame, DraggedPresetBlock, HoverPreviewEffect, LIVE_ALIGN_MAX_DIM,
-    LiveDimensionAlign, LiveDragPreview, ToolRailTab,
+    ActiveStegoSpotlight, AppStore, CanvasOverlayMode, CompareMode, CompareSimilaritySummary,
+    DocumentTab, DragInsertionTone, DraggedApngFrame, DraggedPresetBlock, HoverPreviewEffect,
+    LIVE_ALIGN_MAX_DIM, LiveDimensionAlign, LiveDragPreview, ToolRailTab, detect_image_format,
 };
 use crate::theme::{
     RADIUS_CARD, RADIUS_PILL, ThemeColors, mono_font, ui_font_medium, ui_font_semibold,
@@ -121,6 +124,7 @@ impl HoverPreviewBuild {
 /// Read-only frame snapshot extracted from the active `DocumentTab` during `CanvasView::render`.
 struct ActiveCanvasSnapshot {
     tab_id: u64,
+    is_png: bool,
     compare_mode: CompareMode,
     hold_original: bool,
     overlay_mode: CanvasOverlayMode,
@@ -158,6 +162,7 @@ struct ActiveCanvasSnapshot {
     bit_depth: u8,
     dpi_badge: Option<String>,
     external_name: Option<String>,
+    compare_similarity_summary: Option<CompareSimilaritySummary>,
     filter_stats: Option<forensics::FilterStats>,
     persistent_order_notes: Vec<OrderEffectNote>,
     persistent_partial_rows: Option<(u32, u32)>,
@@ -204,6 +209,12 @@ type StegoOverlayCacheEntry = (
     (u32, u32),
 );
 type StegoCarvedCacheEntry = ((u64, u64, u64), Arc<RenderImage>, (u32, u32));
+type AlignedDiffCacheEntry = (
+    (u64, u64, SimilarityAlignMode, (u32, u32), (u32, u32)),
+    Arc<RenderImage>,
+    (u32, u32),
+);
+type SimilaritySyncKey = (u64, u64, SimilarityAlignMode, bool, Option<String>);
 
 /// Compact grouped node in the floating PNG Structure Locator Bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,6 +336,8 @@ pub struct CanvasView {
     align_render_cache: Option<AlignRenderCacheEntry>,
     stego_overlay_cache: Option<StegoOverlayCacheEntry>,
     stego_carved_cache: Option<StegoCarvedCacheEntry>,
+    aligned_diff_cache: Option<AlignedDiffCacheEntry>,
+    similarity_sync_key: Option<SimilaritySyncKey>,
 
     // APNG live animation playback timer
     apng_task: Option<Task<()>>,
@@ -360,6 +373,8 @@ impl CanvasView {
             align_render_cache: None,
             stego_overlay_cache: None,
             stego_carved_cache: None,
+            aligned_diff_cache: None,
+            similarity_sync_key: None,
             apng_task: None,
             apng_playback_key: None,
             apng_strip_scroll: ScrollHandle::new(),
@@ -402,6 +417,12 @@ impl CanvasView {
         }
     }
 
+    fn clear_aligned_diff_cache(&mut self, window: &mut Window) {
+        if let Some((_, old_img, _)) = self.aligned_diff_cache.take() {
+            let _ = window.drop_image(old_img);
+        }
+    }
+
     fn sync_textures_and_caches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 0. If the previous paint frame hit a GPU texture error, immediately drop and rebuild
         //    ephemeral GPU textures outside paint so stale atlas state never lingers.
@@ -414,6 +435,7 @@ impl CanvasView {
             self.clear_align_render_cache(window);
             self.clear_stego_overlay_cache(window);
             self.clear_stego_carved_cache(window);
+            self.clear_aligned_diff_cache(window);
         }
 
         // 1. Ensure AppStore's base textures (orig_img, mod_img, diff_img) are fresh
@@ -427,6 +449,7 @@ impl CanvasView {
             store.active_tab().map(|tab| {
                 (
                     tab.id,
+                    tab.is_png(),
                     tab.render_revision,
                     tab.hover_revision,
                     tab.overlay_mode,
@@ -436,13 +459,15 @@ impl CanvasView {
             })
         };
 
-        let Some((tab_id, render_rev, hover_rev, overlay_mode, raw_apng_idx, live_align)) =
+        let Some((tab_id, is_png, render_rev, hover_rev, overlay_mode, raw_apng_idx, live_align)) =
             active_meta
         else {
             self.clear_apng_cache(window);
             self.clear_align_render_cache(window);
             self.clear_stego_overlay_cache(window);
             self.clear_stego_carved_cache(window);
+            self.clear_aligned_diff_cache(window);
+            self.similarity_sync_key = None;
             self.align_stream_cache = None;
             if self.drag_mode.is_align_drag() {
                 self.drag_mode = CanvasDragMode::None;
@@ -461,110 +486,127 @@ impl CanvasView {
             return;
         };
 
-        // 3. Synchronize APNG CPU frame cache whenever tab or document revision changes
-        let apng_matches = self
-            .apng_cache
-            .as_ref()
-            .is_some_and(|c| c.tab_id == tab_id && c.render_revision == render_rev);
-        if !apng_matches {
+        // 3. Synchronize APNG CPU frame cache whenever tab or document revision changes (PNG only)
+        if !is_png {
             self.clear_apng_cache(window);
-            let apng_decoded = {
-                let store = self.store.read(cx);
-                store.active_tab().and_then(|tab| {
-                    let info = apng::parse_apng_info(&tab.doc)?;
-                    if info.frames.is_empty() {
-                        return None;
-                    }
-                    match apng::decode_apng_frames_with_options(&tab.doc, &tab.preview_options) {
-                        Ok(decoded) if !decoded.is_empty() => {
-                            let frames = decoded
-                                .into_iter()
-                                .map(|f| (f.image, f.delay_ms, f.warnings, f.truncated))
-                                .collect();
-                            Some(ApngFrameCache {
+            self.apng_forensics_cache = None;
+            self.apng_task = None;
+            self.apng_playback_key = None;
+        } else {
+            let apng_matches = self
+                .apng_cache
+                .as_ref()
+                .is_some_and(|c| c.tab_id == tab_id && c.render_revision == render_rev);
+            if !apng_matches {
+                self.clear_apng_cache(window);
+                let apng_decoded = {
+                    let store = self.store.read(cx);
+                    store.active_tab().and_then(|tab| {
+                        let info = apng::parse_apng_info(&tab.doc)?;
+                        if info.frames.is_empty() {
+                            return None;
+                        }
+                        match apng::decode_apng_frames_with_options(&tab.doc, &tab.preview_options)
+                        {
+                            Ok(decoded) if !decoded.is_empty() => {
+                                let frames = decoded
+                                    .into_iter()
+                                    .map(|f| (f.image, f.delay_ms, f.warnings, f.truncated))
+                                    .collect();
+                                Some(ApngFrameCache {
+                                    tab_id,
+                                    render_revision: render_rev,
+                                    info,
+                                    frames,
+                                    active_gpu_frame: None,
+                                    decode_error: None,
+                                })
+                            }
+                            Ok(_) => Some(ApngFrameCache {
                                 tab_id,
                                 render_revision: render_rev,
                                 info,
-                                frames,
+                                frames: Vec::new(),
                                 active_gpu_frame: None,
-                                decode_error: None,
-                            })
+                                decode_error: Some("No decodable APNG frames".to_string()),
+                            }),
+                            Err(err) => Some(ApngFrameCache {
+                                tab_id,
+                                render_revision: render_rev,
+                                info,
+                                frames: Vec::new(),
+                                active_gpu_frame: None,
+                                decode_error: Some(err.to_string()),
+                            }),
                         }
-                        Ok(_) => Some(ApngFrameCache {
-                            tab_id,
-                            render_revision: render_rev,
-                            info,
-                            frames: Vec::new(),
-                            active_gpu_frame: None,
-                            decode_error: Some("No decodable APNG frames".to_string()),
-                        }),
-                        Err(err) => Some(ApngFrameCache {
-                            tab_id,
-                            render_revision: render_rev,
-                            info,
-                            frames: Vec::new(),
-                            active_gpu_frame: None,
-                            decode_error: Some(err.to_string()),
-                        }),
-                    }
-                })
-            };
-            self.apng_cache = apng_decoded;
+                    })
+                };
+                self.apng_cache = apng_decoded;
 
-            // Clamp apng_frame_index / stop playback if no longer APNG
-            let frame_count = self.apng_cache.as_ref().map_or(0, |c| c.frames.len());
-            self.store.update(cx, |store, _| {
-                if let Some(tab) = store.active_tab_mut() {
-                    if frame_count == 0 {
-                        tab.apng_frame_index = 0;
-                        tab.apng_playing = false;
-                    } else if tab.apng_frame_index >= frame_count {
-                        tab.apng_frame_index = frame_count - 1;
+                // Clamp apng_frame_index / stop playback if no longer APNG
+                let frame_count = self.apng_cache.as_ref().map_or(0, |c| c.frames.len());
+                self.store.update(cx, |store, _| {
+                    if let Some(tab) = store.active_tab_mut() {
+                        if frame_count == 0 {
+                            tab.apng_frame_index = 0;
+                            tab.apng_playing = false;
+                        } else if tab.apng_frame_index >= frame_count {
+                            tab.apng_frame_index = frame_count - 1;
+                        }
                     }
-                }
-            });
+                });
+            }
         }
 
-        let effective_apng_idx = self.apng_cache.as_ref().and_then(|c| {
-            if c.frames.is_empty() {
-                None
-            } else {
-                Some(raw_apng_idx.min(c.frames.len() - 1))
-            }
-        });
+        let effective_apng_idx = if is_png {
+            self.apng_cache.as_ref().and_then(|c| {
+                if c.frames.is_empty() {
+                    None
+                } else {
+                    Some(raw_apng_idx.min(c.frames.len() - 1))
+                }
+            })
+        } else {
+            None
+        };
 
         // 3a. Maintain strictly ONE active GPU texture for the displayed APNG frame and
         //     immediately evict the previous frame via `window.drop_image` outside paint.
-        if let Some(cache) = self.apng_cache.as_mut() {
-            if let Some(old_img) = sync_active_apng_gpu_slot(
-                &mut cache.active_gpu_frame,
-                effective_apng_idx,
-                &cache.frames,
-            ) {
-                let _ = window.drop_image(old_img);
+        if is_png {
+            if let Some(cache) = self.apng_cache.as_mut() {
+                if let Some(old_img) = sync_active_apng_gpu_slot(
+                    &mut cache.active_gpu_frame,
+                    effective_apng_idx,
+                    &cache.frames,
+                ) {
+                    let _ = window.drop_image(old_img);
+                }
+            }
+
+            // 3b. Cached header-only APNG forensics report per (tab.id, tab.render_revision)
+            let apng_forensics_matches = self
+                .apng_forensics_cache
+                .as_ref()
+                .is_some_and(|(id, rev, _)| *id == tab_id && *rev == render_rev);
+            if !apng_forensics_matches {
+                let report = {
+                    let store = self.store.read(cx);
+                    store
+                        .active_tab()
+                        .and_then(|tab| apng::analyze_apng_forensics(&tab.doc))
+                };
+                self.apng_forensics_cache = Some((tab_id, render_rev, report));
             }
         }
 
-        // 3b. Cached header-only APNG forensics report per (tab.id, tab.render_revision)
-        let apng_forensics_matches = self
-            .apng_forensics_cache
-            .as_ref()
-            .is_some_and(|(id, rev, _)| *id == tab_id && *rev == render_rev);
-        if !apng_forensics_matches {
-            let report = {
-                let store = self.store.read(cx);
-                store
-                    .active_tab()
-                    .and_then(|tab| apng::analyze_apng_forensics(&tab.doc))
-            };
-            self.apng_forensics_cache = Some((tab_id, render_rev, report));
-        }
-
-        let active_apng_forensics = self
-            .apng_forensics_cache
-            .as_ref()
-            .filter(|(id, rev, _)| *id == tab_id && *rev == render_rev)
-            .and_then(|(_, _, rep)| rep.as_ref());
+        let active_apng_forensics = if is_png {
+            self.apng_forensics_cache
+                .as_ref()
+                .filter(|(id, rev, _)| *id == tab_id && *rev == render_rev)
+                .and_then(|(_, _, rep)| rep.as_ref())
+        } else {
+            None
+        };
 
         // 4. Rebuild `overlay_img` when overlay mode, revision, tab, or APNG frame changes
         let desired_overlay_key = (
@@ -578,11 +620,21 @@ impl CanvasView {
                 | CanvasOverlayMode::SubtleDiff => effective_apng_idx,
                 CanvasOverlayMode::Normal
                 | CanvasOverlayMode::FilterHeatmap
-                | CanvasOverlayMode::ApngOffsetPlot => None,
+                | CanvasOverlayMode::ApngOffsetPlot
+                | CanvasOverlayMode::AiVisual(_) => None,
             },
         );
 
+        let overlay_supported_for_format = is_png
+            || !matches!(
+                overlay_mode,
+                CanvasOverlayMode::FilterHeatmap
+                    | CanvasOverlayMode::BitPlane { .. }
+                    | CanvasOverlayMode::LsbHighlight
+                    | CanvasOverlayMode::ApngOffsetPlot
+            );
         let overlay_should_exist = is_overlay_active(overlay_mode)
+            && overlay_supported_for_format
             && (overlay_mode != CanvasOverlayMode::ApngOffsetPlot
                 || active_apng_forensics.is_some());
 
@@ -602,13 +654,21 @@ impl CanvasView {
             let mut next_overlay_size: Option<(u32, u32)> = None;
             self.store.update(cx, |store, _| {
                 if let Some(tab) = store.active_tab_mut() {
+                    let cached_ai_report = tab
+                        .ai_detect_cache
+                        .as_ref()
+                        .filter(|c| c.has_decoded_image)
+                        .map(|c| &c.report);
                     let built = if is_overlay_active(tab.overlay_mode) {
                         build_overlay_image(
                             tab.overlay_mode,
+                            tab.source_format,
+                            tab.raw_source_bytes.as_deref(),
                             &tab.doc,
                             tab.mod_decode.as_ref(),
                             apng_frame_buf,
                             active_apng_forensics,
+                            cached_ai_report,
                         )
                     } else {
                         None
@@ -668,23 +728,27 @@ impl CanvasView {
             self.hover_cache_key = Some(desired_hover_key);
         }
 
-        // 5b. Cached smart PNG repair diagnosis per (tab.id, tab.render_revision)
-        let repair_diag_matches = self
-            .repair_diag_cache
-            .as_ref()
-            .is_some_and(|(id, rev, _)| *id == tab_id && *rev == render_rev);
-        if !repair_diag_matches {
-            let diag = {
-                let store = self.store.read(cx);
-                store
-                    .active_tab()
-                    .map(|tab| diagnose_png_repair(effective_raw_source_bytes(tab), &tab.doc))
-            };
-            self.repair_diag_cache = diag.map(|d| (tab_id, render_rev, d));
+        // 5b. Cached smart PNG repair diagnosis per (tab.id, tab.render_revision) (PNG only)
+        if !is_png {
+            self.repair_diag_cache = None;
+        } else {
+            let repair_diag_matches = self
+                .repair_diag_cache
+                .as_ref()
+                .is_some_and(|(id, rev, _)| *id == tab_id && *rev == render_rev);
+            if !repair_diag_matches {
+                let diag = {
+                    let store = self.store.read(cx);
+                    store
+                        .active_tab()
+                        .map(|tab| diagnose_png_repair(effective_raw_source_bytes(tab), &tab.doc))
+                };
+                self.repair_diag_cache = diag.map(|d| (tab_id, render_rev, d));
+            }
         }
 
-        // 5c. Cached high-res streaming live dimension alignment renderer (VRAM-safe)
-        if let Some(align) = live_align {
+        // 5c. Cached high-res streaming live dimension alignment renderer (VRAM-safe, PNG only)
+        if let Some(align) = live_align.filter(|_| is_png) {
             let stream_matches = self
                 .align_stream_cache
                 .as_ref()
@@ -857,6 +921,141 @@ impl CanvasView {
             self.clear_stego_carved_cache(window);
         }
 
+        // 5e. Synchronize live CompareSimilaritySummary & aligned DiffHeatmap for mismatched dimensions
+        let compare_sync_meta = {
+            let store = self.store.read(cx);
+            let lang = store.prefs.lang;
+            store.active_tab().map(|tab| {
+                let compare_active = tab.compare_external.is_some()
+                    || matches!(
+                        tab.compare_mode,
+                        CompareMode::Split | CompareMode::SideBySide | CompareMode::DiffHeatmap
+                    );
+                let ext_name = tab
+                    .compare_external
+                    .as_ref()
+                    .map(|(name, _, _)| name.clone());
+                let summary_present = tab.compare_similarity_summary.is_some();
+                let dims_a = tab
+                    .mod_decode
+                    .as_ref()
+                    .map(|d| (d.image.width, d.image.height));
+                let dims_b = tab
+                    .compare_external
+                    .as_ref()
+                    .map(|(_, b, _)| (b.width, b.height))
+                    .or_else(|| {
+                        tab.orig_decode
+                            .as_ref()
+                            .map(|d| (d.image.width, d.image.height))
+                    });
+                (
+                    lang,
+                    compare_active,
+                    tab.compare_mode,
+                    tab.similarity_align_mode,
+                    ext_name,
+                    summary_present,
+                    dims_a,
+                    dims_b,
+                )
+            })
+        };
+
+        if let Some((
+            lang,
+            compare_active,
+            compare_mode,
+            align_mode,
+            ext_name,
+            summary_present,
+            dims_a,
+            dims_b,
+        )) = compare_sync_meta
+        {
+            if compare_active {
+                let desired_sim_key = (
+                    tab_id,
+                    render_rev,
+                    align_mode,
+                    ext_name.is_some(),
+                    ext_name.clone(),
+                );
+                let same_pair_stale_rev = self.similarity_sync_key.as_ref().is_some_and(
+                    |(prev_tab, prev_rev, prev_mode, prev_has_ext, prev_ext)| {
+                        *prev_tab == tab_id
+                            && *prev_has_ext == ext_name.is_some()
+                            && *prev_ext == ext_name
+                            && (*prev_rev != render_rev || *prev_mode != align_mode)
+                    },
+                );
+                if !summary_present || same_pair_stale_rev {
+                    let computed = {
+                        let store = self.store.read(cx);
+                        store.active_tab().and_then(|tab| {
+                            let a = &tab.mod_decode.as_ref()?.image;
+                            let (name_b, b) = match tab.compare_external.as_ref() {
+                                Some((name, buf, _)) => (name.clone(), buf),
+                                None => (
+                                    tr(lang, "原图", "Original").to_string(),
+                                    &tab.orig_decode.as_ref()?.image,
+                                ),
+                            };
+                            let report = compute_image_similarity(a, b, tab.similarity_align_mode);
+                            Some(CompareSimilaritySummary::from_report(name_b, &report))
+                        })
+                    };
+                    if let Some(summary) = computed {
+                        self.store.update(cx, |store, _| {
+                            if let Some(tab) = store.active_tab_mut() {
+                                tab.compare_similarity_summary = Some(summary);
+                            }
+                        });
+                        self.similarity_sync_key = Some(desired_sim_key);
+                    }
+                } else {
+                    self.similarity_sync_key = Some(desired_sim_key);
+                }
+            }
+
+            let desired_aligned_diff_key = match (compare_mode, dims_a, dims_b) {
+                (CompareMode::DiffHeatmap, Some(da), Some(db)) if da != db => {
+                    Some((tab_id, render_rev, align_mode, da, db))
+                }
+                _ => None,
+            };
+
+            if let Some(diff_key) = desired_aligned_diff_key {
+                let diff_matches = self
+                    .aligned_diff_cache
+                    .as_ref()
+                    .is_some_and(|(k, _, _)| *k == diff_key);
+                if !diff_matches {
+                    let built = {
+                        let store = self.store.read(cx);
+                        store.active_tab().and_then(|tab| {
+                            let a = &tab.mod_decode.as_ref()?.image;
+                            let b = tab
+                                .compare_external
+                                .as_ref()
+                                .map(|(_, buf, _)| buf)
+                                .or_else(|| tab.orig_decode.as_ref().map(|d| &d.image))?;
+                            let diff_buf =
+                                build_aligned_diff_heatmap(a, b, tab.similarity_align_mode);
+                            let sz = (diff_buf.width.max(1), diff_buf.height.max(1));
+                            Some((rgba_to_render_image(&diff_buf), sz))
+                        })
+                    };
+                    self.clear_aligned_diff_cache(window);
+                    if let Some((img, sz)) = built {
+                        self.aligned_diff_cache = Some((diff_key, img, sz));
+                    }
+                }
+            } else {
+                self.clear_aligned_diff_cache(window);
+            }
+        }
+
         // 6. CRITICAL: Drain all queued stale GPU textures on the active window to prevent VRAM leaks
         self.store.update(cx, |store, _| {
             if let Some(tab) = store.active_tab_mut() {
@@ -868,13 +1067,16 @@ impl CanvasView {
     fn sync_apng_playback(&mut self, cx: &mut Context<Self>) {
         let playback_state = {
             let store = self.store.read(cx);
-            store.active_tab().map(|tab| {
+            store.active_tab().and_then(|tab| {
+                if !tab.is_png() {
+                    return None;
+                }
                 let frame_count = self
                     .apng_cache
                     .as_ref()
                     .filter(|c| c.tab_id == tab.id && c.render_revision == tab.render_revision)
                     .map_or(0, |c| c.frames.len());
-                (tab.id, tab.render_revision, tab.apng_playing, frame_count)
+                Some((tab.id, tab.render_revision, tab.apng_playing, frame_count))
             })
         };
 
@@ -990,6 +1192,108 @@ impl CanvasView {
     // Direct Manipulation & Interaction Handlers
     // -----------------------------------------------------------------------
 
+    fn open_dropped_paths_on_canvas(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+
+        self.store.update(cx, |store, cx| {
+            let lang = store.prefs.lang;
+            let mut opened_titles: Vec<String> = Vec::new();
+            let mut rescued_files: Vec<(String, usize)> = Vec::new();
+            let mut last_error: Option<String> = None;
+
+            for path in paths {
+                if !path.is_file() {
+                    continue;
+                }
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image")
+                    .to_string();
+
+                let bytes = match std::fs::read(&path) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        last_error = Some(match lang {
+                            Lang::Zh => format!("无法读取 {file_name}：{err}"),
+                            Lang::En => format!("Could not read {file_name}: {err}"),
+                        });
+                        continue;
+                    }
+                };
+
+                match store.open_any_image_bytes(file_name.clone(), Some(path.clone()), &bytes) {
+                    Ok(_) => opened_titles.push(file_name),
+                    Err(orig_err) => {
+                        let maybe_damaged_png =
+                            detect_image_format(&bytes, Some(&path)) == ImageSourceFormat::Png
+                                || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                                || bytes.windows(4).take(1024).any(|w| w == b"\x89PNG");
+                        if maybe_damaged_png {
+                            if let Ok((recovered_doc, actions)) =
+                                repair::repair_raw_file_bytes(&bytes)
+                            {
+                                let idx = store.open_document(
+                                    file_name.clone(),
+                                    Some(path),
+                                    false,
+                                    recovered_doc,
+                                );
+                                if let Some(tab) = store.tabs.get_mut(idx) {
+                                    tab.raw_source_bytes = Some(bytes);
+                                }
+                                rescued_files.push((file_name, actions.len()));
+                                continue;
+                            }
+                        }
+                        last_error = Some(match lang {
+                            Lang::Zh => format!("无法打开 {file_name}：{orig_err}"),
+                            Lang::En => format!("Could not open {file_name}: {orig_err}"),
+                        });
+                    }
+                }
+            }
+
+            if !rescued_files.is_empty() {
+                let msg = if rescued_files.len() == 1 {
+                    let (name, count) = &rescued_files[0];
+                    match lang {
+                        Lang::Zh => format!("已修复并打开 {name}（{count} 项结构修复）"),
+                        Lang::En => format!("Recovered and opened {name} ({count} structural fixes)"),
+                    }
+                } else {
+                    let n = rescued_files.len();
+                    match lang {
+                        Lang::Zh => format!("已修复并打开 {n} 个受损 PNG 文件"),
+                        Lang::En => format!("Recovered and opened {n} damaged PNG files"),
+                    }
+                };
+                store.prefs.show_toast(ToastLevel::Warning, msg);
+            } else if !opened_titles.is_empty() {
+                let msg = if opened_titles.len() == 1 {
+                    let name = &opened_titles[0];
+                    match lang {
+                        Lang::Zh => format!("已打开：{name}"),
+                        Lang::En => format!("Opened: {name}"),
+                    }
+                } else {
+                    let n = opened_titles.len();
+                    match lang {
+                        Lang::Zh => format!("已打开 {n} 个图片文件"),
+                        Lang::En => format!("Opened {n} image files"),
+                    }
+                };
+                store.prefs.show_toast(ToastLevel::Success, msg);
+            } else if let Some(err) = last_error {
+                store.prefs.show_toast(ToastLevel::Warning, err);
+            }
+
+            cx.notify();
+        });
+    }
+
     fn load_external_compare_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let filename = path
             .file_name()
@@ -999,66 +1303,36 @@ impl CanvasView {
 
         let loaded = std::fs::read(&path)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| PngDocument::from_bytes(&bytes).map_err(|e| e.to_string()))
-            .and_then(|doc| {
-                decode_document(&doc, &PreviewOptions::default()).map_err(|e| e.to_string())
-            });
+            .and_then(|bytes| AppStore::decode_comparison_image_bytes(&bytes));
 
         self.store.update(cx, |store, cx| {
             let lang = store.prefs.lang;
             match loaded {
-                Ok(decoded) => {
-                    let render_img = rgba_to_render_image(&decoded.image);
+                Ok(buf) => {
+                    let render_img = rgba_to_render_image(&buf);
                     if let Some(tab) = store.active_tab_mut() {
-                        tab.set_compare_external(Some((
-                            filename.clone(),
-                            decoded.image,
-                            render_img,
-                        )));
+                        tab.set_compare_external(Some((filename.clone(), buf, render_img)));
+                        tab.compare_similarity_summary = None;
                         tab.compare_mode = CompareMode::Split;
                         tab.hold_original = false;
+                        tab.clear_stego_spotlight();
                     }
                     let msg = match lang {
-                        Lang::Zh => format!("已加载外部对比图：{filename}（已切至分屏对比）"),
-                        Lang::En => format!("Loaded external compare PNG: {filename} (Split view)"),
+                        Lang::Zh => format!("已加载对比图：{filename}（已切至分屏对比）"),
+                        Lang::En => format!("Loaded compare image: {filename} (Split view)"),
                     };
                     store.prefs.show_toast(ToastLevel::Success, msg);
                 }
                 Err(err) => {
                     let msg = match lang {
                         Lang::Zh => format!("无法加载对比图片 {filename}：{err}"),
-                        Lang::En => format!("Failed to load compare PNG {filename}: {err}"),
+                        Lang::En => format!("Failed to load compare image {filename}: {err}"),
                     };
                     store.prefs.show_toast(ToastLevel::Warning, msg);
                 }
             }
             cx.notify();
         });
-    }
-
-    fn pick_external_compare_file(&mut self, cx: &mut Context<Self>) {
-        let lang = self.store.read(cx).prefs.lang;
-        let dialog_title = tr(lang, "选择用于 A/B 对比的 PNG 图片", "Select PNG for A/B Compare")
-            .to_string();
-
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    rfd::FileDialog::new()
-                        .set_title(&dialog_title)
-                        .add_filter("PNG Images", &["png", "apng"])
-                        .pick_file()
-                })
-                .await;
-
-            if let Some(path) = picked {
-                let _ = this.update(cx, |view, cx| {
-                    view.load_external_compare_path(path, cx);
-                });
-            }
-        })
-        .detach();
     }
 
     fn update_split_from_x(&mut self, x: Pixels, geom: ViewportGeometry, cx: &mut Context<Self>) {
@@ -1154,7 +1428,7 @@ impl CanvasView {
                             }
                         )
                 });
-            let next_sample = if effective_overlay == CanvasOverlayMode::ApngOffsetPlot
+            let next_sample = if overlay_suppresses_pixel_inspector(effective_overlay)
                 || live_align_suppresses_pixel
                 || stego_carved_suppresses_pixel
             {
@@ -1282,6 +1556,14 @@ impl CanvasView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self
+            .store
+            .read(cx)
+            .active_tab()
+            .is_some_and(DocumentTab::is_png)
+        {
+            return;
+        }
         let inside = ev.bounds.contains(&ev.event.position);
         let dragged = *ev.drag(cx);
         let source_key = PRESET_SOURCE_KEY_BASE + preset_kind_key(dragged.kind);
@@ -1348,6 +1630,11 @@ impl CanvasView {
     ) {
         cx.stop_propagation();
         self.store.update(cx, |store, cx| {
+            if !store.active_tab().is_some_and(DocumentTab::is_png) {
+                store.clear_all_drag_simulations();
+                cx.notify();
+                return;
+            }
             if let Err(err) = store.apply_preset_block_to_active(dragged.kind, None) {
                 let lang = store.prefs.lang;
                 let msg = match lang {
@@ -1490,6 +1777,9 @@ impl CanvasView {
             let Some(tab) = store.active_tab_mut() else {
                 return;
             };
+            if !tab.is_png() {
+                return;
+            }
 
             let old_dims = tab.doc.parse_ihdr().map(|i| (i.width, i.height));
             let orig_dims = tab
@@ -2069,6 +2359,7 @@ impl CanvasView {
     #[allow(clippy::too_many_arguments)]
     fn render_floating_bottom_bar(
         &self,
+        is_png: bool,
         can_undo: bool,
         can_redo: bool,
         compare_mode: CompareMode,
@@ -2336,47 +2627,23 @@ impl CanvasView {
                         });
                     })),
             )
-            .child(
-                ov_chip(
-                    "ov-filters",
-                    tr(lang, "滤波", "Filter"),
-                    overlay_mode == CanvasOverlayMode::FilterHeatmap && !is_diff,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.store.update(cx, |store, cx| {
-                        if let Some(tab) = store.active_tab_mut() {
-                            tab.clear_stego_spotlight();
-                            if tab.overlay_mode == CanvasOverlayMode::FilterHeatmap
-                                && tab.compare_mode != CompareMode::DiffHeatmap
-                            {
-                                tab.overlay_mode = CanvasOverlayMode::Normal;
-                            } else {
-                                tab.overlay_mode = CanvasOverlayMode::FilterHeatmap;
-                                if tab.compare_mode == CompareMode::DiffHeatmap {
-                                    tab.compare_mode = CompareMode::SingleModified;
-                                }
-                            }
-                            cx.notify();
-                        }
-                    });
-                })),
-            )
-            .child(
-                ov_chip("ov-bits", tr(lang, "位平面", "Bits"), is_bits_mode && !is_diff).on_click(
-                    cx.listener(|this, _, _, cx| {
+            .when(is_png, |el| {
+                el.child(
+                    ov_chip(
+                        "ov-filters",
+                        tr(lang, "滤波", "Filter"),
+                        overlay_mode == CanvasOverlayMode::FilterHeatmap && !is_diff,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.store.update(cx, |store, cx| {
                             if let Some(tab) = store.active_tab_mut() {
                                 tab.clear_stego_spotlight();
-                                let cur_bits = matches!(
-                                    tab.overlay_mode,
-                                    CanvasOverlayMode::BitPlane { .. }
-                                        | CanvasOverlayMode::LsbHighlight
-                                );
-                                if cur_bits && tab.compare_mode != CompareMode::DiffHeatmap {
+                                if tab.overlay_mode == CanvasOverlayMode::FilterHeatmap
+                                    && tab.compare_mode != CompareMode::DiffHeatmap
+                                {
                                     tab.overlay_mode = CanvasOverlayMode::Normal;
                                 } else {
-                                    tab.overlay_mode =
-                                        CanvasOverlayMode::BitPlane { channel: 0, bit: 0 };
+                                    tab.overlay_mode = CanvasOverlayMode::FilterHeatmap;
                                     if tab.compare_mode == CompareMode::DiffHeatmap {
                                         tab.compare_mode = CompareMode::SingleModified;
                                     }
@@ -2384,9 +2651,34 @@ impl CanvasView {
                                 cx.notify();
                             }
                         });
-                    }),
-                ),
-            )
+                    })),
+                )
+                .child(
+                    ov_chip("ov-bits", tr(lang, "位平面", "Bits"), is_bits_mode && !is_diff)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |store, cx| {
+                                if let Some(tab) = store.active_tab_mut() {
+                                    tab.clear_stego_spotlight();
+                                    let cur_bits = matches!(
+                                        tab.overlay_mode,
+                                        CanvasOverlayMode::BitPlane { .. }
+                                            | CanvasOverlayMode::LsbHighlight
+                                    );
+                                    if cur_bits && tab.compare_mode != CompareMode::DiffHeatmap {
+                                        tab.overlay_mode = CanvasOverlayMode::Normal;
+                                    } else {
+                                        tab.overlay_mode =
+                                            CanvasOverlayMode::BitPlane { channel: 0, bit: 0 };
+                                        if tab.compare_mode == CompareMode::DiffHeatmap {
+                                            tab.compare_mode = CompareMode::SingleModified;
+                                        }
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        })),
+                )
+            })
             .child(
                 ov_chip("ov-diff", tr(lang, "差异", "Diff"), is_diff).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -2581,7 +2873,8 @@ impl CanvasView {
             None
         };
 
-        let ab_chip = self.render_compare_dropzone_chip(external_name, stage_w, lang, theme, cx);
+        let ab_chip =
+            self.render_compare_dropzone_chip(external_name, compare_mode, stage_w, lang, theme, cx);
 
         floating_pill_bar(theme)
             .h(px(40.0))
@@ -2591,8 +2884,10 @@ impl CanvasView {
             .bg(theme.card_bg.opacity(if theme.is_dark { 0.94 } else { 0.96 }))
             .max_w_full()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(history_cluster)
-            .child(bento_vdivider(theme).h(px(16.0)))
+            .when(is_png, |el| {
+                el.child(history_cluster)
+                    .child(bento_vdivider(theme).h(px(16.0)))
+            })
             .child(
                 div()
                     .flex()
@@ -2974,6 +3269,158 @@ impl CanvasView {
                     this.set_overlay_mode(CanvasOverlayMode::Normal, cx);
                 })),
             )
+    }
+
+    fn render_ai_visual_micro_pill(
+        &self,
+        mode: AiCanvasVisualMode,
+        stage_w: f32,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let teal: Hsla = rgb(0x14B8A6).into();
+        let track_bg = if theme.is_dark {
+            theme.input_bg
+        } else {
+            theme.subcard_bg
+        };
+        let primary_fg = theme.text_primary;
+        let pill_max_w = (stage_w - 24.0).clamp(260.0, 584.0);
+        let guide_max_w = (stage_w - 48.0).clamp(236.0, 560.0);
+
+        let mode_chip = |id: &'static str, label: &'static str, next_mode: AiCanvasVisualMode| {
+            let selected = mode == next_mode;
+            let (bg, fg, border) = if selected {
+                if theme.is_dark {
+                    (theme.surface_hover, theme.accent_hover, theme.border_strong)
+                } else {
+                    (theme.card_bg, theme.accent, theme.border_subtle)
+                }
+            } else {
+                (
+                    theme.card_bg.opacity(0.0),
+                    theme.text_secondary,
+                    theme.border.opacity(0.0),
+                )
+            };
+            let hover_fg = if selected { fg } else { primary_fg };
+
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(22.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .when(selected, |el| el.shadow(theme.chip_shadow()))
+                .font(if selected {
+                    ui_font_semibold()
+                } else {
+                    ui_font_medium()
+                })
+                .text_size(px(11.0))
+                .text_color(fg)
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(move |s| s.text_color(hover_fg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.update(cx, |store, cx| {
+                        if let Some(tab) = store.active_tab_mut() {
+                            let target = CanvasOverlayMode::AiVisual(next_mode);
+                            if tab.overlay_mode != target {
+                                tab.overlay_mode = target;
+                                tab.mark_dirty_render();
+                                cx.notify();
+                            }
+                        }
+                    });
+                }))
+                .child(label)
+        };
+
+        let mode_seg = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(8.0))
+            .bg(track_bg)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .flex_shrink_0()
+            .child(mode_chip(
+                "ai-visual-mode-patch",
+                tr(lang, "局部热力图", "Patch Heatmap"),
+                AiCanvasVisualMode::PatchHeatmap,
+            ))
+            .child(mode_chip(
+                "ai-visual-mode-noise",
+                tr(lang, "噪声残差", "Noise Residual"),
+                AiCanvasVisualMode::NoiseResidual,
+            ))
+            .child(mode_chip(
+                "ai-visual-mode-fft",
+                tr(lang, "2D 频谱", "2D FFT"),
+                AiCanvasVisualMode::FftSpectrum,
+            ));
+
+        let exit_btn = compact_button(
+            "ai-visual-exit",
+            tr(lang, "退出", "Exit"),
+            ButtonVariant::Ghost,
+            false,
+            theme,
+        )
+        .h(px(22.0))
+        .px(px(7.0))
+        .rounded(px(6.0))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.store.update(cx, |store, cx| {
+                if let Some(tab) = store.active_tab_mut() {
+                    tab.clear_ai_visual_overlay();
+                    cx.notify();
+                }
+            });
+        }));
+
+        let row_controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .child(status_dot(teal))
+            .child(mode_seg)
+            .child(exit_btn);
+
+        let row_guide = div()
+            .w_full()
+            .max_w(px(guide_max_w))
+            .text_size(px(11.0))
+            .line_height(px(16.0))
+            .text_color(theme.text_muted)
+            .text_center()
+            .child(tr(lang, mode.guide_zh(), mode.guide_en()));
+
+        floating_pill_bar(theme)
+            .flex_col()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(12.0))
+            .py(px(6.5))
+            .rounded(px(12.0))
+            .bg(theme.card_bg.opacity(if theme.is_dark { 0.94 } else { 0.96 }))
+            .border_color(teal.opacity(if theme.is_dark { 0.50 } else { 0.36 }))
+            .max_w(px(pill_max_w))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(row_controls)
+            .child(row_guide)
     }
 
     fn render_live_align_micro_pill(
@@ -4212,9 +4659,145 @@ impl CanvasView {
         elements
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_compare_similarity_chip(
+        &self,
+        summary: &CompareSimilaritySummary,
+        has_external: bool,
+        top_y: f32,
+        stage_w: f32,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let dot_col = similarity_verdict_color(summary.verdict, theme);
+        let compact = stage_w < 720.0;
+        let metrics_text = format_compare_similarity_metrics(summary, lang, compact);
+        let max_name_chars = if stage_w >= 980.0 {
+            22
+        } else if stage_w >= 780.0 {
+            16
+        } else {
+            11
+        };
+        let target_text = (stage_w >= 620.0).then(|| {
+            format_compare_similarity_target(summary, has_external, lang, max_name_chars)
+        });
+        let max_chip_w = (stage_w - 32.0).clamp(280.0, 760.0);
+
+        let details_hover = theme.accent.opacity(if theme.is_dark { 0.24 } else { 0.14 });
+        let details_btn = div()
+            .id("canvas-sim-details-btn")
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(22.0))
+            .px(px(8.0))
+            .rounded(px(RADIUS_PILL))
+            .bg(theme.accent_soft)
+            .border_1()
+            .border_color(theme.accent_border)
+            .font(ui_font_semibold())
+            .text_size(px(11.0))
+            .text_color(theme.accent)
+            .whitespace_nowrap()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .hover(move |s| s.bg(details_hover))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.store.update(cx, |store, cx| {
+                    store.open_similarity_modal();
+                    cx.notify();
+                });
+            }))
+            .child(tr(lang, "详情", "Details"));
+
+        let exit_btn = has_external.then(|| {
+            let hover_bg = theme.danger_soft;
+            let hover_fg = theme.danger;
+            div()
+                .id("canvas-sim-exit-ab-btn")
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(22.0))
+                .px(px(7.0))
+                .rounded(px(RADIUS_PILL))
+                .font(ui_font_medium())
+                .text_size(px(11.0))
+                .text_color(theme.text_secondary)
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.store.update(cx, |store, cx| {
+                        let lang = store.prefs.lang;
+                        if let Some(tab) = store.active_tab_mut() {
+                            tab.clear_compare_external();
+                            let msg = tr(
+                                lang,
+                                "已退出 A/B 对比，恢复单图视图",
+                                "Exited A/B compare",
+                            );
+                            store.prefs.show_toast(ToastLevel::Info, msg);
+                            cx.notify();
+                        }
+                    });
+                }))
+                .child(tr(lang, "退出 A/B", "Exit A/B"))
+        });
+
+        div()
+            .absolute()
+            .top(px(top_y))
+            .left(px(16.0))
+            .right(px(16.0))
+            .flex()
+            .justify_center()
+            .child(
+                floating_pill_bar(theme)
+                    .gap(px(7.0))
+                    .pl(px(10.0))
+                    .pr(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(theme.card_bg.opacity(if theme.is_dark { 0.94 } else { 0.96 }))
+                    .border_color(dot_col.opacity(if theme.is_dark { 0.45 } else { 0.34 }))
+                    .max_w(px(max_chip_w))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(status_dot(dot_col))
+                    .child(
+                        div()
+                            .font(mono_font())
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .child(metrics_text),
+                    )
+                    .when_some(target_text, |el, vs_lbl| {
+                        el.child(
+                            div()
+                                .font(ui_font_medium())
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .min_w_0()
+                                .truncate()
+                                .child(vs_lbl),
+                        )
+                    })
+                    .child(bento_vdivider(theme).h(px(14.0)))
+                    .child(details_btn)
+                    .when_some(exit_btn, |el, btn| el.child(btn)),
+            )
+    }
+
     fn render_compare_dropzone_chip(
         &self,
         external_name: Option<String>,
+        compare_mode: CompareMode,
         stage_w: f32,
         lang: Lang,
         theme: &ThemeColors,
@@ -4224,13 +4807,14 @@ impl CanvasView {
         let drop_soft = theme.accent_soft;
 
         if let Some(name) = external_name {
+            let pill_hover_bg = theme.indigo.opacity(if theme.is_dark { 0.24 } else { 0.14 });
             div()
                 .id("ab-compare-active-pill")
                 .flex()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(4.0))
                 .h(px(26.0))
-                .pl(px(8.0))
+                .pl(px(4.0))
                 .pr(px(4.0))
                 .rounded(px(8.0))
                 .bg(theme.indigo_soft)
@@ -4246,15 +4830,33 @@ impl CanvasView {
                         this.load_external_compare_path(first.clone(), cx);
                     }
                 }))
-                .child(status_dot(theme.indigo))
                 .child(
                     div()
-                        .font(ui_font_medium())
-                        .text_size(px(11.5))
-                        .text_color(theme.indigo)
-                        .max_w(px(if stage_w >= 960.0 { 116.0 } else { 78.0 }))
-                        .truncate()
-                        .child(name),
+                        .id("ab-compare-open-modal")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(20.0))
+                        .px(px(4.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pill_hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |store, cx| {
+                                store.open_similarity_modal();
+                                cx.notify();
+                            });
+                        }))
+                        .child(status_dot(theme.indigo))
+                        .child(
+                            div()
+                                .font(ui_font_medium())
+                                .text_size(px(11.5))
+                                .text_color(theme.indigo)
+                                .max_w(px(if stage_w >= 960.0 { 116.0 } else { 78.0 }))
+                                .truncate()
+                                .child(name),
+                        ),
                 )
                 .child(
                     div()
@@ -4274,11 +4876,11 @@ impl CanvasView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.store.update(cx, |store, cx| {
                                 if let Some(tab) = store.active_tab_mut() {
-                                    tab.set_compare_external(None);
+                                    tab.clear_compare_external();
                                     let msg = tr(
                                         store.prefs.lang,
-                                        "已清除外部对比图，恢复原始基线",
-                                        "Cleared external compare PNG",
+                                        "已退出 A/B 对比，恢复单图视图",
+                                        "Exited A/B compare",
                                     );
                                     store.prefs.show_toast(ToastLevel::Info, msg);
                                     cx.notify();
@@ -4297,10 +4899,29 @@ impl CanvasView {
                 )
                 .into_any_element()
         } else {
-            let hover_bg = theme.accent_soft;
-            let hover_border = theme.accent_border;
+            let is_active = matches!(
+                compare_mode,
+                CompareMode::Split | CompareMode::SideBySide | CompareMode::DiffHeatmap
+            );
+            let (bg, fg, border, hover_bg, hover_border) = if is_active {
+                (
+                    theme.accent_soft,
+                    theme.accent,
+                    theme.accent_border,
+                    theme.accent.opacity(if theme.is_dark { 0.24 } else { 0.14 }),
+                    theme.accent,
+                )
+            } else {
+                (
+                    theme.subcard_bg,
+                    theme.text_secondary,
+                    theme.border_strong,
+                    theme.accent_soft,
+                    theme.accent_border,
+                )
+            };
             let chip_label = if stage_w >= 1060.0 {
-                tr(lang, "A/B 对比", "A/B Compare")
+                tr(lang, "A/B 相似度", "A/B Sim")
             } else {
                 "A/B"
             };
@@ -4313,13 +4934,17 @@ impl CanvasView {
                 .h(px(26.0))
                 .px(px(8.0))
                 .rounded(px(8.0))
-                .bg(theme.subcard_bg)
+                .bg(bg)
                 .border_1()
-                .border_dashed()
-                .border_color(theme.border_strong)
+                .when(!is_active, |el| el.border_dashed())
+                .border_color(border)
                 .text_size(px(11.5))
-                .font(ui_font_medium())
-                .text_color(theme.text_secondary)
+                .font(if is_active {
+                    ui_font_semibold()
+                } else {
+                    ui_font_medium()
+                })
+                .text_color(fg)
                 .whitespace_nowrap()
                 .flex_shrink_0()
                 .cursor_pointer()
@@ -4334,9 +4959,12 @@ impl CanvasView {
                     }
                 }))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.pick_external_compare_file(cx);
+                    this.store.update(cx, |store, cx| {
+                        store.open_similarity_modal();
+                        cx.notify();
+                    });
                 }))
-                .child(icon(IconName::Image, 12.0, theme.text_secondary))
+                .child(icon(IconName::Image, 12.0, fg))
                 .child(chip_label)
                 .into_any_element()
         }
@@ -4361,6 +4989,8 @@ impl CanvasView {
         stego_spotlight: Option<&ActiveStegoSpotlight>,
         stego_carved_size: Option<(u32, u32)>,
         stego_chunk_locator: Option<Div>,
+        compare_similarity_chip: Option<Div>,
+        corner_badge_top: f32,
         has_decode_error: bool,
         repair_error_reason: Option<String>,
         can_undo: bool,
@@ -4457,6 +5087,7 @@ impl CanvasView {
             CanvasOverlayMode::ApngOffsetPlot => {
                 tr(lang, "APNG 偏移散点图", "APNG Offset Plot").into()
             }
+            CanvasOverlayMode::AiVisual(mode) => tr(lang, mode.label_zh(), mode.label_en()).into(),
         };
 
         let drag_ring_color: Option<Hsla> = match &hover_preview {
@@ -4504,6 +5135,12 @@ impl CanvasView {
             })
             .on_drag_move::<DraggedPresetBlock>(cx.listener(Self::handle_preset_drag_move))
             .on_drop(cx.listener(Self::handle_preset_drop))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                if !paths.paths().is_empty() {
+                    cx.stop_propagation();
+                    this.open_dropped_paths_on_canvas(paths.paths().to_vec(), cx);
+                }
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_stage_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_stage_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_stage_mouse_up))
@@ -4570,19 +5207,21 @@ impl CanvasView {
             .child(top_floating)
             // 3b. Floating PNG Structure Locator Bar for ChunkStructure Deep Search spotlight
             .when_some(stego_chunk_locator, |el, bar| el.child(bar))
+            // 3c. Floating A/B Compare Similarity Chip (safely below top strip / repair banner)
+            .when_some(compare_similarity_chip, |el, chip| el.child(chip))
             // 4. Floating corner badges for Split / Side-by-Side (safely positioned below top strip)
             .when((is_split || is_side) && !show_static_decode_error && !is_drag_sim, |el| {
                 el.child(
                     div()
                         .absolute()
-                        .top(px(52.0))
+                        .top(px(corner_badge_top))
                         .left(px(16.0))
                         .child(floating_hud_pill(before_label.clone(), theme)),
                 )
                 .child(
                     div()
                         .absolute()
-                        .top(px(52.0))
+                        .top(px(corner_badge_top))
                         .right(px(16.0))
                         .child(floating_hud_pill(after_label.clone(), theme)),
                 )
@@ -5556,67 +6195,140 @@ impl Render for CanvasView {
                         (tab.orig_img.clone(), orig_size, None)
                     };
 
-                let diff_size = (after_size.0.max(before_size.0), after_size.1.max(before_size.1));
+                let aligned_diff_override = (tab.compare_mode == CompareMode::DiffHeatmap)
+                    .then(|| {
+                        let da = tab
+                            .mod_decode
+                            .as_ref()
+                            .map(|d| (d.image.width, d.image.height))?;
+                        let db = tab
+                            .compare_external
+                            .as_ref()
+                            .map(|(_, b, _)| (b.width, b.height))
+                            .or_else(|| {
+                                tab.orig_decode
+                                    .as_ref()
+                                    .map(|d| (d.image.width, d.image.height))
+                            })?;
+                        if da == db {
+                            return None;
+                        }
+                        let expected_key = (
+                            tab.id,
+                            tab.render_revision,
+                            tab.similarity_align_mode,
+                            da,
+                            db,
+                        );
+                        self.aligned_diff_cache
+                            .as_ref()
+                            .filter(|(k, _, _)| *k == expected_key)
+                            .map(|(_, img, sz)| (img.clone(), *sz))
+                    })
+                    .flatten();
 
-                let ihdr_info = tab
-                    .mod_decode
-                    .as_ref()
-                    .map(|d| d.ihdr)
-                    .or_else(|| tab.doc.parse_ihdr());
-                let bit_depth = ihdr_info.map_or(8, |ihdr| ihdr.bit_depth);
-                let ihdr_badge = ihdr_info.map(|ihdr| {
-                    format!(
-                        "{}×{} · {} {}b",
-                        ihdr.width,
-                        ihdr.height,
-                        short_color_type_label(ihdr.color_type, lang),
-                        ihdr.bit_depth,
-                    )
-                });
-                let dpi_badge = tab.mod_decode.as_ref().and_then(|d| format_phys_dpi(d.phys));
+                let (diff_img, diff_size) = match aligned_diff_override {
+                    Some((img, sz)) => (Some(img), sz),
+                    None => (
+                        tab.diff_img.clone(),
+                        (after_size.0.max(before_size.0), after_size.1.max(before_size.1)),
+                    ),
+                };
 
-                let filter_stats = if effective_overlay == CanvasOverlayMode::FilterHeatmap {
+                let is_png = tab.is_png();
+                let ihdr_info = is_png.then(|| {
                     tab.mod_decode
                         .as_ref()
-                        .filter(|d| !d.raw_scanline_filters.is_empty())
-                        .map(|d| forensics::analyze_scanline_filters(&d.raw_scanline_filters))
+                        .map(|d| d.ihdr)
+                        .or_else(|| tab.doc.parse_ihdr())
+                })
+                .flatten();
+                let bit_depth = ihdr_info.map_or(8, |ihdr| ihdr.bit_depth);
+                let ihdr_badge = if is_png {
+                    ihdr_info.map(|ihdr| {
+                        format!(
+                            "{}×{} · {} {}b",
+                            ihdr.width,
+                            ihdr.height,
+                            short_color_type_label(ihdr.color_type, lang),
+                            ihdr.bit_depth,
+                        )
+                    })
+                } else {
+                    let dims = tab
+                        .mod_decode
+                        .as_ref()
+                        .or(tab.orig_decode.as_ref())
+                        .map(|d| (d.image.width, d.image.height));
+                    Some(format_non_png_metadata_badge(dims, tab.source_format))
+                };
+                let dpi_badge = if is_png {
+                    tab.mod_decode.as_ref().and_then(|d| format_phys_dpi(d.phys))
                 } else {
                     None
                 };
 
-                let (persistent_order_notes, persistent_partial_rows) = tab
-                    .mod_decode
-                    .as_ref()
-                    .map(|d| (d.order_notes.clone(), d.partial_rows))
-                    .unwrap_or_default();
+                let filter_stats =
+                    if is_png && effective_overlay == CanvasOverlayMode::FilterHeatmap {
+                        tab.mod_decode
+                            .as_ref()
+                            .filter(|d| !d.raw_scanline_filters.is_empty())
+                            .map(|d| forensics::analyze_scanline_filters(&d.raw_scanline_filters))
+                    } else {
+                        None
+                    };
+
+                let (persistent_order_notes, persistent_partial_rows) = if is_png {
+                    tab.mod_decode
+                        .as_ref()
+                        .map(|d| (d.order_notes.clone(), d.partial_rows))
+                        .unwrap_or_default()
+                } else {
+                    (Vec::new(), None)
+                };
+
+                let curr_bytes = if is_png {
+                    tab.estimated_disk_size()
+                } else {
+                    tab.raw_source_bytes
+                        .as_ref()
+                        .map_or_else(|| tab.estimated_disk_size(), Vec::len)
+                };
 
                 ActiveCanvasSnapshot {
                     tab_id: tab.id,
+                    is_png,
                     compare_mode: tab.compare_mode,
                     hold_original: tab.hold_original,
                     overlay_mode: tab.overlay_mode,
                     effective_overlay,
                     hover_preview: tab.hover_preview.clone(),
-                    live_align: resolved_live_align,
-                    live_align_rendering,
-                    stego_spotlight: active_spotlight,
-                    stego_carved_size,
-                    chunk_locator_nodes,
+                    live_align: if is_png { resolved_live_align } else { None },
+                    live_align_rendering: is_png && live_align_rendering,
+                    stego_spotlight: if is_png { active_spotlight } else { None },
+                    stego_carved_size: if is_png { stego_carved_size } else { None },
+                    chunk_locator_nodes: if is_png {
+                        chunk_locator_nodes
+                    } else {
+                        Vec::new()
+                    },
                     fit_to_view: tab.fit_to_view,
                     zoom: tab.zoom,
                     pan_x: tab.pan_x,
                     pan_y: tab.pan_y,
                     split_ratio: tab.split_ratio,
-                    pixel_sample: if live_align_rendering || stego_carved_size.is_some() {
+                    pixel_sample: if (is_png && (live_align_rendering || stego_carved_size.is_some()))
+                        || overlay_suppresses_pixel_inspector(effective_overlay)
+                    {
                         None
                     } else {
                         tab.pixel_sample.clone()
                     },
-                    curr_bytes: tab.estimated_disk_size(),
-                    muted_chunk_count: tab.muted_chunk_ids.len(),
+                    curr_bytes,
+                    muted_chunk_count: if is_png { tab.muted_chunk_ids.len() } else { 0 },
                     has_decode_error: tab.mod_decode.is_none(),
-                    can_undo: tab.can_undo(),
-                    can_redo: tab.can_redo(),
+                    can_undo: is_png && tab.can_undo(),
+                    can_redo: is_png && tab.can_redo(),
                     apng_frame_index: tab.apng_frame_index,
                     apng_playing: tab.apng_playing,
                     after_img,
@@ -5625,7 +6337,7 @@ impl Render for CanvasView {
                     before_size,
                     orig_img: tab.orig_img.clone(),
                     orig_size,
-                    diff_img: tab.diff_img.clone(),
+                    diff_img,
                     diff_size,
                     is_hover_preview,
                     hover_decode_broken,
@@ -5633,6 +6345,7 @@ impl Render for CanvasView {
                     bit_depth,
                     dpi_badge,
                     external_name,
+                    compare_similarity_summary: tab.compare_similarity_summary.clone(),
                     filter_stats,
                     persistent_order_notes,
                     persistent_partial_rows,
@@ -5651,7 +6364,7 @@ impl Render for CanvasView {
                 .bg(theme.canvas_bg)
                 .text_sm()
                 .text_color(theme.text_muted)
-                .child(tr(lang, "尚未打开 PNG 图片", "No PNG image open"))
+                .child(tr(lang, "尚未打开图片", "No image open"))
                 .into_any_element();
         };
 
@@ -5694,11 +6407,14 @@ impl Render for CanvasView {
             CanvasOverlayMode::BitPlane { .. } | CanvasOverlayMode::LsbHighlight
         );
 
-        let active_diag = self
-            .repair_diag_cache
-            .as_ref()
-            .filter(|(id, _, _)| *id == snap.tab_id)
-            .map(|(_, _, diag)| diag);
+        let active_diag = if snap.is_png {
+            self.repair_diag_cache
+                .as_ref()
+                .filter(|(id, _, _)| *id == snap.tab_id)
+                .map(|(_, _, diag)| diag)
+        } else {
+            None
+        };
 
         let repair_error_reason = active_diag.and_then(|diag| {
             diag.issues
@@ -5828,18 +6544,21 @@ impl Render for CanvasView {
             }
         };
 
-        let active_apng_forensics = self
-            .apng_forensics_cache
-            .as_ref()
-            .filter(|(id, _, _)| *id == snap.tab_id)
-            .and_then(|(_, _, rep)| rep.as_ref());
+        let active_apng_forensics = if snap.is_png {
+            self.apng_forensics_cache
+                .as_ref()
+                .filter(|(id, _, _)| *id == snap.tab_id)
+                .and_then(|(_, _, rep)| rep.as_ref())
+        } else {
+            None
+        };
 
-        let stego_spotlight_active = snap.stego_spotlight.is_some();
+        let stego_spotlight_active = snap.is_png && snap.stego_spotlight.is_some();
 
-        // Contextual floating micro-pill above the bottom bar (Live Align, Deep Search Spotlight, Bit-Plane, Filter Legend, Subtle Diff, APNG Offset Plot, Diff Legend, or Channel)
-        let context_micro_pill: Option<Div> = if let Some(align) = snap.live_align {
+        // Contextual floating micro-pill above the bottom bar (Live Align, Deep Search Spotlight, Bit-Plane, Filter Legend, Subtle Diff, APNG Offset Plot, Diff Legend, AI Visual Forensics, or Channel)
+        let context_micro_pill: Option<Div> = if let Some(align) = snap.live_align.filter(|_| snap.is_png) {
             Some(self.render_live_align_micro_pill(align, lang, &theme, cx))
-        } else if let Some(ref sp) = snap.stego_spotlight {
+        } else if let Some(sp) = snap.stego_spotlight.as_ref().filter(|_| snap.is_png) {
             Some(self.render_stego_spotlight_micro_pill(
                 sp,
                 snap.apng_frame_index,
@@ -5848,7 +6567,7 @@ impl Render for CanvasView {
                 &theme,
                 cx,
             ))
-        } else if is_bits_mode && !is_diff {
+        } else if snap.is_png && is_bits_mode && !is_diff {
             Some(self.render_bitplane_micro_pill(
                 snap.overlay_mode,
                 snap.bit_depth,
@@ -5856,16 +6575,18 @@ impl Render for CanvasView {
                 &theme,
                 cx,
             ))
-        } else if snap.effective_overlay == CanvasOverlayMode::FilterHeatmap && !is_diff {
+        } else if snap.is_png && snap.effective_overlay == CanvasOverlayMode::FilterHeatmap && !is_diff {
             snap.filter_stats
                 .map(|stats| render_filter_legend(stats, lang, &theme))
         } else if snap.effective_overlay == CanvasOverlayMode::SubtleDiff && !is_diff {
             Some(self.render_subtle_diff_micro_pill(lang, &theme, cx))
-        } else if snap.effective_overlay == CanvasOverlayMode::ApngOffsetPlot && !is_diff {
+        } else if snap.is_png && snap.effective_overlay == CanvasOverlayMode::ApngOffsetPlot && !is_diff {
             let point_count = active_apng_forensics.map_or(0, |r| r.offset_points.len());
             Some(self.render_apng_offset_plot_micro_pill(point_count, lang, &theme, cx))
         } else if is_diff && !show_static_decode_error {
             Some(render_diff_legend(lang, &theme))
+        } else if let CanvasOverlayMode::AiVisual(ai_mode) = snap.effective_overlay {
+            Some(self.render_ai_visual_micro_pill(ai_mode, stage_w, lang, &theme, cx))
         } else if let CanvasOverlayMode::Channel(view) = snap.effective_overlay {
             if view != ChannelView::Rgba {
                 Some(self.render_channel_micro_pill(view, lang, &theme, cx))
@@ -5900,6 +6621,44 @@ impl Render for CanvasView {
             ))
         });
 
+        // Optional floating top-center A/B Compare Similarity Chip (below top strip / repair banner)
+        let show_compare_similarity = (snap.external_name.is_some()
+            || matches!(
+                snap.compare_mode,
+                CompareMode::Split | CompareMode::SideBySide | CompareMode::DiffHeatmap
+            ))
+            && !is_holding
+            && !snap.is_hover_preview
+            && !is_drag_sim
+            && !show_static_decode_error
+            && !snap.live_align_rendering
+            && !stego_spotlight_active
+            && stego_chunk_locator.is_none();
+
+        let sim_chip_top = if has_top_center_banner { 66.0 } else { 58.0 };
+        let compare_similarity_chip: Option<Div> = show_compare_similarity
+            .then(|| {
+                snap.compare_similarity_summary.as_ref().map(|summary| {
+                    self.render_compare_similarity_chip(
+                        summary,
+                        snap.external_name.is_some(),
+                        sim_chip_top,
+                        stage_w,
+                        lang,
+                        &theme,
+                        cx,
+                    )
+                })
+            })
+            .flatten();
+        let corner_badge_top = if compare_similarity_chip.is_some() {
+            sim_chip_top + 38.0
+        } else if has_top_center_banner {
+            58.0
+        } else {
+            52.0
+        };
+
         // Keep compare mode switcher inline on wide stages (>= 920px), elevate cleanly on narrow stages
         let inline_compare_modes = stage_w >= 920.0;
         let floating_compare_pill = (is_comparing
@@ -5917,36 +6676,44 @@ impl Render for CanvasView {
                 )
             });
 
-        let has_apng_flash_row =
-            active_apng_forensics.is_some_and(|r| !r.outlier_flash_frames.is_empty());
-        let has_apng_warning_row = self
-            .apng_cache
-            .as_ref()
-            .filter(|c| c.tab_id == snap.tab_id && !c.frames.is_empty())
-            .is_some_and(|c| {
-                c.decode_error.is_some()
-                    || c.frames.iter().any(|(_, _, w, t)| *t || !w.is_empty())
-            });
+        let has_apng_flash_row = snap.is_png
+            && active_apng_forensics.is_some_and(|r| !r.outlier_flash_frames.is_empty());
+        let has_apng_warning_row = snap.is_png
+            && self
+                .apng_cache
+                .as_ref()
+                .filter(|c| c.tab_id == snap.tab_id && !c.frames.is_empty())
+                .is_some_and(|c| {
+                    c.decode_error.is_some()
+                        || c.frames.iter().any(|(_, _, w, t)| *t || !w.is_empty())
+                });
 
-        let apng_strip = self
-            .apng_cache
-            .as_ref()
-            .filter(|c| c.tab_id == snap.tab_id && (!c.frames.is_empty() || c.decode_error.is_some()))
-            .map(|c| {
-                self.render_floating_apng_strip(
-                    c,
-                    snap.apng_frame_index,
-                    snap.apng_playing,
-                    snap.overlay_mode,
-                    active_apng_forensics,
-                    stage_w,
-                    lang,
-                    &theme,
-                    cx,
-                )
-            });
+        let apng_strip = snap
+            .is_png
+            .then(|| {
+                self.apng_cache
+                    .as_ref()
+                    .filter(|c| {
+                        c.tab_id == snap.tab_id && (!c.frames.is_empty() || c.decode_error.is_some())
+                    })
+                    .map(|c| {
+                        self.render_floating_apng_strip(
+                            c,
+                            snap.apng_frame_index,
+                            snap.apng_playing,
+                            snap.overlay_mode,
+                            active_apng_forensics,
+                            stage_w,
+                            lang,
+                            &theme,
+                            cx,
+                        )
+                    })
+            })
+            .flatten();
 
         let bottom_bar = self.render_floating_bottom_bar(
+            snap.is_png,
             snap.can_undo,
             snap.can_redo,
             snap.compare_mode,
@@ -5964,10 +6731,14 @@ impl Render for CanvasView {
             cx,
         );
 
+        let is_ai_visual_mode = matches!(snap.effective_overlay, CanvasOverlayMode::AiVisual(_));
+
         // Compute optical clearance so fitted images stay cleanly framed between top and bottom pills
         let mut extra_bottom_clearance = 0.0f32;
         if context_micro_pill.is_some() {
-            extra_bottom_clearance += if ((snap.live_align.is_some() || stego_spotlight_active)
+            extra_bottom_clearance += if is_ai_visual_mode && !is_diff {
+                if stage_w < 680.0 { 88.0 } else { 72.0 }
+            } else if ((snap.live_align.is_some() || stego_spotlight_active)
                 && stage_w < 720.0)
                 || (is_bits_mode && snap.bit_depth == 16 && stage_w < 820.0)
             {
@@ -6003,6 +6774,8 @@ impl Render for CanvasView {
 
         let pad_top = if stego_chunk_locator.is_some() {
             if has_top_center_banner { 108.0 } else { 96.0 }
+        } else if compare_similarity_chip.is_some() {
+            if has_top_center_banner { 112.0 } else { 104.0 }
         } else if has_top_center_banner {
             74.0
         } else {
@@ -6075,6 +6848,8 @@ impl Render for CanvasView {
             snap.stego_spotlight.as_ref(),
             snap.stego_carved_size,
             stego_chunk_locator,
+            compare_similarity_chip,
+            corner_badge_top,
             snap.has_decode_error,
             repair_error_reason,
             snap.can_undo,
@@ -6099,6 +6874,22 @@ fn is_overlay_active(mode: CanvasOverlayMode) -> bool {
     !matches!(
         mode,
         CanvasOverlayMode::Normal | CanvasOverlayMode::Channel(ChannelView::Rgba)
+    )
+}
+
+const fn overlay_uses_native_dimensions(mode: CanvasOverlayMode) -> bool {
+    matches!(
+        mode,
+        CanvasOverlayMode::ApngOffsetPlot
+            | CanvasOverlayMode::AiVisual(AiCanvasVisualMode::FftSpectrum)
+    )
+}
+
+const fn overlay_suppresses_pixel_inspector(mode: CanvasOverlayMode) -> bool {
+    matches!(
+        mode,
+        CanvasOverlayMode::ApngOffsetPlot
+            | CanvasOverlayMode::AiVisual(AiCanvasVisualMode::FftSpectrum)
     )
 }
 
@@ -6164,13 +6955,18 @@ fn apply_channel_view(src: &RgbaImageBuffer, view: ChannelView) -> RgbaImageBuff
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_overlay_image(
     mode: CanvasOverlayMode,
+    source_format: ImageSourceFormat,
+    raw_source_bytes: Option<&[u8]>,
     doc: &PngDocument,
     mod_dec: Option<&DecodeOutput>,
     apng_frame_override: Option<&RgbaImageBuffer>,
     cached_apng_forensics: Option<&apng::ApngForensicsReport>,
+    cached_ai_report: Option<&AiDetectionReport>,
 ) -> Option<(Arc<RenderImage>, (u32, u32))> {
+    let is_png = source_format == ImageSourceFormat::Png;
     match mode {
         CanvasOverlayMode::Normal | CanvasOverlayMode::Channel(ChannelView::Rgba) => None,
         CanvasOverlayMode::Channel(view) => {
@@ -6180,6 +6976,9 @@ fn build_overlay_image(
             Some((rgba_to_render_image(&rendered), sz))
         }
         CanvasOverlayMode::FilterHeatmap => {
+            if !is_png {
+                return None;
+            }
             let mod_dec = mod_dec?;
             let rendered =
                 forensics::render_filter_heatmap(&mod_dec.image, &mod_dec.raw_scanline_filters, 0.58);
@@ -6187,6 +6986,9 @@ fn build_overlay_image(
             Some((rgba_to_render_image(&rendered), sz))
         }
         CanvasOverlayMode::BitPlane { channel, bit } => {
+            if !is_png {
+                return None;
+            }
             let native = if apng_frame_override.is_some() {
                 None
             } else {
@@ -6206,6 +7008,9 @@ fn build_overlay_image(
             Some((rgba_to_render_image(&bp), sz))
         }
         CanvasOverlayMode::LsbHighlight => {
+            if !is_png {
+                return None;
+            }
             let native = if apng_frame_override.is_some() {
                 None
             } else {
@@ -6228,6 +7033,9 @@ fn build_overlay_image(
             Some((rgba_to_render_image(&rendered), sz))
         }
         CanvasOverlayMode::ApngOffsetPlot => {
+            if !is_png {
+                return None;
+            }
             let owned_report;
             let report = match cached_apng_forensics {
                 Some(r) => r,
@@ -6243,6 +7051,28 @@ fn build_overlay_image(
             let plot = apng::render_apng_offset_plot(report, canvas_w, canvas_h, true);
             let sz = (plot.width.max(1), plot.height.max(1));
             Some((rgba_to_render_image(&plot), sz))
+        }
+        CanvasOverlayMode::AiVisual(visual_mode) => {
+            let dec = mod_dec?;
+            let owned_report;
+            let report = match cached_ai_report {
+                Some(r) => r,
+                None => {
+                    owned_report = if is_png {
+                        ai_detect::detect_ai_image(doc, Some(&dec.image))
+                    } else {
+                        ai_detect::detect_ai_generic_image(
+                            source_format,
+                            raw_source_bytes.unwrap_or(&[]),
+                            &dec.image,
+                        )
+                    };
+                    &owned_report
+                }
+            };
+            let out = ai_detect::render_ai_visual_overlay(&dec.image, report, visual_mode);
+            let sz = (out.width.max(1), out.height.max(1));
+            Some((rgba_to_render_image(&out), sz))
         }
     }
 }
@@ -6341,13 +7171,21 @@ fn build_hover_preview_image(
                         .as_ref()
                         .map(|d| (d.image.width.max(1), d.image.height.max(1)))
                 });
+            let cached_ai_report = tab
+                .ai_detect_cache
+                .as_ref()
+                .filter(|c| c.has_decoded_image)
+                .map(|c| &c.report);
             let (img, sz) = if is_overlay_active(*temp_ov) {
                 match build_overlay_image(
                     *temp_ov,
+                    tab.source_format,
+                    tab.raw_source_bytes.as_deref(),
                     &tab.doc,
                     tab.mod_decode.as_ref(),
                     apng_frame_override,
                     cached_apng_forensics,
+                    cached_ai_report,
                 ) {
                     Some((ov_img, ov_sz)) => (Some(ov_img), Some(ov_sz)),
                     None => (None, fallback_sz),
@@ -6364,6 +7202,9 @@ fn build_hover_preview_image(
             }
         }
         HoverPreviewEffect::TempDocument(temp_doc) => {
+            if !tab.is_png() {
+                return HoverPreviewBuild::empty();
+            }
             let effective_opts = effective_options_for_simulated_doc(
                 tab,
                 temp_doc,
@@ -6375,11 +7216,18 @@ fn build_hover_preview_image(
                 Ok(dec) => {
                     let logical_sz = (dec.ihdr.width.max(1), dec.ihdr.height.max(1));
                     let (img, sz) = if is_overlay_active(tab.overlay_mode) {
-                        match build_overlay_image(tab.overlay_mode, temp_doc, Some(&dec), None, None)
-                        {
+                        match build_overlay_image(
+                            tab.overlay_mode,
+                            ImageSourceFormat::Png,
+                            None,
+                            temp_doc,
+                            Some(&dec),
+                            None,
+                            None,
+                            None,
+                        ) {
                             Some((ov_img, ov_sz)) => {
-                                let eff_sz = if tab.overlay_mode == CanvasOverlayMode::ApngOffsetPlot
-                                {
+                                let eff_sz = if overlay_uses_native_dimensions(tab.overlay_mode) {
                                     ov_sz
                                 } else {
                                     logical_sz
@@ -6409,6 +7257,9 @@ fn build_hover_preview_image(
             }
         }
         HoverPreviewEffect::DragSimulation(sim) => {
+            if !tab.is_png() {
+                return HoverPreviewBuild::empty();
+            }
             let merged_opts = tab.hover_preview.apply_to_preview_options(&tab.preview_options);
             let effective_opts = effective_options_for_simulated_doc(
                 tab,
@@ -6426,14 +7277,16 @@ fn build_hover_preview_image(
                     let (img, sz) = if is_overlay_active(tab.overlay_mode) {
                         match build_overlay_image(
                             tab.overlay_mode,
+                            ImageSourceFormat::Png,
+                            None,
                             &sim.preview_doc,
                             Some(&dec),
                             None,
                             None,
+                            None,
                         ) {
                             Some((ov_img, ov_sz)) => {
-                                let eff_sz = if tab.overlay_mode == CanvasOverlayMode::ApngOffsetPlot
-                                {
+                                let eff_sz = if overlay_uses_native_dimensions(tab.overlay_mode) {
                                     ov_sz
                                 } else {
                                     logical_sz
@@ -6463,6 +7316,9 @@ fn build_hover_preview_image(
             }
         }
         effect => {
+            if !tab.is_png() {
+                return HoverPreviewBuild::empty();
+            }
             let opts = effect.apply_to_preview_options(&tab.preview_options);
             match decode_document_fast_preview(&tab.doc, &opts, cached_base, 960) {
                 Ok(dec) => {
@@ -6531,6 +7387,10 @@ fn hover_preview_badge_label(effect: &HoverPreviewEffect, lang: Lang) -> Option<
             tr(lang, "实时预演中 · APNG 偏移散点图", "Live Preview · APNG Offset Plot")
                 .to_string(),
         ),
+        HoverPreviewEffect::TempOverlay(CanvasOverlayMode::AiVisual(mode)) => Some(match lang {
+            Lang::Zh => format!("实时预演中 · {}", mode.label_zh()),
+            Lang::En => format!("Live Preview · {}", mode.label_en()),
+        }),
         HoverPreviewEffect::TempOverlay(_) | HoverPreviewEffect::TempDocument(_) => {
             Some(tr(lang, "实时预演中", "Live Preview").to_string())
         }
@@ -7291,9 +8151,15 @@ fn compute_viewport_geometry(
         let pad_x = 32.0f32;
         let avail_w = (sw - pad_x * 2.0).max(16.0);
         let avail_h = avail_h_stage;
-        let fit_scale = (avail_w / primary_w as f32)
-            .min(avail_h / primary_h as f32)
-            .clamp(0.05, 16.0);
+        let (ref_w, ref_h) = if is_split {
+            (
+                primary_w.max(before_w) as f32,
+                primary_h.max(before_h) as f32,
+            )
+        } else {
+            (primary_w as f32, primary_h as f32)
+        };
+        let fit_scale = (avail_w / ref_w).min(avail_h / ref_h).clamp(0.05, 16.0);
         let scale = if payload.fit_to_view {
             fit_scale
         } else {
@@ -7316,12 +8182,19 @@ fn compute_viewport_geometry(
             size(px(bw), px(bh)),
         );
 
-        // Keep the split divider aligned to the image when it fits, and clamped inside the
+        // Keep the split divider aligned to the image union when it fits, and clamped inside the
         // visible stage when zoomed in so the draggable handle is always reachable.
         let img_left = f32::from(image_rect.origin.x);
         let img_right = img_left + draw_w;
-        let clamped_left = img_left.max(ox + 16.0);
-        let clamped_right = img_right.min(ox + sw - 16.0);
+        let (union_left, union_right) = if is_split {
+            let bl = f32::from(before_rect.origin.x);
+            let br = bl + bw;
+            (img_left.min(bl), img_right.max(br))
+        } else {
+            (img_left, img_right)
+        };
+        let clamped_left = union_left.max(ox + 16.0);
+        let clamped_right = union_right.min(ox + sw - 16.0);
         let (span_l, span_r) = if clamped_right - clamped_left >= 36.0 {
             (clamped_left, clamped_right)
         } else {
@@ -8626,6 +9499,86 @@ fn render_diff_legend(lang: Lang, theme: &ThemeColors) -> Div {
 }
 
 // ---------------------------------------------------------------------------
+// Image Similarity & Aligned Diff Helpers
+// ---------------------------------------------------------------------------
+
+/// Computes a pixel-difference heatmap between `a` and `b`, aligning mismatched dimensions
+/// via `align_mode` so differently-sized images compare cleanly without mismatch artifacts.
+fn build_aligned_diff_heatmap(
+    a: &RgbaImageBuffer,
+    b: &RgbaImageBuffer,
+    align_mode: SimilarityAlignMode,
+) -> RgbaImageBuffer {
+    if a.width != b.width || a.height != b.height {
+        let (aligned_a, aligned_b) = align_image_pair(a, b, align_mode);
+        render_diff_heatmap(&aligned_b, &aligned_a)
+    } else {
+        render_diff_heatmap(b, a)
+    }
+}
+
+fn similarity_verdict_color(verdict: SimilarityVerdict, theme: &ThemeColors) -> Hsla {
+    match verdict {
+        SimilarityVerdict::Identical | SimilarityVerdict::NearlyIdentical => theme.success,
+        SimilarityVerdict::HighSimilarity => theme.accent,
+        SimilarityVerdict::ModerateSimilarity => theme.warning,
+        SimilarityVerdict::Different => theme.danger,
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn format_compare_similarity_metrics(
+    summary: &CompareSimilaritySummary,
+    lang: Lang,
+    compact: bool,
+) -> String {
+    match (lang, compact) {
+        (Lang::Zh, false) => format!(
+            "A/B 相似度 {:.1}% · SSIM {:.1}%",
+            summary.overall_score, summary.ssim_pct
+        ),
+        (Lang::Zh, true) => format!(
+            "相似度 {:.1}% · SSIM {:.1}%",
+            summary.overall_score, summary.ssim_pct
+        ),
+        (Lang::En, false) => format!(
+            "A/B Similarity {:.1}% · SSIM {:.1}%",
+            summary.overall_score, summary.ssim_pct
+        ),
+        (Lang::En, true) => format!(
+            "A/B {:.1}% · SSIM {:.1}%",
+            summary.overall_score, summary.ssim_pct
+        ),
+    }
+}
+
+fn format_compare_similarity_target(
+    summary: &CompareSimilaritySummary,
+    has_external: bool,
+    lang: Lang,
+    max_chars: usize,
+) -> String {
+    let target_name = if has_external {
+        summary.name_b.as_str()
+    } else {
+        tr(lang, "原图", "Original")
+    };
+    format!("vs {}", truncate_chars(target_name, max_chars))
+}
+
+// ---------------------------------------------------------------------------
 // Formatting Helpers
 // ---------------------------------------------------------------------------
 
@@ -8677,6 +9630,9 @@ fn format_phys_dpi(phys: Option<(u32, u32, u8)>) -> Option<String> {
 /// (`tab.doc != tab.original_doc`), or if raw framing was already rescued on load, stale source
 /// bytes are omitted so byte-level checks never re-flag an already healthy document.
 fn effective_raw_source_bytes(tab: &DocumentTab) -> Option<&[u8]> {
+    if !tab.is_png() {
+        return None;
+    }
     let raw = tab.raw_source_bytes.as_deref()?;
     if tab.doc != tab.original_doc {
         return None;
@@ -8703,6 +9659,16 @@ fn effective_raw_source_bytes(tab: &DocumentTab) -> Option<&[u8]> {
             .iter()
             .all(|c| c.chunk_type.is_valid_ascii_name());
     if framing_intact { None } else { Some(raw) }
+}
+
+fn format_non_png_metadata_badge(
+    dims: Option<(u32, u32)>,
+    source_format: ImageSourceFormat,
+) -> String {
+    match dims {
+        Some((w, h)) => format!("{w}×{h} · {}", source_format.label()),
+        None => source_format.label().to_string(),
+    }
 }
 
 fn format_top_left_metadata(
@@ -9050,8 +10016,11 @@ mod tests {
 
         let (_, subtle_sz) = build_overlay_image(
             CanvasOverlayMode::SubtleDiff,
+            ImageSourceFormat::Png,
+            None,
             &static_doc,
             Some(&static_dec),
+            None,
             None,
             None,
         )
@@ -9062,8 +10031,11 @@ mod tests {
         assert!(
             build_overlay_image(
                 CanvasOverlayMode::ApngOffsetPlot,
+                ImageSourceFormat::Png,
+                None,
                 &static_doc,
                 Some(&static_dec),
+                None,
                 None,
                 None,
             )
@@ -9091,10 +10063,13 @@ mod tests {
         );
         let (_, plot_sz) = build_overlay_image(
             CanvasOverlayMode::ApngOffsetPlot,
+            ImageSourceFormat::Png,
+            None,
             &apng_doc,
             Some(&apng_dec),
             None,
             Some(&wide_report),
+            None,
         )
         .expect("ApngOffsetPlot overlay should build");
         assert_eq!(plot_sz, (expected_plot.width, expected_plot.height));
@@ -9121,6 +10096,122 @@ mod tests {
                 assert!(!lbl.is_empty());
                 assert!(!lbl.contains('!'));
                 assert!(!lbl.contains('！'));
+            }
+        }
+    }
+
+    #[test]
+    fn ai_visual_overlays_build_all_three_modes_with_accurate_aspect_ratios() {
+        use crate::state::AiDetectTabCache;
+        use lovely_png_core::build_png_document_from_rgba;
+
+        // Build a non-square 160x96 test image so we verify aspect ratio fidelity
+        // for PatchHeatmap & NoiseResidual vs square 512x512 native aspect ratio for FftSpectrum.
+        let (w, h) = (160u32, 96u32);
+        let mut buf = RgbaImageBuffer::new_transparent(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let checker = ((x + y) & 1) as u8 * 40;
+                buf.pixels[off] = ((x * 255 / w) as u8).saturating_add(checker);
+                buf.pixels[off + 1] = ((y * 255 / h) as u8).saturating_add(checker / 2);
+                buf.pixels[off + 2] = 140;
+                buf.pixels[off + 3] = 255;
+            }
+        }
+        let rect_doc = build_png_document_from_rgba(w, h, &buf.pixels, 6, None)
+            .expect("build rectangular PNG");
+        let rect_dec = decode_document(&rect_doc, &PreviewOptions::default()).unwrap();
+
+        let all_modes = [
+            AiCanvasVisualMode::PatchHeatmap,
+            AiCanvasVisualMode::NoiseResidual,
+            AiCanvasVisualMode::FftSpectrum,
+        ];
+
+        // 1. Lazy detection (no cached report) builds valid RenderImages across all 3 modes
+        for mode in all_modes {
+            let ov_mode = CanvasOverlayMode::AiVisual(mode);
+            assert!(is_overlay_active(ov_mode));
+
+            let (_img, sz) = build_overlay_image(
+                ov_mode,
+                ImageSourceFormat::Png,
+                None,
+                &rect_doc,
+                Some(&rect_dec),
+                None,
+                None,
+                None,
+            )
+            .expect("AiVisual overlay should build lazily");
+
+            match mode {
+                AiCanvasVisualMode::PatchHeatmap | AiCanvasVisualMode::NoiseResidual => {
+                    assert_eq!(sz, (w, h));
+                    assert!(!overlay_suppresses_pixel_inspector(ov_mode));
+                    assert!(!overlay_uses_native_dimensions(ov_mode));
+                }
+                AiCanvasVisualMode::FftSpectrum => {
+                    assert_eq!(sz, (512, 512));
+                    assert!(overlay_suppresses_pixel_inspector(ov_mode));
+                    assert!(overlay_uses_native_dimensions(ov_mode));
+                }
+            }
+        }
+
+        // 2. Cached report path (AiDetectTabCache) & hover preview preserve exact dimensions
+        let cached_report = ai_detect::detect_ai_image(&rect_doc, Some(&rect_dec.image));
+        let mut tab = DocumentTab::new(2, "ai_rect.png", None, true, rect_doc.clone());
+        tab.mod_decode = Some(rect_dec.clone());
+        tab.ai_detect_cache = Some(AiDetectTabCache {
+            doc_fingerprint: 1,
+            has_decoded_image: true,
+            report: cached_report.clone(),
+            details_expanded: false,
+            strip_stealth_alpha: true,
+            neural_config_key: None,
+            neural_running: false,
+            neural_error: None,
+        });
+
+        for mode in all_modes {
+            let ov_mode = CanvasOverlayMode::AiVisual(mode);
+            let (_img, cached_sz) = build_overlay_image(
+                ov_mode,
+                ImageSourceFormat::Png,
+                None,
+                &rect_doc,
+                Some(&rect_dec),
+                None,
+                None,
+                Some(&cached_report),
+            )
+            .expect("AiVisual overlay should build from cached report");
+
+            tab.set_hover_preview(HoverPreviewEffect::TempOverlay(ov_mode));
+            let hover = build_hover_preview_image(&tab, None, None);
+            assert!(hover.image.is_some());
+            assert_eq!(hover.image_size, Some(cached_sz));
+
+            let expected = if mode == AiCanvasVisualMode::FftSpectrum {
+                (512, 512)
+            } else {
+                (w, h)
+            };
+            assert_eq!(cached_sz, expected);
+
+            // 3. Hover badge labels and reading guides stay calm (no exclamation marks)
+            let eff = HoverPreviewEffect::TempOverlay(ov_mode);
+            for lang in [Lang::Zh, Lang::En] {
+                let lbl = hover_preview_badge_label(&eff, lang).expect("AiVisual hover badge");
+                assert!(!lbl.is_empty());
+                assert!(!lbl.contains('!'));
+                assert!(!lbl.contains('！'));
+                let guide = tr(lang, mode.guide_zh(), mode.guide_en());
+                assert!(!guide.is_empty());
+                assert!(!guide.contains('!'));
+                assert!(!guide.contains('！'));
             }
         }
     }
@@ -9641,5 +10732,280 @@ mod tests {
             format_pixel_inspector_readout(&sample_8_opaque, 1000.0),
             "#AABBCC · 9,10"
         );
+    }
+
+    #[test]
+    fn mismatched_dimension_diff_heatmap_aligns_cleanly_and_formats_similarity_summary() {
+        let make_solid = |w: u32, h: u32, px_rgba: [u8; 4]| {
+            let mut buf = RgbaImageBuffer::new_transparent(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    buf.set_pixel(x, y, px_rgba);
+                }
+            }
+            buf
+        };
+
+        let img_a = make_solid(32, 24, [40, 120, 210, 255]);
+        let img_b = make_solid(48, 16, [40, 120, 210, 255]);
+
+        // 1. Aligning mismatched dimensions eliminates magenta [255, 0, 180, 255] mismatch artifacts
+        for (mode, expected_dims) in [
+            (SimilarityAlignMode::ResizeToA, (32, 24)),
+            (SimilarityAlignMode::ResizeToB, (48, 16)),
+            (SimilarityAlignMode::CenterCrop, (32, 16)),
+        ] {
+            let diff = build_aligned_diff_heatmap(&img_a, &img_b, mode);
+            assert_eq!((diff.width, diff.height), expected_dims);
+            for y in 0..diff.height {
+                for x in 0..diff.width {
+                    assert_ne!(
+                        diff.get_pixel(x, y),
+                        Some([255, 0, 180, 255]),
+                        "aligned diff heatmap should never emit dimension-mismatch magenta"
+                    );
+                }
+            }
+        }
+
+        // 2. CompareSimilaritySummary formatting, CJK-safe char truncation, and verdict colors
+        let report = compute_image_similarity(&img_a, &img_b, SimilarityAlignMode::ResizeToA);
+        let summary = CompareSimilaritySummary::from_report("测试对比样本图片_高分辨率版本.png", &report);
+        assert!(!summary.dims_matched);
+
+        for lang in [Lang::Zh, Lang::En] {
+            for compact in [false, true] {
+                let metrics = format_compare_similarity_metrics(&summary, lang, compact);
+                assert!(metrics.contains("SSIM"));
+                assert!(metrics.contains('%'));
+                assert!(!metrics.contains('!') && !metrics.contains('！'));
+            }
+            let ext_target = format_compare_similarity_target(&summary, true, lang, 10);
+            assert!(ext_target.starts_with("vs "));
+            assert!(ext_target.ends_with('…'));
+            assert_eq!(ext_target.trim_start_matches("vs ").chars().count(), 10);
+
+            let orig_target = format_compare_similarity_target(&summary, false, lang, 16);
+            assert_eq!(
+                orig_target,
+                match lang {
+                    Lang::Zh => "vs 原图",
+                    Lang::En => "vs Original",
+                }
+            );
+        }
+
+        let theme = ThemeColors::light();
+        assert_eq!(
+            similarity_verdict_color(SimilarityVerdict::Identical, &theme),
+            theme.success
+        );
+        assert_eq!(
+            similarity_verdict_color(SimilarityVerdict::NearlyIdentical, &theme),
+            theme.success
+        );
+        assert_eq!(
+            similarity_verdict_color(SimilarityVerdict::HighSimilarity, &theme),
+            theme.accent
+        );
+        assert_eq!(
+            similarity_verdict_color(SimilarityVerdict::ModerateSimilarity, &theme),
+            theme.warning
+        );
+        assert_eq!(
+            similarity_verdict_color(SimilarityVerdict::Different, &theme),
+            theme.danger
+        );
+
+        // 3. Split mode with mismatched dimensions (320x240 active vs 256x256 taller external)
+        //    fits BOTH image_rect and before_rect strictly within [pad_top, sh - pad_bottom]
+        let stage = bounds(point(px(0.0), px(0.0)), size(px(1068.0), px(760.0)));
+        let pad_top = 104.0;
+        let pad_bottom = 72.0;
+        let payload = CanvasPaintPayload {
+            theme,
+            compare_mode: CompareMode::Split,
+            hold_original: false,
+            fit_to_view: true,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            split_ratio: 0.5,
+            pad_top,
+            pad_bottom,
+            dragging_split: false,
+            hovering_split: false,
+            after_img: None,
+            before_img: None,
+            orig_img: None,
+            diff_img: None,
+            after_size: (320, 240),
+            before_size: (256, 256),
+            orig_size: (320, 240),
+            diff_size: (320, 256),
+            is_hover_preview: false,
+            hover_decode_broken: false,
+            live_align_active: false,
+            live_align_exact_fit: false,
+            stego_single_stage: false,
+            stego_visual: StegoCanvasVisual::None,
+            paint_failed: Rc::new(Cell::new(false)),
+        };
+        let geom = compute_viewport_geometry(stage, &payload);
+        let max_bottom = 760.0 - pad_bottom;
+        for rect in [geom.image_rect, geom.before_rect] {
+            let top = f32::from(rect.origin.y);
+            let bottom = top + f32::from(rect.size.height);
+            assert!(
+                top >= pad_top - 0.5,
+                "split rect top {top} overflowed above pad_top {pad_top}"
+            );
+            assert!(
+                bottom <= max_bottom + 0.5,
+                "split rect bottom {bottom} overflowed below {max_bottom}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_png_jpeg_tab_ai_visual_overlays_and_metadata_capsule_work_cleanly() {
+        use crate::state::AiDetectTabCache;
+        use image::{ImageEncoder, RgbImage, codecs::jpeg::JpegEncoder};
+
+        // Encode a real rectangular 144x96 JPEG in memory and open via AppStore::open_any_image_bytes
+        let (w, h) = (144u32, 96u32);
+        let mut rgb_img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let checker = ((x + y) & 1) as u8 * 32;
+                rgb_img.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([
+                        ((x * 255 / w) as u8).saturating_add(checker),
+                        ((y * 255 / h) as u8).saturating_add(checker / 2),
+                        160,
+                    ]),
+                );
+            }
+        }
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg_bytes, 90)
+            .write_image(rgb_img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+            .expect("encode test JPEG");
+
+        let mut store = AppStore::new();
+        let tab_idx = store
+            .open_any_image_bytes("sample_photo.jpg", Some(PathBuf::from("sample_photo.jpg")), &jpeg_bytes)
+            .expect("open JPEG via open_any_image_bytes");
+        let mut tab = store.tabs.remove(tab_idx);
+
+        assert!(!tab.is_png());
+        assert_eq!(tab.source_format, ImageSourceFormat::Jpeg);
+        assert!(tab.mod_decode.is_some());
+        assert!(effective_raw_source_bytes(&tab).is_none());
+
+        // 1. Top-left metadata pill displays `{w}×{h} · JPEG · {format_bytes(raw_len)}`
+        let badge = format_non_png_metadata_badge(Some((w, h)), tab.source_format);
+        let meta = format_top_left_metadata(Some(&badge), None, jpeg_bytes.len());
+        assert_eq!(
+            meta,
+            format!("{w}×{h} · JPEG · {}", format_bytes(jpeg_bytes.len()))
+        );
+        assert!(!meta.contains("RGBA"));
+        assert!(!meta.contains("8b"));
+        assert!(!meta.contains('!'));
+        assert!(!meta.contains('！'));
+
+        // 2. PNG-only overlays are suppressed cleanly on non-PNG tabs
+        for png_only in [
+            CanvasOverlayMode::FilterHeatmap,
+            CanvasOverlayMode::BitPlane { channel: 0, bit: 0 },
+            CanvasOverlayMode::LsbHighlight,
+            CanvasOverlayMode::ApngOffsetPlot,
+        ] {
+            assert!(
+                build_overlay_image(
+                    png_only,
+                    tab.source_format,
+                    tab.raw_source_bytes.as_deref(),
+                    &tab.doc,
+                    tab.mod_decode.as_ref(),
+                    None,
+                    None,
+                    None,
+                )
+                .is_none(),
+                "PNG-only overlay {png_only:?} should return None on JPEG tab"
+            );
+        }
+
+        // 3. All 3 AI visual modes work lazily (via detect_ai_generic_image, no cache) AND cached
+        let all_modes = [
+            AiCanvasVisualMode::PatchHeatmap,
+            AiCanvasVisualMode::NoiseResidual,
+            AiCanvasVisualMode::FftSpectrum,
+        ];
+
+        for mode in all_modes {
+            let ov_mode = CanvasOverlayMode::AiVisual(mode);
+            let (_img, lazy_sz) = build_overlay_image(
+                ov_mode,
+                tab.source_format,
+                tab.raw_source_bytes.as_deref(),
+                &tab.doc,
+                tab.mod_decode.as_ref(),
+                None,
+                None,
+                None,
+            )
+            .expect("AiVisual overlay should build lazily on JPEG tab");
+
+            let expected = if mode == AiCanvasVisualMode::FftSpectrum {
+                (512, 512)
+            } else {
+                (w, h)
+            };
+            assert_eq!(lazy_sz, expected);
+
+            // Hover TempOverlay lazily on non-PNG tab also succeeds with exact aspect ratio
+            tab.set_hover_preview(HoverPreviewEffect::TempOverlay(ov_mode));
+            let hover = build_hover_preview_image(&tab, None, None);
+            assert!(hover.image.is_some());
+            assert_eq!(hover.image_size, Some(expected));
+        }
+
+        // 4. Cached generic report path matches exact dimensions
+        let dec_buf = &tab.mod_decode.as_ref().expect("decoded JPEG").image;
+        let cached_report =
+            ai_detect::detect_ai_generic_image(tab.source_format, &jpeg_bytes, dec_buf);
+        assert_eq!(cached_report.source_format, ImageSourceFormat::Jpeg);
+        tab.ai_detect_cache = Some(AiDetectTabCache::new(
+            1,
+            true,
+            cached_report.clone(),
+            false,
+            true,
+        ));
+        for mode in all_modes {
+            let ov_mode = CanvasOverlayMode::AiVisual(mode);
+            let (_img, cached_sz) = build_overlay_image(
+                ov_mode,
+                tab.source_format,
+                tab.raw_source_bytes.as_deref(),
+                &tab.doc,
+                tab.mod_decode.as_ref(),
+                None,
+                None,
+                Some(&cached_report),
+            )
+            .expect("AiVisual overlay should build from cached generic report");
+            let expected = if mode == AiCanvasVisualMode::FftSpectrum {
+                (512, 512)
+            } else {
+                (w, h)
+            };
+            assert_eq!(cached_sz, expected);
+        }
     }
 }
