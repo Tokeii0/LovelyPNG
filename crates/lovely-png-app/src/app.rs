@@ -12,9 +12,9 @@ use gpui::{
 };
 use lovely_png_core::metadata::scan_privacy_report;
 use lovely_png_core::{
-    AiVerdict, AuthenticityVerdict, EditSafetyMode, FileContextHint, ImageSourceFormat,
-    PNG_SIGNATURE, PreviewOptions, RgbaImageBuffer, ValidationSeverity, auto_repair_png,
-    decode_document, diagnose_png_repair, export_authenticity_report_html,
+    AiVerdict, AuthenticityVerdict, EditSafetyMode, EnsembleRecommendationKind, FileContextHint,
+    ImageSourceFormat, PNG_SIGNATURE, PreviewOptions, RgbaImageBuffer, ValidationSeverity,
+    auto_repair_png, decode_document, diagnose_png_repair, export_authenticity_report_html,
     export_authenticity_report_json, generate_sample_png, list_sample_presets, render_ela_overlay,
     repair_raw_file_bytes, validate_document,
 };
@@ -28,7 +28,7 @@ use crate::onnx_ai::{self, AiModelPreset, DownloadStage};
 use crate::state::{
     AiModelDownloadState, AppStore, CanvasOverlayMode, CompareMode, ExpertInspectorTab,
     PendingAppAction, ToolRailTab, UpdateState, WorkspaceMode, detect_image_format,
-    file_context_from_path,
+    file_context_from_path, raw_ensemble_to_core_report,
 };
 use crate::theme::{
     RADIUS_CARD, RADIUS_PILL, ThemeColors, ThemeMode, mono_font, ui_font, ui_font_medium,
@@ -1409,6 +1409,12 @@ impl LovelyPngApp {
                 PendingAppAction::PickCustomOnnxModel => {
                     self.pick_custom_onnx_model_dialog(cx);
                 }
+                PendingAppAction::RunMultiModelEnsemble => {
+                    self.trigger_multi_model_ensemble(cx);
+                }
+                PendingAppAction::DownloadRecommendedEnsembleBundle => {
+                    self.start_recommended_ensemble_bundle_download(cx);
+                }
             }
         }
     }
@@ -1658,10 +1664,7 @@ impl LovelyPngApp {
     /// `AppStore::apply_authenticity_neural_result`.
     pub fn trigger_authenticity_onnx_inference(&mut self, cx: &mut Context<Self>) {
         let job = self.store.update(cx, |s, _| {
-            if matches!(
-                s.prefs.ai_model_download_state,
-                AiModelDownloadState::Downloading { .. }
-            ) {
+            if s.prefs.ai_model_download_state.is_downloading() {
                 return None;
             }
             let preset = s.prefs.ai_model_preset;
@@ -1679,10 +1682,12 @@ impl LovelyPngApp {
             let _ = s.ensure_authenticity_report()?;
             let tab = s.active_tab_mut()?;
             let tab_id = tab.id;
-            let (revision, should_skip) = tab
-                .authenticity_cache
-                .as_ref()
-                .map(|c| (c.revision, c.neural_running || c.neural_config_key == desired_key))?;
+            let (revision, should_skip) = tab.authenticity_cache.as_ref().map(|c| {
+                (
+                    c.revision,
+                    c.neural_running || c.ensemble_running || c.neural_config_key == desired_key,
+                )
+            })?;
             if should_skip {
                 return None;
             }
@@ -1804,6 +1809,9 @@ impl LovelyPngApp {
                 stage: DownloadStage::RuntimeProbe,
                 downloaded_bytes: 0,
                 total_bytes: None,
+                stage_label_zh: None,
+                stage_label_en: None,
+                is_ensemble_bundle: false,
             };
             cx.notify();
         });
@@ -1976,6 +1984,423 @@ impl LovelyPngApp {
             }
         })
         .detach();
+    }
+
+    /// Runs the Balanced Face-Aware + Local-Patch Multi-Model Ensemble across ALL locally cached
+    /// runnable ONNX models on a background OS thread with live per-model progress polling.
+    /// Automatically fetches the tiny 227 KB OpenCV YuNet face detector if missing (falling back
+    /// cleanly to local-grid-only scanning when offline).
+    pub fn trigger_multi_model_ensemble(&mut self, cx: &mut Context<Self>) {
+        let job = self.store.update(cx, |s, cx| {
+            if s.prefs.ai_model_download_state.is_downloading() {
+                return None;
+            }
+            let lang = s.prefs.lang;
+            let custom_path = s.prefs.ai_custom_model_path.clone();
+            let custom_logit_idx = s.prefs.ai_custom_logit_index;
+            let tta_enabled = s.prefs.ai_tta_enabled;
+            let use_cn_mirror = s.prefs.ai_use_cn_mirror;
+
+            let presets = onnx_ai::cached_runnable_presets(custom_path.as_deref());
+            if presets.is_empty() {
+                let msg = match lang {
+                    Lang::Zh => "尚未下载任何离线模型，请先一键下载推荐组合或单个模型",
+                    Lang::En => {
+                        "No offline models downloaded yet. Download the recommended bundle or a single model first."
+                    }
+                };
+                s.prefs.show_toast(ToastLevel::Warning, msg);
+                cx.notify();
+                return None;
+            }
+            if !onnx_ai::is_runtime_installed() {
+                let msg = match lang {
+                    Lang::Zh => "尚未安装 ONNX Runtime 推理引擎，请先一键下载推荐组合或单个模型",
+                    Lang::En => {
+                        "ONNX Runtime engine is not installed yet. Download the recommended bundle or a single model first."
+                    }
+                };
+                s.prefs.show_toast(ToastLevel::Warning, msg);
+                cx.notify();
+                return None;
+            }
+
+            let _ = s.ensure_authenticity_report()?;
+            let tab = s.active_tab_mut()?;
+            let tab_id = tab.id;
+            let (revision, already_running) = tab
+                .authenticity_cache
+                .as_ref()
+                .map(|c| (c.revision, c.ensemble_running))?;
+            if already_running {
+                return None;
+            }
+
+            let decoded = tab.mod_decode.as_ref().map(|d| d.image.clone()).or_else(|| {
+                tab.is_png()
+                    .then(|| {
+                        decode_document(&tab.doc, &tab.preview_options)
+                            .ok()
+                            .map(|d| d.image)
+                    })
+                    .flatten()
+            })?;
+
+            let initial_progress = if !onnx_ai::is_yunet_cached() {
+                match lang {
+                    Lang::Zh => "正在准备 OpenCV YuNet 人脸定位模型 (227 KB)…".to_string(),
+                    Lang::En => "Preparing OpenCV YuNet face detector (227 KB)…".to_string(),
+                }
+            } else {
+                let total = presets.len();
+                let first_name = onnx_ai::preset_meta(presets[0]).name;
+                match lang {
+                    Lang::Zh => format!("正在复核 (1/{total})：{first_name}…"),
+                    Lang::En => format!("Reviewing (1/{total}): {first_name}…"),
+                }
+            };
+
+            if let Some(cache) = tab.authenticity_cache.as_mut() {
+                cache.ensemble_running = true;
+                cache.ensemble_error = None;
+                cache.ensemble_progress_text = Some(initial_progress.clone());
+            }
+            cx.notify();
+
+            Some((
+                tab_id,
+                revision,
+                lang,
+                decoded,
+                presets,
+                custom_path,
+                custom_logit_idx,
+                tta_enabled,
+                use_cn_mirror,
+                initial_progress,
+            ))
+        });
+
+        let Some((
+            tab_id,
+            revision,
+            lang,
+            img_clone,
+            presets,
+            custom_path,
+            custom_logit_idx,
+            tta_enabled,
+            use_cn_mirror,
+            initial_progress,
+        )) = job
+        else {
+            return;
+        };
+
+        let progress_slot = Arc::new(Mutex::new(Some(initial_progress)));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let result_slot =
+            Arc::new(Mutex::new(None::<Result<onnx_ai::RawEnsembleRunOutput, String>>));
+
+        let progress_bg = progress_slot.clone();
+        let done_bg = done_flag.clone();
+        let result_bg = result_slot.clone();
+        std::thread::spawn(move || {
+            let mut use_face_detector = onnx_ai::is_yunet_cached();
+            if !use_face_detector {
+                if let Ok(mut guard) = progress_bg.lock() {
+                    *guard = Some(match lang {
+                        Lang::Zh => "正在获取 OpenCV YuNet 人脸定位模型 (227 KB)…".to_string(),
+                        Lang::En => "Fetching OpenCV YuNet face detector (227 KB)…".to_string(),
+                    });
+                }
+                if onnx_ai::ensure_yunet_downloaded(use_cn_mirror, |_, _| {}).is_ok() {
+                    use_face_detector = onnx_ai::is_yunet_cached();
+                }
+            }
+
+            let outcome = onnx_ai::run_balanced_ensemble_inference(
+                &img_clone,
+                &presets,
+                custom_path.as_deref(),
+                custom_logit_idx,
+                tta_enabled,
+                use_face_detector,
+                |step_idx, total, model_name| {
+                    let text = if step_idx < total {
+                        let cur = step_idx + 1;
+                        match lang {
+                            Lang::Zh => format!("正在复核 ({cur}/{total})：{model_name}…"),
+                            Lang::En => format!("Reviewing ({cur}/{total}): {model_name}…"),
+                        }
+                    } else {
+                        match lang {
+                            Lang::Zh => "正在汇总多模型联合共识…".to_string(),
+                            Lang::En => "Aggregating multi-model consensus…".to_string(),
+                        }
+                    };
+                    if let Ok(mut guard) = progress_bg.lock() {
+                        *guard = Some(text);
+                    }
+                },
+            );
+
+            if let Ok(mut guard) = result_bg.lock() {
+                *guard = Some(outcome);
+            }
+            done_bg.store(true, Ordering::Release);
+        });
+
+        let store = self.store.clone();
+        cx.spawn(async move |_this, cx| {
+            let mut last_progress: Option<String> = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+
+                let latest_progress = progress_slot.lock().ok().and_then(|g| g.clone());
+                let finished = done_flag.load(Ordering::Acquire);
+
+                if finished {
+                    let outcome = result_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take())
+                        .unwrap_or_else(|| {
+                            Err("Multi-model ensemble inference ended without a result.".to_string())
+                        });
+                    let _ = store.update(cx, |s, cx| {
+                        let ui_lang = s.prefs.lang;
+                        let still_matches = s
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|t| t.authenticity_cache.as_ref())
+                            .is_some_and(|c| c.revision == revision);
+                        if !still_matches {
+                            return;
+                        }
+                        match outcome {
+                            Ok(raw) => {
+                                let ensemble = raw_ensemble_to_core_report(&raw);
+                                let verdict_label = match ui_lang {
+                                    Lang::Zh => ensemble.recommendation.label_zh(),
+                                    Lang::En => ensemble.recommendation.label_en(),
+                                };
+                                let model_count = ensemble.model_entries.len();
+                                let conf_pct = ensemble.recommended_confidence.round() as u32;
+                                let toast_level = match ensemble.recommendation {
+                                    EnsembleRecommendationKind::LocalFaceSwapOrInpaint
+                                    | EnsembleRecommendationKind::FullImageAiGenerated => {
+                                        ToastLevel::Warning
+                                    }
+                                    EnsembleRecommendationKind::ModelDisagreementReview
+                                    | EnsembleRecommendationKind::SuspiciousSynthetic => {
+                                        ToastLevel::Info
+                                    }
+                                    EnsembleRecommendationKind::ConsistentAuthentic => {
+                                        ToastLevel::Success
+                                    }
+                                };
+                                let toast_msg = match ui_lang {
+                                    Lang::Zh => format!(
+                                        "多模型联合复核完成：{verdict_label}（{model_count} 模型 · 置信 {conf_pct}%）"
+                                    ),
+                                    Lang::En => format!(
+                                        "Multi-model ensemble complete: {verdict_label} ({model_count} model(s), {conf_pct}% confidence)"
+                                    ),
+                                };
+                                s.apply_authenticity_ensemble_result(tab_id, revision, ensemble);
+                                s.prefs.show_toast(toast_level, toast_msg);
+                            }
+                            Err(err) => {
+                                s.apply_authenticity_ensemble_error(tab_id, revision, err.clone());
+                                let toast_msg = match ui_lang {
+                                    Lang::Zh => format!("多模型联合复核失败：{err}"),
+                                    Lang::En => format!("Multi-model ensemble failed: {err}"),
+                                };
+                                s.prefs.show_toast(ToastLevel::Error, toast_msg);
+                            }
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+
+                let keep_going = store.update(cx, |s, cx| {
+                    let active_same = s
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .and_then(|t| t.authenticity_cache.as_ref())
+                        .is_some_and(|c| c.revision == revision && c.ensemble_running);
+                    if !active_same {
+                        return false;
+                    }
+                    if latest_progress != last_progress {
+                        last_progress = latest_progress.clone();
+                        s.set_authenticity_ensemble_progress(tab_id, latest_progress);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Streams the recommended balanced ensemble stack (ONNX Runtime + OpenCV YuNet 227 KB +
+    /// Frontier 2026 FLUX.2 41.8 MB + Deepfake Detector v2 83.3 MB) with live stage labels and
+    /// progress polling, then automatically triggers `trigger_multi_model_ensemble`.
+    pub fn start_recommended_ensemble_bundle_download(&mut self, cx: &mut Context<Self>) {
+        let use_cn_mirror = {
+            let store = self.store.read(cx);
+            if store.prefs.ai_model_download_state.is_downloading() {
+                return;
+            }
+            store.prefs.ai_use_cn_mirror
+        };
+
+        self.store.update(cx, |s, cx| {
+            s.prefs.ai_model_download_state = AiModelDownloadState::Downloading {
+                preset: AiModelPreset::Frontier2026Fp16,
+                stage: DownloadStage::RuntimeProbe,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                stage_label_zh: Some("推荐组合 (1/4)：正在检查推理引擎与本地缓存…".to_string()),
+                stage_label_en: Some(
+                    "Recommended Bundle (1/4): Checking runtime and local cache…".to_string(),
+                ),
+                is_ensemble_bundle: true,
+            };
+            cx.notify();
+        });
+
+        let progress_slot = Arc::new(Mutex::new(None::<onnx_ai::EnsembleBundleProgress>));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let result_slot = Arc::new(Mutex::new(None::<Result<(), String>>));
+
+        let prog_bg = progress_slot.clone();
+        let done_bg = done_flag.clone();
+        let res_bg = result_slot.clone();
+        std::thread::spawn(move || {
+            let outcome = onnx_ai::download_recommended_ensemble_bundle(use_cn_mirror, |progress| {
+                if let Ok(mut guard) = prog_bg.lock() {
+                    *guard = Some(progress);
+                }
+            });
+            if let Ok(mut guard) = res_bg.lock() {
+                *guard = Some(outcome);
+            }
+            done_bg.store(true, Ordering::Release);
+        });
+
+        self._onnx_download_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+
+                let latest = progress_slot.lock().ok().and_then(|g| g.clone());
+                let finished = done_flag.load(Ordering::Acquire);
+
+                if finished {
+                    let outcome = result_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take())
+                        .unwrap_or_else(|| {
+                            Err("Recommended ensemble bundle download ended without a result."
+                                .to_string())
+                        });
+                    let _ = this.update(cx, |this, cx| {
+                        let ok = this.store.update(cx, |s, cx| {
+                            let lang = s.prefs.lang;
+                            match outcome {
+                                Ok(()) => {
+                                    s.prefs.ai_model_download_state = AiModelDownloadState::Idle;
+                                    let msg = match lang {
+                                        Lang::Zh => {
+                                            "推荐联合模型组已就绪（YuNet + Frontier 2026 + Deepfake v2），正在执行多模型联合复核"
+                                        }
+                                        Lang::En => {
+                                            "Recommended ensemble bundle ready (YuNet + Frontier 2026 + Deepfake v2), starting multi-model review"
+                                        }
+                                    };
+                                    s.prefs.show_toast(ToastLevel::Success, msg);
+                                    cx.notify();
+                                    true
+                                }
+                                Err(err) => {
+                                    s.prefs.ai_model_download_state =
+                                        AiModelDownloadState::Error(err.clone());
+                                    let msg = match lang {
+                                        Lang::Zh => format!("下载推荐联合模型组失败：{err}"),
+                                        Lang::En => {
+                                            format!("Recommended ensemble bundle download failed: {err}")
+                                        }
+                                    };
+                                    s.prefs.show_toast(ToastLevel::Error, msg);
+                                    cx.notify();
+                                    false
+                                }
+                            }
+                        });
+                        if ok {
+                            this.trigger_multi_model_ensemble(cx);
+                        }
+                    });
+                    break;
+                }
+
+                let keep_going = this.update(cx, |this, cx| {
+                    this.store.update(cx, |s, cx| {
+                        if let AiModelDownloadState::Downloading {
+                            preset: cur_preset,
+                            stage: cur_stage,
+                            downloaded_bytes,
+                            total_bytes,
+                            stage_label_zh,
+                            stage_label_en,
+                            is_ensemble_bundle: true,
+                        } = &mut s.prefs.ai_model_download_state
+                        {
+                            if let Some(p) = latest {
+                                let (next_zh, next_en, next_preset) =
+                                    format_ensemble_bundle_progress_labels(&p);
+                                let next_zh = Some(next_zh);
+                                let next_en = Some(next_en);
+                                if *cur_preset != next_preset
+                                    || *cur_stage != p.stage
+                                    || *downloaded_bytes != p.item_downloaded_bytes
+                                    || *total_bytes != p.item_total_bytes
+                                    || *stage_label_zh != next_zh
+                                    || *stage_label_en != next_en
+                                {
+                                    *cur_preset = next_preset;
+                                    *cur_stage = p.stage;
+                                    *downloaded_bytes = p.item_downloaded_bytes;
+                                    *total_bytes = p.item_total_bytes;
+                                    *stage_label_zh = next_zh;
+                                    *stage_label_en = next_en;
+                                    cx.notify();
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     fn handle_key_down(
@@ -3054,6 +3479,46 @@ fn sanitize_suggested_filename(title: &str) -> String {
     }
 }
 
+fn format_ensemble_bundle_progress_labels(
+    p: &onnx_ai::EnsembleBundleProgress,
+) -> (String, String, AiModelPreset) {
+    let total = p.total_steps.max(1);
+    let step_num = (p.step_index + 1).min(total);
+    let active_preset = match p.step_index {
+        2 => AiModelPreset::Frontier2026Fp16,
+        3 => AiModelPreset::DeepfakeV2Int8,
+        _ => AiModelPreset::Frontier2026Fp16,
+    };
+    let (zh, en) = match p.stage {
+        DownloadStage::RuntimeProbe => (
+            format!("推荐组合 ({step_num}/{total})：正在探测 {}…", p.item_label_zh),
+            format!(
+                "Recommended Bundle ({step_num}/{total}): Probing {}…",
+                p.item_label_en
+            ),
+        ),
+        DownloadStage::RuntimeExtract => (
+            format!("推荐组合 ({step_num}/{total})：正在解压 {}…", p.item_label_zh),
+            format!(
+                "Recommended Bundle ({step_num}/{total}): Extracting {}…",
+                p.item_label_en
+            ),
+        ),
+        DownloadStage::Completed => (
+            format!("推荐组合 ({total}/{total})：{}", p.item_label_zh),
+            format!("Recommended Bundle ({total}/{total}): {}", p.item_label_en),
+        ),
+        DownloadStage::RuntimeDownload | DownloadStage::ModelDownload => (
+            format!("推荐组合 ({step_num}/{total})：正在下载 {}…", p.item_label_zh),
+            format!(
+                "Recommended Bundle ({step_num}/{total}): Downloading {}…",
+                p.item_label_en
+            ),
+        ),
+    };
+    (zh, en, active_preset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3184,5 +3649,25 @@ mod tests {
             tab_format_badge_label(ImageSourceFormat::Other),
             Some("IMG")
         );
+    }
+
+    #[test]
+    fn ensemble_bundle_progress_labels_format_cleanly_without_exclamations() {
+        let p = onnx_ai::EnsembleBundleProgress {
+            step_index: 2,
+            total_steps: 4,
+            item_label_zh: "Frontier 2026 FLUX.2 (FP16 · 42 MB)",
+            item_label_en: "Frontier 2026 FLUX.2 (FP16 · 42 MB)",
+            stage: DownloadStage::ModelDownload,
+            item_downloaded_bytes: 12_000_000,
+            item_total_bytes: Some(43_778_110),
+        };
+        let (zh, en, preset) = format_ensemble_bundle_progress_labels(&p);
+        assert_eq!(preset, AiModelPreset::Frontier2026Fp16);
+        assert!(zh.contains("推荐组合 (3/4)"));
+        assert!(zh.contains("Frontier 2026 FLUX.2"));
+        assert!(en.contains("Recommended Bundle (3/4)"));
+        assert!(!zh.contains('!') && !zh.contains('！'));
+        assert!(!en.contains('!') && !en.contains('！'));
     }
 }

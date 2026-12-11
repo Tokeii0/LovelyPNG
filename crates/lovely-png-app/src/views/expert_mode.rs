@@ -9,7 +9,8 @@ use gpui::{
 };
 use lovely_png_core::ai_detect::{
     self, AiDetectionReport, AiEvidenceItem, AiEvidenceKind, AiEvidenceStrength, AiSignalScores,
-    AiVerdict, NeuralModelResult,
+    AiVerdict, EnsembleRecommendationKind, NeuralEnsembleReport, NeuralModelResult,
+    PerModelEnsembleEntry, ThreeClassProbs,
 };
 use lovely_png_core::forensics::{
     self, CustomLsbConfig, CustomLsbResult, DeepSearchCategory, DeepSearchFinding,
@@ -261,6 +262,178 @@ fn provenance_stage_style(kind: ProvenanceStageKind, theme: &ThemeColors) -> (Hs
     }
 }
 
+/// Semantic soft-background, foreground color, and icon for an [`EnsembleRecommendationKind`].
+fn ensemble_recommendation_palette(
+    kind: EnsembleRecommendationKind,
+    theme: &ThemeColors,
+) -> (Hsla, Hsla, IconName) {
+    match kind {
+        EnsembleRecommendationKind::LocalFaceSwapOrInpaint => {
+            (theme.danger_soft, theme.danger, IconName::Scan)
+        }
+        EnsembleRecommendationKind::FullImageAiGenerated => {
+            (theme.indigo_soft, theme.indigo, IconName::Sparkles)
+        }
+        EnsembleRecommendationKind::ModelDisagreementReview => {
+            (theme.warning_soft, theme.warning, IconName::AlertTriangle)
+        }
+        EnsembleRecommendationKind::SuspiciousSynthetic => {
+            (theme.warning_soft, theme.warning, IconName::AlertTriangle)
+        }
+        EnsembleRecommendationKind::ConsistentAuthentic => {
+            (theme.success_soft, theme.success, IconName::CheckCircle)
+        }
+    }
+}
+
+/// Concise localized badge label for an [`EnsembleRecommendationKind`] inside narrow drawer chips.
+fn ensemble_recommendation_short_label(kind: EnsembleRecommendationKind, lang: Lang) -> &'static str {
+    match kind {
+        EnsembleRecommendationKind::LocalFaceSwapOrInpaint => {
+            tr(lang, "局部换脸 / 重绘", "Local Face-Swap")
+        }
+        EnsembleRecommendationKind::FullImageAiGenerated => tr(lang, "全图 AI 生成", "Full-Image AI"),
+        EnsembleRecommendationKind::ModelDisagreementReview => {
+            tr(lang, "模型分歧 · 复核", "Model Disagreement")
+        }
+        EnsembleRecommendationKind::SuspiciousSynthetic => {
+            tr(lang, "中度疑似合成", "Suspicious Synthetic")
+        }
+        EnsembleRecommendationKind::ConsistentAuthentic => {
+            tr(lang, "多模型一致实拍", "Consistent Authentic")
+        }
+    }
+}
+
+/// Semantic foreground color for a neural probability value in `0.0..=1.0`.
+fn ensemble_prob_color(prob: f32, theme: &ThemeColors) -> Hsla {
+    let p = prob.clamp(0.0, 1.0);
+    if p >= 0.70 {
+        theme.danger
+    } else if p >= 0.45 {
+        theme.warning
+    } else if p <= 0.25 {
+        theme.success
+    } else {
+        theme.text_primary
+    }
+}
+
+/// Formats a normalized `0.0..=1.0` probability as an integer percentage string.
+fn format_prob_pct(prob: f32) -> String {
+    let pct = if prob.is_finite() {
+        (prob * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    format!("{pct:.0}%")
+}
+
+/// Formats a local-vs-background probability delta (`-1.0..=1.0`) with a leading `+` when positive.
+fn format_delta_pct(delta: f32) -> String {
+    let pct = if delta.is_finite() {
+        (delta * 100.0).clamp(-100.0, 100.0)
+    } else {
+        0.0
+    };
+    if pct >= 0.5 {
+        format!("+{pct:.0}%")
+    } else if pct <= -0.5 {
+        format!("{pct:.0}%")
+    } else {
+        "0%".to_string()
+    }
+}
+
+/// Estimates proportional horizontal glyph units (at 11px UI font) for clamping model titles
+/// cleanly inside a 340-360px drawer card without mid-word clipping.
+fn drawer_model_char_units(ch: char) -> f32 {
+    if !ch.is_ascii() {
+        if ch == '·' { 0.55 } else { 1.80 }
+    } else if matches!(
+        ch,
+        ' ' | '.' | ',' | ':' | ';' | '!' | 'i' | 'l' | 'I' | '1' | 't' | 'f' | 'r' | '(' | ')' | '/' | '-'
+    ) {
+        0.62
+    } else if matches!(ch, 'M' | 'W' | 'm' | 'w') || ch.is_ascii_uppercase() {
+        1.12
+    } else {
+        0.96
+    }
+}
+
+/// Clamps overly wide model names cleanly at a word or parenthetical boundary with a trailing `…`
+/// so per-model ensemble cards inside the 340px drawer never clip mid-token before the verdict pill.
+fn clamp_drawer_model_name(name: &str) -> String {
+    const MAX_FULL_UNITS: f32 = 32.5;
+    const CLAMP_TARGET_UNITS: f32 = 30.0;
+
+    let trimmed = name.trim();
+    let total_units: f32 = trimmed.chars().map(drawer_model_char_units).sum();
+    if total_units <= MAX_FULL_UNITS {
+        return trimmed.to_string();
+    }
+
+    let mut used = 0.0_f32;
+    let mut byte_end = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        let w = drawer_model_char_units(ch);
+        if used + w > CLAMP_TARGET_UNITS {
+            break;
+        }
+        used += w;
+        byte_end = idx + ch.len_utf8();
+    }
+
+    let mut slice = &trimmed[..byte_end];
+
+    // Drop any dangling unclosed parenthetical suffix (e.g. `(FP32 · 8`) cleanly before `(`.
+    let open_ascii = slice.matches('(').count();
+    let close_ascii = slice.matches(')').count();
+    if open_ascii > close_ascii {
+        if let Some(pos) = slice.rfind('(') {
+            if pos >= 8 {
+                slice = &slice[..pos];
+            }
+        }
+    }
+    let open_cjk = slice.matches('（').count();
+    let close_cjk = slice.matches('）').count();
+    if open_cjk > close_cjk {
+        if let Some(pos) = slice.rfind('（') {
+            if pos >= 8 {
+                slice = &slice[..pos];
+            }
+        }
+    }
+
+    // If cutting inside an ASCII alphanumeric token, step back to the nearest delimiter when reasonable.
+    let cut_mid_ascii_word = slice
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && trimmed[slice.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+    if cut_mid_ascii_word {
+        if let Some(pos) = slice.rfind([' ', '_', '-', '/']) {
+            if pos * 2 >= slice.len() {
+                slice = &slice[..pos];
+            }
+        }
+    }
+
+    let clean = slice.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '·' | '-' | '_' | '/' | '(' | '（' | ',' | ':')
+    });
+    if clean.is_empty() {
+        format!("{}…", &trimmed[..byte_end])
+    } else {
+        format!("{clean}…")
+    }
+}
+
 /// Compact localized icon & short title for each [`ForensicCanvasOverlay`] mode card.
 fn forensic_overlay_card_meta(
     mode: ForensicCanvasOverlay,
@@ -271,6 +444,11 @@ fn forensic_overlay_card_meta(
             IconName::Eye,
             tr(lang, "原图", "Original"),
             tr(lang, "关闭叠加", "No overlay"),
+        ),
+        ForensicCanvasOverlay::NeuralLocal => (
+            IconName::Cpu,
+            tr(lang, "神经人脸/局部热图", "Neural Face/Local"),
+            tr(lang, "多模型人脸与局部块", "Multi-model face & patch"),
         ),
         ForensicCanvasOverlay::Ela => (
             IconName::Activity,
@@ -305,21 +483,27 @@ fn forensic_overlay_card_meta(
     }
 }
 
-/// Concise metadata subline for all 5 [`AiModelPreset`] variants.
+/// Concise metadata subline for all 7 [`AiModelPreset`] variants.
 fn onnx_preset_meta_subline(preset: AiModelPreset, lang: Lang) -> String {
     let meta = onnx_ai::preset_meta(preset);
     match preset {
+        AiModelPreset::Frontier2026Fp16 => {
+            format!("{:.1} MB · 384×384 FP16 · {}", meta.approx_mb, meta.license)
+        }
+        AiModelPreset::DeepfakeV2Int8 => {
+            format!("{:.1} MB · ViT-Base · {}", meta.approx_mb, meta.license)
+        }
+        AiModelPreset::AiDeepfakeReal3Class => {
+            format!("{:.1} MB · 3-Class INT8 · {}", meta.approx_mb, meta.license)
+        }
+        AiModelPreset::CommunityForensicsViT => {
+            format!("{:.1} MB · 384×384 · {}", meta.approx_mb, meta.license)
+        }
         AiModelPreset::DistilledInt8 => {
             format!("{:.1} MB · 224×224 · {}", meta.approx_mb, meta.license)
         }
         AiModelPreset::SmogyInt8 => {
             format!("{:.1} MB · Swin · {}", meta.approx_mb, meta.license)
-        }
-        AiModelPreset::DeepfakeV2Int8 => {
-            format!("{:.1} MB · ViT-Base · {}", meta.approx_mb, meta.license)
-        }
-        AiModelPreset::CommunityForensicsViT => {
-            format!("{:.1} MB · 384×384 · {}", meta.approx_mb, meta.license)
         }
         AiModelPreset::Custom => {
             tr(lang, "本地 .onnx · 224×224", "Local .onnx · 224x224").to_string()
@@ -327,19 +511,51 @@ fn onnx_preset_meta_subline(preset: AiModelPreset, lang: Lang) -> String {
     }
 }
 
-/// Short localized card title & subtitle for each of the 5 ONNX presets.
+/// Short localized card title & subtitle for each of the 7 ONNX presets.
 fn onnx_preset_chip_labels(preset: AiModelPreset, lang: Lang) -> (&'static str, &'static str) {
     match preset {
-        AiModelPreset::DistilledInt8 => (tr(lang, "轻量通用", "Distilled"), "14.6 MB · MIT"),
-        AiModelPreset::SmogyInt8 => (tr(lang, "高精度 AI", "High-Acc AI"), "88.9 MB · Swin"),
-        AiModelPreset::DeepfakeV2Int8 => (tr(lang, "人脸深度伪造", "Face Deepfake"), "83.3 MB · ViT"),
+        AiModelPreset::Frontier2026Fp16 => (
+            tr(lang, "Frontier 2026", "Frontier 2026"),
+            tr(lang, "42 MB · 推荐 · FLUX.2", "42 MB · Rec · FLUX.2"),
+        ),
+        AiModelPreset::DeepfakeV2Int8 => (
+            tr(lang, "人脸 Deepfake", "Face Deepfake"),
+            tr(lang, "83 MB · 换脸专精", "83 MB · Face Swap"),
+        ),
+        AiModelPreset::AiDeepfakeReal3Class => (
+            tr(lang, "AI/换脸/实拍", "AI / Fake / Real"),
+            tr(lang, "83 MB · 三分类", "83 MB · 3-Class"),
+        ),
         AiModelPreset::CommunityForensicsViT => {
-            (tr(lang, "CVPR25 跨模型", "CVPR25 ViT"), "83.4 MB · 384px")
+            (tr(lang, "CVPR25 跨模型", "CVPR25 ViT"), "83 MB · 384px")
         }
+        AiModelPreset::DistilledInt8 => (tr(lang, "轻量通用", "Distilled"), "15 MB · MIT"),
+        AiModelPreset::SmogyInt8 => (tr(lang, "传统扩散 SMOGY", "Legacy SMOGY"), "89 MB · Swin"),
         AiModelPreset::Custom => (
             tr(lang, "自定义 .onnx", "Custom .onnx"),
             tr(lang, "加载本地模型文件", "Load local .onnx file"),
         ),
+    }
+}
+
+/// Optional compact highlight badge `(short_chip_label, detail_badge_label, is_recommended)` for
+/// standout ONNX presets (`Frontier2026Fp16` and `AiDeepfakeReal3Class`).
+fn onnx_preset_highlight_badge(
+    preset: AiModelPreset,
+    lang: Lang,
+) -> Option<(&'static str, &'static str, bool)> {
+    match preset {
+        AiModelPreset::Frontier2026Fp16 => Some((
+            tr(lang, "推荐", "Rec"),
+            tr(lang, "推荐 · FLUX.2", "Rec · FLUX.2"),
+            true,
+        )),
+        AiModelPreset::AiDeepfakeReal3Class => Some((
+            tr(lang, "三分类", "3-Class"),
+            tr(lang, "三分类", "3-Class"),
+            false,
+        )),
+        _ => None,
     }
 }
 
@@ -6653,6 +6869,32 @@ impl ExpertInspectorView {
         });
     }
 
+    fn run_multi_model_ensemble(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            if let Some(tab) = store.active_tab_mut() {
+                if let Some(cache) = tab.authenticity_cache.as_mut() {
+                    cache.ensemble_error = None;
+                }
+            }
+            store.request_app_action(PendingAppAction::RunMultiModelEnsemble);
+            cx.notify();
+        });
+    }
+
+    fn download_recommended_ensemble_bundle(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.request_app_action(PendingAppAction::DownloadRecommendedEnsembleBundle);
+            cx.notify();
+        });
+    }
+
+    fn enable_neural_local_overlay(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.set_forensic_overlay(ForensicCanvasOverlay::NeuralLocal);
+            cx.notify();
+        });
+    }
+
     fn select_authenticity_subtab(&mut self, subtab: AuthenticitySubTab, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| {
             if let Some(tab) = store.active_tab_mut() {
@@ -7616,7 +7858,1319 @@ impl ExpertInspectorView {
         )
     }
 
-    /// Renders the upgraded 5-preset 「本地 ONNX 神经模型」 section inside `AuthenticitySubTab::AiModels`.
+    /// Renders a compact 3-class (`Artificial` / `Deepfake` / `Real`) proportional strip for a
+    /// multi-class detector inside a 340-360px drawer card.
+    fn render_three_class_mini_bar(
+        &self,
+        tc: ThreeClassProbs,
+        is_face_crop: bool,
+        lang: Lang,
+        theme: &ThemeColors,
+    ) -> Div {
+        let art = tc.artificial.clamp(0.0, 1.0);
+        let df = tc.deepfake.clamp(0.0, 1.0);
+        let real = tc.real.clamp(0.0, 1.0);
+        let total = (art + df + real).max(0.0001);
+        let art_w = (art / total).clamp(0.0, 1.0);
+        let df_w = (df / total).clamp(0.0, 1.0);
+        let real_w = (1.0 - art_w - df_w).max(0.0);
+
+        let scope_label = if is_face_crop {
+            tr(lang, "人脸三分类", "Face 3-Class")
+        } else {
+            tr(lang, "整图三分类", "Global 3-Class")
+        };
+
+        let summary_text = match lang {
+            Lang::Zh => format!(
+                "纯AI {:.0}% · 换脸 {:.0}% · 实拍 {:.0}%",
+                art * 100.0,
+                df * 100.0,
+                real * 100.0
+            ),
+            Lang::En => format!(
+                "AI {:.0}% · Swap {:.0}% · Real {:.0}%",
+                art * 100.0,
+                df * 100.0,
+                real * 100.0
+            ),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(3.5))
+            .w_full()
+            .min_w_0()
+            .px(px(7.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(theme.card_bg)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .font(ui_font_medium())
+                            .text_size(px(9.5))
+                            .line_height(px(13.0))
+                            .text_color(theme.indigo)
+                            .whitespace_nowrap()
+                            .child(scope_label),
+                    )
+                    .child(
+                        div()
+                            .font(mono_font())
+                            .text_size(px(9.5))
+                            .line_height(px(13.0))
+                            .text_color(theme.text_secondary)
+                            .whitespace_nowrap()
+                            .child(summary_text),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .h(px(4.0))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(theme.track_bg)
+                    .overflow_hidden()
+                    .when(art_w > 0.005, |bar| {
+                        bar.child(div().h_full().w(relative(art_w)).bg(theme.indigo))
+                    })
+                    .when(df_w > 0.005, |bar| {
+                        bar.child(div().h_full().w(relative(df_w)).bg(theme.danger))
+                    })
+                    .when(real_w > 0.005, |bar| {
+                        bar.child(div().h_full().w(relative(real_w)).bg(theme.success))
+                    }),
+            )
+    }
+
+    /// Renders a single transparent per-model data card inside the 340-360px drawer without clipping.
+    fn render_per_model_ensemble_card(
+        &self,
+        entry: &PerModelEnsembleEntry,
+        lang: Lang,
+        theme: &ThemeColors,
+    ) -> Div {
+        let eff = entry.effective_prob.clamp(0.0, 1.0);
+        let (verdict_pill_bg, verdict_pill_fg, verdict_pill_short) = if let Some(fp) =
+            entry.face_max_prob
+        {
+            if fp >= 0.65 && entry.background_median_prob <= 0.45 && (fp - entry.background_median_prob) >= 0.22 {
+                (
+                    theme.danger_soft,
+                    theme.danger,
+                    match lang {
+                        Lang::Zh => format!("人脸高危 {:.0}%", fp * 100.0),
+                        Lang::En => format!("Face {:.0}%", fp * 100.0),
+                    },
+                )
+            } else if eff >= 0.72 {
+                (
+                    theme.danger_soft,
+                    theme.danger,
+                    match lang {
+                        Lang::Zh => format!("高危 AI {:.0}%", eff * 100.0),
+                        Lang::En => format!("High AI {:.0}%", eff * 100.0),
+                    },
+                )
+            } else if eff >= 0.45 {
+                (
+                    theme.warning_soft,
+                    theme.warning,
+                    match lang {
+                        Lang::Zh => format!("疑似 {:.0}%", eff * 100.0),
+                        Lang::En => format!("Suspect {:.0}%", eff * 100.0),
+                    },
+                )
+            } else {
+                (
+                    theme.success_soft,
+                    theme.success,
+                    match lang {
+                        Lang::Zh => format!("偏向实拍 {:.0}%", eff * 100.0),
+                        Lang::En => format!("Real {:.0}%", eff * 100.0),
+                    },
+                )
+            }
+        } else if eff >= 0.72 {
+            (
+                theme.danger_soft,
+                theme.danger,
+                match lang {
+                    Lang::Zh => format!("高危 AI {:.0}%", eff * 100.0),
+                    Lang::En => format!("High AI {:.0}%", eff * 100.0),
+                },
+            )
+        } else if eff >= 0.45 {
+            (
+                theme.warning_soft,
+                theme.warning,
+                match lang {
+                    Lang::Zh => format!("疑似 {:.0}%", eff * 100.0),
+                    Lang::En => format!("Suspect {:.0}%", eff * 100.0),
+                },
+            )
+        } else {
+            (
+                theme.success_soft,
+                theme.success,
+                match lang {
+                    Lang::Zh => format!("偏向实拍 {:.0}%", eff * 100.0),
+                    Lang::En => format!("Real {:.0}%", eff * 100.0),
+                },
+            )
+        };
+
+        let specialty_text = match lang {
+            Lang::Zh => entry.specialty_zh.as_str(),
+            Lang::En => entry.specialty_en.as_str(),
+        };
+        let verdict_detail = match lang {
+            Lang::Zh => entry.verdict_zh.as_str(),
+            Lang::En => entry.verdict_en.as_str(),
+        };
+
+        let metric_chip = |label: &'static str, val: String, val_col: Hsla| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .line_height(px(14.0))
+                        .text_color(theme.text_muted)
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .font(mono_font())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(10.0))
+                        .line_height(px(14.0))
+                        .text_color(val_col)
+                        .whitespace_nowrap()
+                        .child(val),
+                )
+        };
+
+        let mut data_strip = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(8.0))
+            .gap_y(px(2.5))
+            .w_full()
+            .child(metric_chip(
+                tr(lang, "整图", "Global"),
+                format_prob_pct(entry.global_ai_prob),
+                ensemble_prob_color(entry.global_ai_prob, theme),
+            ));
+
+        if let Some(fp) = entry.face_max_prob {
+            data_strip = data_strip.child(metric_chip(
+                tr(lang, "人脸", "Face"),
+                format_prob_pct(fp),
+                ensemble_prob_color(fp, theme),
+            ));
+        }
+
+        data_strip = data_strip
+            .child(metric_chip(
+                tr(lang, "局部峰", "Local"),
+                format_prob_pct(entry.local_max_prob),
+                ensemble_prob_color(entry.local_max_prob, theme),
+            ))
+            .child(metric_chip(
+                tr(lang, "背景", "Bg"),
+                format_prob_pct(entry.background_median_prob),
+                theme.text_secondary,
+            ))
+            .child(metric_chip(
+                tr(lang, "耗时", "Time"),
+                format!("{}ms", entry.inference_ms),
+                theme.text_muted,
+            ));
+
+        let three_class_bar = entry
+            .three_class_face
+            .map(|tc| self.render_three_class_mini_bar(tc, true, lang, theme))
+            .or_else(|| {
+                entry
+                    .three_class
+                    .map(|tc| self.render_three_class_mini_bar(tc, false, lang, theme))
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.5))
+            .w_full()
+            .min_w_0()
+            .px(px(8.5))
+            .py(px(7.5))
+            .rounded(px(8.0))
+            .bg(theme.subcard_bg)
+            .border_1()
+            .border_color(if eff >= 0.72 {
+                theme.danger.opacity(if theme.is_dark { 0.34 } else { 0.22 })
+            } else if eff >= 0.45 {
+                theme.warning.opacity(if theme.is_dark { 0.32 } else { 0.22 })
+            } else {
+                theme.border_subtle
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font(ui_font_semibold())
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .text_color(theme.text_primary)
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(clamp_drawer_model_name(&entry.model_name)),
+                    )
+                    .child(
+                        pill_badge(verdict_pill_short, verdict_pill_bg, verdict_pill_fg)
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .text_size(px(9.5))
+                            .flex_shrink_0(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .w_full()
+                    .child(
+                        pill_badge(
+                            specialty_text.to_string(),
+                            theme.slate_badge_bg,
+                            theme.slate_badge_fg,
+                        )
+                        .px(px(5.5))
+                        .py(px(1.0))
+                        .text_size(px(9.5)),
+                    )
+                    .when(entry.local_vs_bg_delta >= 0.22, |row| {
+                        row.child(
+                            pill_badge(
+                                match lang {
+                                    Lang::Zh => {
+                                        format!("落差 {}", format_delta_pct(entry.local_vs_bg_delta))
+                                    }
+                                    Lang::En => {
+                                        format!("Delta {}", format_delta_pct(entry.local_vs_bg_delta))
+                                    }
+                                },
+                                theme.warning_soft,
+                                theme.warning,
+                            )
+                            .px(px(5.5))
+                            .py(px(1.0))
+                            .text_size(px(9.5)),
+                        )
+                    }),
+            )
+            .child(data_strip)
+            .when_some(three_class_bar, |card, bar| card.child(bar))
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .line_height(px(14.5))
+                    .text_color(theme.text_muted)
+                    .w_full()
+                    .min_w_0()
+                    .child(verdict_detail.to_string()),
+            )
+    }
+
+    /// Renders the compact 1-card 「多模型联合推荐答案」 banner at the top of `AuthenticitySubTab::Overview`
+    /// when a multi-model ensemble result is available.
+    fn render_overview_ensemble_banner(
+        &self,
+        ens: &NeuralEnsembleReport,
+        active_overlay: ForensicCanvasOverlay,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (ens_bg, ens_fg, ens_icon) =
+            ensemble_recommendation_palette(ens.recommendation, theme);
+        let short_badge = ensemble_recommendation_short_label(ens.recommendation, lang);
+        let conf_pct = ens.recommended_confidence.clamp(0.0, 100.0);
+        let overlay_active = active_overlay == ForensicCanvasOverlay::NeuralLocal;
+        let title = match lang {
+            Lang::Zh => format!("推荐答案：{}", ens.title_zh),
+            Lang::En => format!("Recommended: {}", ens.title_en),
+        };
+
+        let mut metrics_strip = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .w_full()
+            .child(
+                pill_badge(
+                    match lang {
+                        Lang::Zh => format!("整图 {}", format_prob_pct(ens.global_consensus_prob)),
+                        Lang::En => format!("Global {}", format_prob_pct(ens.global_consensus_prob)),
+                    },
+                    theme.card_bg.opacity(if theme.is_dark { 0.78 } else { 0.92 }),
+                    theme.text_primary,
+                )
+                .px(px(6.0))
+                .py(px(1.5))
+                .text_size(px(9.5)),
+            );
+
+        if let Some(fp) = ens.face_consensus_prob {
+            metrics_strip = metrics_strip.child(
+                pill_badge(
+                    match lang {
+                        Lang::Zh => format!("人脸 {}", format_prob_pct(fp)),
+                        Lang::En => format!("Face {}", format_prob_pct(fp)),
+                    },
+                    theme.card_bg.opacity(if theme.is_dark { 0.78 } else { 0.92 }),
+                    ensemble_prob_color(fp, theme),
+                )
+                .px(px(6.0))
+                .py(px(1.5))
+                .text_size(px(9.5)),
+            );
+        }
+
+        metrics_strip = metrics_strip
+            .child(
+                pill_badge(
+                    match lang {
+                        Lang::Zh => format!("局部峰 {}", format_prob_pct(ens.local_peak_prob)),
+                        Lang::En => format!("Local {}", format_prob_pct(ens.local_peak_prob)),
+                    },
+                    theme.card_bg.opacity(if theme.is_dark { 0.78 } else { 0.92 }),
+                    ensemble_prob_color(ens.local_peak_prob, theme),
+                )
+                .px(px(6.0))
+                .py(px(1.5))
+                .text_size(px(9.5)),
+            )
+            .child(
+                pill_badge(
+                    match lang {
+                        Lang::Zh => format!("落差 {}", format_delta_pct(ens.local_vs_bg_delta)),
+                        Lang::En => format!("Delta {}", format_delta_pct(ens.local_vs_bg_delta)),
+                    },
+                    theme.card_bg.opacity(if theme.is_dark { 0.78 } else { 0.92 }),
+                    if ens.local_vs_bg_delta >= 0.25 {
+                        theme.warning
+                    } else {
+                        theme.text_secondary
+                    },
+                )
+                .px(px(6.0))
+                .py(px(1.5))
+                .text_size(px(9.5)),
+            );
+
+        drawer_section(theme)
+            .child(drawer_section_header(
+                tr(lang, "多模型联合推荐答案", "Multi-Model Ensemble Verdict"),
+                Some(
+                    match lang {
+                        Lang::Zh => format!("{} 款模型", ens.model_entries.len()),
+                        Lang::En => format!("{} models", ens.model_entries.len()),
+                    }
+                    .into(),
+                ),
+                theme,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.5))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(9.0))
+                    .py(px(8.5))
+                    .rounded(px(9.0))
+                    .bg(ens_bg)
+                    .border_1()
+                    .border_color(ens_fg.opacity(if theme.is_dark { 0.38 } else { 0.26 }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(icon(ens_icon, 13.0, ens_fg))
+                                    .child(
+                                        div()
+                                            .font(ui_font_semibold())
+                                            .text_size(px(11.0))
+                                            .text_color(ens_fg)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(short_badge),
+                                    ),
+                            )
+                            .child(
+                                pill_badge(
+                                    match lang {
+                                        Lang::Zh => format!("置信度 {conf_pct:.0}%"),
+                                        Lang::En => format!("Conf {conf_pct:.0}%"),
+                                    },
+                                    theme.card_bg.opacity(if theme.is_dark { 0.78 } else { 0.92 }),
+                                    ens_fg,
+                                )
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .text_size(px(9.5))
+                                .flex_shrink_0(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font(ui_font_semibold())
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(theme.text_primary)
+                            .w_full()
+                            .min_w_0()
+                            .child(title),
+                    )
+                    .child(metrics_strip)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .w_full()
+                            .min_w_0()
+                            .pt(px(1.0))
+                            .child(
+                                compact_button_with_icon(
+                                    "v2-ov-ens-jump-ai",
+                                    IconName::Cpu,
+                                    tr(lang, "查看 AI 模型详表", "Model Table"),
+                                    ButtonVariant::Secondary,
+                                    false,
+                                    theme,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .h(px(25.0))
+                                .px(px(6.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.select_authenticity_subtab(
+                                        AuthenticitySubTab::AiModels,
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .child(
+                                compact_button_with_icon(
+                                    "v2-ov-ens-toggle-overlay",
+                                    IconName::Layers,
+                                    tr(lang, "神经人脸热图", "Neural Map"),
+                                    if overlay_active {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::SoftAccent
+                                    },
+                                    overlay_active,
+                                    theme,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .h(px(25.0))
+                                .px(px(6.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_forensic_overlay(
+                                        ForensicCanvasOverlay::NeuralLocal,
+                                        cx,
+                                    );
+                                })),
+                            ),
+                    ),
+            )
+    }
+
+    /// Renders the Multi-Model Ensemble Action Bar, Recommended Consensus Answer Card, and
+    /// Transparent Per-Model Data Cards at the top of `AuthenticitySubTab::AiModels`.
+    fn render_multi_model_ensemble_section(
+        &self,
+        snap: &RenderTabSnapshot,
+        cache: &AuthenticityTabCache,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let cached_presets = onnx_ai::cached_runnable_presets(snap.ai_custom_model_path.as_deref());
+        let cached_count = cached_presets.len();
+        let runtime_ok = onnx_ai::is_runtime_installed();
+        let yunet_ok = onnx_ai::is_yunet_cached();
+        let rec_bundle_ready = onnx_ai::is_recommended_ensemble_ready();
+        let is_downloading = snap.ai_model_download_state.is_downloading();
+        let is_downloading_bundle = snap.ai_model_download_state.is_downloading_bundle();
+        let ensemble = cache.report.neural_ensemble.as_ref();
+
+        let header_meta: Option<SharedString> = if cache.ensemble_running {
+            Some(tr(lang, "联合复核中", "Running").into())
+        } else if let Some(ens) = ensemble {
+            Some(
+                match lang {
+                    Lang::Zh => format!("{} 款 · {}ms", ens.model_entries.len(), ens.total_inference_ms),
+                    Lang::En => format!("{} models · {}ms", ens.model_entries.len(), ens.total_inference_ms),
+                }
+                .into(),
+            )
+        } else {
+            Some(
+                match lang {
+                    Lang::Zh => format!("已缓存 {cached_count} 款"),
+                    Lang::En => format!("{cached_count} cached"),
+                }
+                .into(),
+            )
+        };
+
+        let (cache_lbl, cache_bg, cache_fg) = if cached_count >= 2 && runtime_ok {
+            (
+                match lang {
+                    Lang::Zh => format!("已就绪 {cached_count} 款模型"),
+                    Lang::En => format!("{cached_count} Models Ready"),
+                },
+                theme.success_soft,
+                theme.success,
+            )
+        } else if cached_count > 0 {
+            (
+                match lang {
+                    Lang::Zh => format!("已缓存 {cached_count} 款模型"),
+                    Lang::En => format!("{cached_count} Model Cached"),
+                },
+                theme.info_soft,
+                theme.info,
+            )
+        } else {
+            (
+                tr(lang, "尚未缓存模型", "No Models Cached").to_string(),
+                theme.slate_badge_bg,
+                theme.slate_badge_fg,
+            )
+        };
+
+        let (yunet_lbl, yunet_bg, yunet_fg) = if yunet_ok {
+            (
+                tr(
+                    lang,
+                    "YuNet 人脸定位 227 KB：已就绪",
+                    "YuNet Face 227 KB: Ready",
+                ),
+                theme.teal_soft,
+                theme.teal,
+            )
+        } else {
+            (
+                tr(
+                    lang,
+                    "YuNet 人脸定位 227 KB：自动拉取",
+                    "YuNet Face 227 KB: Auto-fetch",
+                ),
+                theme.slate_badge_bg,
+                theme.slate_badge_fg,
+            )
+        };
+
+        // 1. Action Bar Card
+        let mut action_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .w_full()
+            .min_w_0()
+            .px(px(9.0))
+            .py(px(8.5))
+            .rounded(px(8.0))
+            .bg(theme.subcard_bg)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.5))
+                    .w_full()
+                    .child(
+                        pill_badge(cache_lbl, cache_bg, cache_fg)
+                            .px(px(6.5))
+                            .py(px(1.5))
+                            .text_size(px(10.0)),
+                    )
+                    .child(
+                        pill_badge(yunet_lbl, yunet_bg, yunet_fg)
+                            .px(px(6.5))
+                            .py(px(1.5))
+                            .text_size(px(10.0)),
+                    ),
+            );
+
+        if cache.ensemble_running {
+            let progress_text = cache
+                .ensemble_progress_text
+                .as_deref()
+                .unwrap_or_else(|| {
+                    tr(
+                        lang,
+                        "正在执行多模型联合复核与人脸特写分析…",
+                        "Running multi-model face-aware ensemble…",
+                    )
+                });
+            action_card = action_card.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(8.5))
+                    .py(px(7.5))
+                    .rounded(px(7.5))
+                    .bg(theme.indigo_soft)
+                    .border_1()
+                    .border_color(theme.indigo.opacity(if theme.is_dark { 0.40 } else { 0.28 }))
+                    .child(
+                        div()
+                            .pt(px(1.5))
+                            .flex_shrink_0()
+                            .child(icon(IconName::Cpu, 13.0, theme.indigo)),
+                    )
+                    .child(
+                        div()
+                            .font(ui_font_medium())
+                            .text_size(px(11.0))
+                            .line_height(px(15.5))
+                            .text_color(theme.indigo)
+                            .flex_1()
+                            .min_w_0()
+                            .child(progress_text.to_string()),
+                    ),
+            );
+        } else {
+            action_card = action_card.child(
+                rounded_button_with_icon(
+                    "v2-ai-run-ensemble",
+                    IconName::Cpu,
+                    tr(
+                        lang,
+                        "多模型联合复核 (含人脸特写)",
+                        "Multi-Model Ensemble (Face-Aware)",
+                    ),
+                    ButtonVariant::Primary,
+                    false,
+                    theme,
+                )
+                .w_full()
+                .overflow_hidden()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.run_multi_model_ensemble(cx);
+                })),
+            );
+        }
+
+        if !rec_bundle_ready && !is_downloading {
+            let hover_accent_soft = theme.accent_soft.opacity(if theme.is_dark { 0.85 } else { 0.92 });
+            action_card = action_card.child(
+                div()
+                    .id("v2-ai-download-ensemble-bundle")
+                    .flex()
+                    .items_start()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(theme.accent_soft)
+                    .border_1()
+                    .border_color(theme.accent_border)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_accent_soft))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.download_recommended_ensemble_bundle(cx);
+                    }))
+                    .child(
+                        div()
+                            .pt(px(2.0))
+                            .flex_shrink_0()
+                            .child(icon(IconName::Download, 12.5, theme.accent)),
+                    )
+                    .child(
+                        div()
+                            .font(ui_font_medium())
+                            .text_size(px(11.0))
+                            .line_height(px(15.5))
+                            .text_color(theme.accent)
+                            .flex_1()
+                            .min_w_0()
+                            .child(tr(
+                                lang,
+                                "一键下载推荐组合 (FLUX.2 + 换脸 + 人脸定位)",
+                                "Download Recommended Bundle (FLUX.2 + Face + YuNet)",
+                            )),
+                    ),
+            );
+        }
+
+        // Bundle download progress bar (uses `display_stage_label`)
+        if is_downloading_bundle {
+            if let AiModelDownloadState::Downloading {
+                stage,
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } = &snap.ai_model_download_state
+            {
+                let stage_label = snap
+                    .ai_model_download_state
+                    .display_stage_label(lang)
+                    .unwrap_or_else(|| tr(lang, stage.label_zh(), stage.label_en()));
+                let mb_text = format_mb_progress(*downloaded_bytes, *total_bytes);
+                let frac = match total_bytes {
+                    Some(tot) if *tot > 0 => {
+                        ((*downloaded_bytes as f64) / (*tot as f64)).clamp(0.04, 1.0) as f32
+                    }
+                    _ => match stage {
+                        DownloadStage::RuntimeProbe => 0.16,
+                        DownloadStage::RuntimeDownload => 0.35,
+                        DownloadStage::RuntimeExtract => 0.88,
+                        DownloadStage::ModelDownload => 0.25,
+                        DownloadStage::Completed => 1.0,
+                    },
+                };
+                action_card = action_card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(8.0))
+                        .py(px(7.0))
+                        .rounded(px(7.0))
+                        .bg(theme.card_bg)
+                        .border_1()
+                        .border_color(theme.accent_border.opacity(0.70))
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .w_full()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font(ui_font_medium())
+                                        .text_size(px(11.0))
+                                        .line_height(px(15.0))
+                                        .text_color(theme.accent)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(stage_label.to_string()),
+                                )
+                                .when(!mb_text.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .font(mono_font())
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_secondary)
+                                            .whitespace_nowrap()
+                                            .flex_shrink_0()
+                                            .child(mb_text),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(5.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(theme.track_bg)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(frac))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(theme.accent),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        if let Some(ref err_msg) = cache.ensemble_error {
+            action_card = action_card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.5))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(8.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .bg(theme.warning_soft)
+                    .border_1()
+                    .border_color(theme.warning.opacity(0.35))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(5.0))
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .pt(px(2.0))
+                                    .flex_shrink_0()
+                                    .child(icon(IconName::AlertTriangle, 12.0, theme.warning)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .line_height(px(15.0))
+                                    .text_color(theme.text_primary)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(truncate_chars(err_msg, 220)),
+                            ),
+                    )
+                    .child(
+                        div().flex().justify_end().w_full().child(
+                            compact_button_with_icon(
+                                "v2-ai-ensemble-retry",
+                                IconName::RefreshCw,
+                                tr(lang, "重试联合复核", "Retry Ensemble"),
+                                ButtonVariant::Secondary,
+                                false,
+                                theme,
+                            )
+                            .h(px(23.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_multi_model_ensemble(cx);
+                            })),
+                        ),
+                    ),
+            );
+        }
+
+        let mut sec = drawer_section(theme)
+            .child(drawer_section_header(
+                tr(lang, "多模型联合复核引擎", "Multi-Model Ensemble Engine"),
+                header_meta,
+                theme,
+            ))
+            .child(action_card);
+
+        // 2. Recommended Consensus Answer Card + Transparent Per-Model Data Cards
+        if let Some(ens) = ensemble {
+            let (ens_bg, ens_fg, ens_icon) =
+                ensemble_recommendation_palette(ens.recommendation, theme);
+            let short_badge = ensemble_recommendation_short_label(ens.recommendation, lang);
+            let conf_pct = ens.recommended_confidence.clamp(0.0, 100.0);
+            let overlay_active = snap.forensic_overlay == ForensicCanvasOverlay::NeuralLocal;
+
+            let face_metric_val = ens
+                .face_consensus_prob
+                .map(format_prob_pct)
+                .unwrap_or_else(|| tr(lang, "未检出人脸", "No Face").to_string());
+            let face_metric_col = ens
+                .face_consensus_prob
+                .map(|p| ensemble_prob_color(p, theme))
+                .unwrap_or(theme.text_muted);
+
+            let delta_col = if ens.local_vs_bg_delta >= 0.35 {
+                theme.danger
+            } else if ens.local_vs_bg_delta >= 0.22 {
+                theme.warning
+            } else {
+                theme.text_primary
+            };
+
+            let render_metric_tile = |label: &'static str, value: String, val_col: Hsla| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(7.5))
+                    .py(px(5.5))
+                    .rounded(px(7.0))
+                    .bg(theme.card_bg.opacity(if theme.is_dark { 0.80 } else { 0.94 }))
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .line_height(px(13.0))
+                                    .text_color(theme.text_muted)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font(mono_font())
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(12.0))
+                                    .line_height(px(15.5))
+                                    .text_color(val_col)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(value),
+                            ),
+                    )
+            };
+
+            let metrics_2x2 = div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(5.0))
+                        .w_full()
+                        .min_w_0()
+                        .child(render_metric_tile(
+                            tr(lang, "整图共识", "Global Consensus"),
+                            format_prob_pct(ens.global_consensus_prob),
+                            ensemble_prob_color(ens.global_consensus_prob, theme),
+                        ))
+                        .child(render_metric_tile(
+                            tr(lang, "人脸特写", "Face Crop"),
+                            face_metric_val,
+                            face_metric_col,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(5.0))
+                        .w_full()
+                        .min_w_0()
+                        .child(render_metric_tile(
+                            tr(lang, "局部峰值", "Local Peak"),
+                            format_prob_pct(ens.local_peak_prob),
+                            ensemble_prob_color(ens.local_peak_prob, theme),
+                        ))
+                        .child(render_metric_tile(
+                            tr(lang, "局部-背景落差", "Local-Bg Delta"),
+                            format_delta_pct(ens.local_vs_bg_delta),
+                            delta_col,
+                        )),
+                );
+
+            let reason_text = match lang {
+                Lang::Zh => ens.reason_zh.as_str(),
+                Lang::En => ens.reason_en.as_str(),
+            };
+            let disagreement_note = match lang {
+                Lang::Zh => ens.disagreement_note_zh.as_deref(),
+                Lang::En => ens.disagreement_note_en.as_deref(),
+            };
+
+            let mut consensus_card = div()
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .w_full()
+                .min_w_0()
+                .px(px(9.5))
+                .py(px(9.0))
+                .rounded(px(9.0))
+                .bg(ens_bg)
+                .border_1()
+                .border_color(ens_fg.opacity(if theme.is_dark { 0.40 } else { 0.28 }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .flex_1()
+                                .min_w_0()
+                                .child(icon(ens_icon, 13.5, ens_fg))
+                                .child(
+                                    div()
+                                        .font(ui_font_semibold())
+                                        .text_size(px(11.0))
+                                        .text_color(ens_fg)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(short_badge),
+                                ),
+                        )
+                        .child(
+                            pill_badge(
+                                match lang {
+                                    Lang::Zh => format!("置信度 {conf_pct:.0}%"),
+                                    Lang::En => format!("Conf {conf_pct:.0}%"),
+                                },
+                                theme.card_bg.opacity(if theme.is_dark { 0.78 } else { 0.92 }),
+                                ens_fg,
+                            )
+                            .px(px(6.5))
+                            .py(px(1.5))
+                            .text_size(px(9.5))
+                            .flex_shrink_0(),
+                        ),
+                )
+                .child(
+                    div()
+                        .font(ui_font_semibold())
+                        .text_size(px(12.0))
+                        .line_height(px(16.5))
+                        .text_color(theme.text_primary)
+                        .w_full()
+                        .min_w_0()
+                        .child(match lang {
+                            Lang::Zh => format!("推荐答案：{}", ens.title_zh),
+                            Lang::En => format!("Recommended: {}", ens.title_en),
+                        }),
+                )
+                .child(metrics_2x2)
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(15.5))
+                        .text_color(theme.text_secondary)
+                        .w_full()
+                        .min_w_0()
+                        .child(reason_text.to_string()),
+                );
+
+            if let Some(note) = disagreement_note {
+                consensus_card = consensus_card.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(5.5))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(8.0))
+                        .py(px(6.5))
+                        .rounded(px(7.0))
+                        .bg(theme.warning_soft)
+                        .border_1()
+                        .border_color(theme.warning.opacity(if theme.is_dark { 0.38 } else { 0.28 }))
+                        .child(
+                            div()
+                                .pt(px(2.0))
+                                .flex_shrink_0()
+                                .child(icon(IconName::AlertTriangle, 12.0, theme.warning)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .line_height(px(15.0))
+                                .text_color(theme.text_primary)
+                                .flex_1()
+                                .min_w_0()
+                                .child(note.to_string()),
+                        ),
+                );
+            }
+
+            consensus_card = consensus_card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(1.5))
+                    .child(
+                        compact_button_with_icon(
+                            "v2-ens-canvas-neural-overlay",
+                            IconName::Layers,
+                            tr(
+                                lang,
+                                "在主画布标注人脸/局部热图",
+                                "Show Face/Local Heatmap on Canvas",
+                            ),
+                            if overlay_active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::SoftAccent
+                            },
+                            overlay_active,
+                            theme,
+                        )
+                        .w_full()
+                        .overflow_hidden()
+                        .h(px(26.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.enable_neural_local_overlay(cx);
+                        })),
+                    )
+                    .child(
+                        compact_button_with_icon(
+                            "v2-ens-open-workbench-table",
+                            IconName::Maximize2,
+                            tr(
+                                lang,
+                                "在宽屏工作台查看多模型详表",
+                                "Open Full Multi-Model Table",
+                            ),
+                            ButtonVariant::Secondary,
+                            false,
+                            theme,
+                        )
+                        .w_full()
+                        .overflow_hidden()
+                        .h(px(26.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_authenticity_workbench(
+                                AuthenticityModalTab::ContradictionsAndTamper,
+                                cx,
+                            );
+                        })),
+                    ),
+            );
+
+            sec = sec.child(consensus_card);
+
+            // 3. Transparent Per-Model Data Cards
+            if !ens.model_entries.is_empty() {
+                let mut per_model_col = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.5))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .w_full()
+                            .min_w_0()
+                            .pt(px(2.0))
+                            .child(
+                                div()
+                                    .font(ui_font_semibold())
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(tr(lang, "各模型透明数据对比", "Per-Model Breakdown")),
+                            )
+                            .child(
+                                div()
+                                    .font(mono_font())
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_muted)
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .child(match lang {
+                                        Lang::Zh => format!("{} 款参与", ens.model_entries.len()),
+                                        Lang::En => format!("{} models", ens.model_entries.len()),
+                                    }),
+                            ),
+                    );
+                for entry in &ens.model_entries {
+                    per_model_col = per_model_col
+                        .child(self.render_per_model_ensemble_card(entry, lang, theme));
+                }
+                sec = sec.child(per_model_col);
+            }
+        }
+
+        sec
+    }
+
+    /// Renders the upgraded 7-preset 「离线 ONNX 神经模型」 section inside `AuthenticitySubTab::AiModels`.
     fn render_onnx_model_section(
         &self,
         snap: &RenderTabSnapshot,
@@ -7630,25 +9184,24 @@ impl ExpertInspectorView {
         let meta = onnx_ai::preset_meta(preset);
         let runtime_ok = onnx_ai::is_runtime_installed();
         let model_ok = onnx_ai::is_model_installed(preset, snap.ai_custom_model_path.as_deref());
-        let is_downloading = matches!(
-            snap.ai_model_download_state,
-            AiModelDownloadState::Downloading { .. }
-        );
+        let is_downloading = snap.ai_model_download_state.is_downloading();
+        let is_downloading_bundle = snap.ai_model_download_state.is_downloading_bundle();
 
         let header_meta: Option<SharedString> = if neural_running {
             Some(tr(lang, "推理中", "Inferring").into())
         } else if runtime_ok && model_ok {
             Some(tr(lang, "已启用", "Active").into())
         } else {
-            Some(tr(lang, "5 款可选模型", "5 Presets").into())
+            Some(tr(lang, "7 款可选模型", "7 Presets").into())
         };
 
-        // Clean 5-preset selector grid (2×2 built-in + full-width Custom) — zero overflow at 340px
+        // Clean 7-preset selector grid (3×2 built-in + full-width Custom) — zero overflow at 340px
         let hover_bg = theme.surface_hover;
         let render_preset_card = |id: &'static str, target: AiModelPreset, cx: &mut Context<Self>| {
             let active = preset == target;
             let cached = onnx_ai::is_model_installed(target, snap.ai_custom_model_path.as_deref());
             let (title, sub) = onnx_preset_chip_labels(target, lang);
+            let highlight = onnx_preset_highlight_badge(target, lang);
             div()
                 .id(id)
                 .flex()
@@ -7701,12 +9254,40 @@ impl ExpertInspectorView {
                                 })
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .child(title),
                         )
-                        .when(cached, |row| {
-                            row.child(status_dot(theme.success))
-                        }),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.5))
+                                .flex_shrink_0()
+                                .when_some(highlight, |row, (chip_tag, _, is_rec)| {
+                                    let (bg, fg) = if is_rec {
+                                        (theme.accent_soft, theme.accent)
+                                    } else {
+                                        (theme.indigo_soft, theme.indigo)
+                                    };
+                                    row.child(
+                                        div()
+                                            .px(px(4.0))
+                                            .py(px(0.5))
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(bg)
+                                            .font(ui_font_medium())
+                                            .text_size(px(8.5))
+                                            .line_height(px(11.5))
+                                            .text_color(fg)
+                                            .whitespace_nowrap()
+                                            .flex_shrink_0()
+                                            .child(chip_tag),
+                                    )
+                                })
+                                .when(cached, |row| row.child(status_dot(theme.success))),
+                        ),
                 )
                 .child(
                     div()
@@ -7721,7 +9302,9 @@ impl ExpertInspectorView {
                                 .text_color(theme.text_muted)
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .child(sub),
                         ),
                 )
@@ -7740,13 +9323,13 @@ impl ExpertInspectorView {
                     .w_full()
                     .min_w_0()
                     .child(render_preset_card(
-                        "v2-ai-preset-distilled",
-                        AiModelPreset::DistilledInt8,
+                        "v2-ai-preset-frontier-2026",
+                        AiModelPreset::Frontier2026Fp16,
                         cx,
                     ))
                     .child(render_preset_card(
-                        "v2-ai-preset-smogy",
-                        AiModelPreset::SmogyInt8,
+                        "v2-ai-preset-deepfake-v2",
+                        AiModelPreset::DeepfakeV2Int8,
                         cx,
                     )),
             )
@@ -7757,13 +9340,30 @@ impl ExpertInspectorView {
                     .w_full()
                     .min_w_0()
                     .child(render_preset_card(
-                        "v2-ai-preset-deepfake-v2",
-                        AiModelPreset::DeepfakeV2Int8,
+                        "v2-ai-preset-3class",
+                        AiModelPreset::AiDeepfakeReal3Class,
                         cx,
                     ))
                     .child(render_preset_card(
                         "v2-ai-preset-community-vit",
                         AiModelPreset::CommunityForensicsViT,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(5.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(render_preset_card(
+                        "v2-ai-preset-distilled",
+                        AiModelPreset::DistilledInt8,
+                        cx,
+                    ))
+                    .child(render_preset_card(
+                        "v2-ai-preset-smogy",
+                        AiModelPreset::SmogyInt8,
                         cx,
                     )),
             )
@@ -7807,6 +9407,7 @@ impl ExpertInspectorView {
         };
 
         let meta_subline = onnx_preset_meta_subline(preset, lang);
+        let detail_highlight = onnx_preset_highlight_badge(preset, lang);
 
         let mut meta_box = div()
             .flex()
@@ -7853,9 +9454,30 @@ impl ExpertInspectorView {
                             ),
                     )
                     .child(
-                        pill_badge(status_label, status_bg, status_fg)
-                            .px(px(6.5))
-                            .py(px(2.0)),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(3.0))
+                            .flex_shrink_0()
+                            .child(
+                                pill_badge(status_label, status_bg, status_fg)
+                                    .px(px(6.5))
+                                    .py(px(2.0)),
+                            )
+                            .when_some(detail_highlight, |col, (_, full_tag, is_rec)| {
+                                let (bg, fg) = if is_rec {
+                                    (theme.accent_soft, theme.accent)
+                                } else {
+                                    (theme.indigo_soft, theme.indigo)
+                                };
+                                col.child(
+                                    pill_badge(full_tag, bg, fg)
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .text_size(px(9.5)),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -8167,15 +9789,18 @@ impl ExpertInspectorView {
                 );
         }
 
-        // Download progress bar or error banner
+        // Download progress bar (for single-preset downloads; bundle downloads display in Ensemble card) or error banner
         match &snap.ai_model_download_state {
             AiModelDownloadState::Downloading {
                 stage,
                 downloaded_bytes,
                 total_bytes,
                 ..
-            } => {
-                let stage_label = tr(lang, stage.label_zh(), stage.label_en());
+            } if !is_downloading_bundle => {
+                let stage_label = snap
+                    .ai_model_download_state
+                    .display_stage_label(lang)
+                    .unwrap_or_else(|| tr(lang, stage.label_zh(), stage.label_en()));
                 let mb_text = format_mb_progress(*downloaded_bytes, *total_bytes);
                 let frac = match total_bytes {
                     Some(tot) if *tot > 0 => {
@@ -8217,8 +9842,10 @@ impl ExpertInspectorView {
                                         .text_color(theme.accent)
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .child(stage_label),
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(stage_label.to_string()),
                                 )
                                 .when(!mb_text.is_empty(), |row| {
                                     row.child(
@@ -8249,6 +9876,7 @@ impl ExpertInspectorView {
                         ),
                 );
             }
+            AiModelDownloadState::Downloading { .. } => {}
             AiModelDownloadState::Error(err_msg) => {
                 meta_box = meta_box.child(
                     div()
@@ -8763,7 +10391,34 @@ impl ExpertInspectorView {
                 .py(px(1.5)),
             );
         }
-        if cache.neural_running {
+        if cache.ensemble_running {
+            has_status_chip = true;
+            status_chips = status_chips.child(
+                pill_badge(
+                    tr(lang, "多模型联合复核中", "Ensemble Running"),
+                    theme.card_bg.opacity(if theme.is_dark { 0.72 } else { 0.90 }),
+                    theme.indigo,
+                )
+                .px(px(6.5))
+                .py(px(1.5)),
+            );
+        } else if let Some(ref ens) = report.neural_ensemble {
+            has_status_chip = true;
+            let (_, ens_fg, _) = ensemble_recommendation_palette(ens.recommendation, theme);
+            let eff_pct = (ens.effective_ai_probability * 100.0).clamp(0.0, 100.0);
+            status_chips = status_chips.child(
+                pill_badge(
+                    match lang {
+                        Lang::Zh => format!("多模型联合 {eff_pct:.0}%"),
+                        Lang::En => format!("Ensemble {eff_pct:.0}%"),
+                    },
+                    theme.card_bg.opacity(if theme.is_dark { 0.72 } else { 0.90 }),
+                    ens_fg,
+                )
+                .px(px(6.5))
+                .py(px(1.5)),
+            );
+        } else if cache.neural_running {
             has_status_chip = true;
             status_chips = status_chips.child(
                 pill_badge(
@@ -9123,6 +10778,11 @@ impl ExpertInspectorView {
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
+        // 0. Compact Multi-Model Ensemble Verdict Banner (shown right under Verdict Header when ensemble has run)
+        let sec_ensemble_banner = report.neural_ensemble.as_ref().map(|ens| {
+            self.render_overview_ensemble_banner(ens, snap.forensic_overlay, lang, theme, cx)
+        });
+
         // 1. 8-Dimension Forensic Checklist Grid (2 columns × 4 rows)
         let mut grid_rows = div().flex().flex_col().gap(px(6.0)).w_full().min_w_0();
         for pair in report.pillars.chunks(2) {
@@ -9512,6 +11172,7 @@ impl ExpertInspectorView {
             .flex_col()
             .w_full()
             .min_w_0()
+            .when_some(sec_ensemble_banner, |el, banner| el.child(banner))
             .child(sec_pillars)
             .child(sec_contradictions)
             .child(sec_container)
@@ -9529,64 +11190,139 @@ impl ExpertInspectorView {
     ) -> Div {
         let active_overlay = snap.forensic_overlay;
         let hover_bg = theme.surface_hover;
+        let ensemble_ref = report.neural_ensemble.as_ref();
 
-        // 1. 6 Interactive Canvas Overlay Cards (2 columns × 3 rows)
-        let mut overlay_rows = div().flex().flex_col().gap(px(6.0)).w_full().min_w_0();
-        for pair in ForensicCanvasOverlay::ACTIVE_MODES.chunks(2) {
-            let mut row = div().flex().gap(px(6.0)).w_full().min_w_0();
-            for &mode in pair {
-                let is_active = active_overlay == mode;
-                let (ico, title, sub) = forensic_overlay_card_meta(mode, lang);
-                let btn_id: &'static str = match mode {
-                    ForensicCanvasOverlay::Ela => "v2-auth-ov-ela",
-                    ForensicCanvasOverlay::BlockGrid => "v2-auth-ov-blockgrid",
-                    ForensicCanvasOverlay::CopyMove => "v2-auth-ov-copymove",
-                    ForensicCanvasOverlay::PatchHeatmap => "v2-auth-ov-heatmap",
-                    ForensicCanvasOverlay::NoiseResidual => "v2-auth-ov-noise",
-                    ForensicCanvasOverlay::FftSpectrum => "v2-auth-ov-fft",
-                    ForensicCanvasOverlay::None => "v2-auth-ov-none",
-                };
-                row = row.child(
+        let render_overlay_card = |mode: ForensicCanvasOverlay, cx: &mut Context<Self>| {
+            let is_active = active_overlay == mode;
+            let is_neural = mode == ForensicCanvasOverlay::NeuralLocal;
+            let is_local_faceswap = is_neural
+                && ensemble_ref.is_some_and(|e| {
+                    e.recommendation == EnsembleRecommendationKind::LocalFaceSwapOrInpaint
+                });
+            let (ico, title, sub) = forensic_overlay_card_meta(mode, lang);
+            let btn_id: &'static str = match mode {
+                ForensicCanvasOverlay::NeuralLocal => "v2-auth-ov-neural-local",
+                ForensicCanvasOverlay::Ela => "v2-auth-ov-ela",
+                ForensicCanvasOverlay::BlockGrid => "v2-auth-ov-blockgrid",
+                ForensicCanvasOverlay::CopyMove => "v2-auth-ov-copymove",
+                ForensicCanvasOverlay::PatchHeatmap => "v2-auth-ov-heatmap",
+                ForensicCanvasOverlay::NoiseResidual => "v2-auth-ov-noise",
+                ForensicCanvasOverlay::FftSpectrum => "v2-auth-ov-fft",
+                ForensicCanvasOverlay::None => "v2-auth-ov-none",
+            };
+
+            let (active_bg, active_border, active_fg) = if is_neural {
+                if is_local_faceswap {
+                    (
+                        theme.danger_soft,
+                        theme.danger.opacity(if theme.is_dark { 0.45 } else { 0.34 }),
+                        theme.danger,
+                    )
+                } else {
+                    (
+                        theme.indigo_soft,
+                        theme.indigo.opacity(if theme.is_dark { 0.45 } else { 0.34 }),
+                        theme.indigo,
+                    )
+                }
+            } else {
+                (theme.accent_soft, theme.accent_border, theme.accent)
+            };
+
+            let inactive_ico_fg = if is_neural {
+                if is_local_faceswap {
+                    theme.danger
+                } else {
+                    theme.indigo
+                }
+            } else {
+                theme.text_secondary
+            };
+
+            let neural_status_pill = is_neural.then(|| {
+                if let Some(ens) = ensemble_ref {
+                    let face_n = ens.detected_faces.len();
+                    let lbl = if face_n > 0 {
+                        match lang {
+                            Lang::Zh => format!("已就绪 · {face_n} 人脸"),
+                            Lang::En => format!("Ready · {face_n} face(s)"),
+                        }
+                    } else {
+                        tr(lang, "已就绪 · 局部网格", "Ready · Grid").to_string()
+                    };
+                    let (p_bg, p_fg) = if is_local_faceswap {
+                        (theme.danger_soft, theme.danger)
+                    } else {
+                        (theme.indigo_soft, theme.indigo)
+                    };
+                    pill_badge(lbl, p_bg, p_fg)
+                        .px(px(5.5))
+                        .py(px(1.0))
+                        .text_size(px(9.5))
+                        .flex_shrink_0()
+                } else {
+                    pill_badge(
+                        tr(lang, "需联合复核", "Run Ensemble"),
+                        theme.slate_badge_bg,
+                        theme.slate_badge_fg,
+                    )
+                    .px(px(5.5))
+                    .py(px(1.0))
+                    .text_size(px(9.5))
+                    .flex_shrink_0()
+                }
+            });
+
+            div()
+                .id(btn_id)
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .flex_1()
+                .min_w_0()
+                .px(px(8.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(if is_active {
+                    active_bg
+                } else {
+                    theme.subcard_bg
+                })
+                .border_1()
+                .border_color(if is_active {
+                    active_border
+                } else if is_neural && is_local_faceswap {
+                    theme.danger.opacity(if theme.is_dark { 0.34 } else { 0.24 })
+                } else {
+                    theme.border_subtle
+                })
+                .cursor_pointer()
+                .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_forensic_overlay(mode, cx);
+                }))
+                .child(
                     div()
-                        .id(btn_id)
                         .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .flex_1()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(5.0))
+                        .w_full()
                         .min_w_0()
-                        .px(px(8.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(if is_active {
-                            theme.accent_soft
-                        } else {
-                            theme.subcard_bg
-                        })
-                        .border_1()
-                        .border_color(if is_active {
-                            theme.accent_border
-                        } else {
-                            theme.border_subtle
-                        })
-                        .cursor_pointer()
-                        .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_forensic_overlay(mode, cx);
-                        }))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(5.0))
-                                .w_full()
+                                .flex_1()
                                 .min_w_0()
                                 .child(icon(
                                     ico,
                                     12.5,
                                     if is_active {
-                                        theme.accent
+                                        active_fg
                                     } else {
-                                        theme.text_secondary
+                                        inactive_ico_fg
                                     },
                                 ))
                                 .child(
@@ -9595,40 +11331,73 @@ impl ExpertInspectorView {
                                         .text_size(px(11.0))
                                         .line_height(px(14.5))
                                         .text_color(if is_active {
-                                            theme.accent
+                                            active_fg
                                         } else {
                                             theme.text_primary
                                         })
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .child(title),
                                 ),
                         )
+                        .when_some(neural_status_pill, |row, pill| row.child(pill)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .min_w_0()
                         .child(
                             div()
-                                .flex()
-                                .w_full()
+                                .text_size(px(10.0))
+                                .line_height(px(13.5))
+                                .text_color(theme.text_muted)
+                                .flex_1()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .line_height(px(13.5))
-                                        .text_color(theme.text_muted)
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(sub),
-                                ),
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(sub),
                         ),
-                );
+                )
+        };
+
+        // 1. 7 Interactive Canvas Overlay Cards (featured NeuralLocal row + 2 columns × 3 rows)
+        let mut overlay_rows = div().flex().flex_col().gap(px(6.0)).w_full().min_w_0();
+        if ForensicCanvasOverlay::ACTIVE_MODES.contains(&ForensicCanvasOverlay::NeuralLocal) {
+            overlay_rows = overlay_rows.child(
+                div()
+                    .flex()
+                    .w_full()
+                    .min_w_0()
+                    .child(render_overlay_card(ForensicCanvasOverlay::NeuralLocal, cx)),
+            );
+        }
+        let classic_modes: Vec<ForensicCanvasOverlay> = ForensicCanvasOverlay::ACTIVE_MODES
+            .iter()
+            .copied()
+            .filter(|&m| m != ForensicCanvasOverlay::NeuralLocal)
+            .collect();
+        for pair in classic_modes.chunks(2) {
+            let mut row = div().flex().gap(px(6.0)).w_full().min_w_0();
+            for &mode in pair {
+                row = row.child(render_overlay_card(mode, cx));
+            }
+            if pair.len() == 1 {
+                row = row.child(div().flex_1().min_w_0());
             }
             overlay_rows = overlay_rows.child(row);
         }
 
+        let needs_ensemble_for_neural_overlay =
+            active_overlay == ForensicCanvasOverlay::NeuralLocal && ensemble_ref.is_none();
+
         let sec_overlays = drawer_section(theme)
             .child(drawer_section_header(
-                tr(lang, "6 合 1 实时取证画布叠加", "6-in-1 Forensic Canvas Overlays"),
+                tr(lang, "7 合 1 实时取证画布叠加", "7-in-1 Forensic Canvas Overlays"),
                 active_overlay
                     .is_active()
                     .then(|| tr(lang, active_overlay.label_zh(), active_overlay.label_en()).into()),
@@ -9655,6 +11424,7 @@ impl ExpertInspectorView {
                                 .line_height(px(15.5))
                                 .text_color(theme.text_secondary)
                                 .w_full()
+                                .min_w_0()
                                 .child(tr(
                                     lang,
                                     active_overlay.guide_zh(),
@@ -9662,21 +11432,45 @@ impl ExpertInspectorView {
                                 )),
                         )
                         .child(
-                            div().flex().justify_end().w_full().child(
-                                compact_button_with_icon(
-                                    "v2-auth-ov-clear",
-                                    IconName::EyeOff,
-                                    tr(lang, "关闭画布叠加", "Disable Overlay"),
-                                    ButtonVariant::Secondary,
-                                    false,
-                                    theme,
-                                )
-                                .h(px(24.0))
-                                .px(px(8.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_forensic_overlay(cx);
-                                })),
-                            ),
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(5.0))
+                                .w_full()
+                                .when(needs_ensemble_for_neural_overlay, |row| {
+                                    row.child(
+                                        compact_button_with_icon(
+                                            "v2-auth-ov-run-ensemble",
+                                            IconName::Cpu,
+                                            tr(lang, "启动多模型联合复核", "Run Ensemble"),
+                                            ButtonVariant::Primary,
+                                            false,
+                                            theme,
+                                        )
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_multi_model_ensemble(cx);
+                                        })),
+                                    )
+                                })
+                                .child(
+                                    compact_button_with_icon(
+                                        "v2-auth-ov-clear",
+                                        IconName::EyeOff,
+                                        tr(lang, "关闭画布叠加", "Disable Overlay"),
+                                        ButtonVariant::Secondary,
+                                        false,
+                                        theme,
+                                    )
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_forensic_overlay(cx);
+                                    })),
+                                ),
                         ),
                 )
             })
@@ -10843,8 +12637,8 @@ impl ExpertInspectorView {
     }
 
     /// Sub-Tab 4: 「AI 与模型」 (`AuthenticitySubTab::AiModels`).
-    /// Preserves all AI detection evidence, prompts, Stealth/DWT-DCT watermarks, extended platform
-    /// hits, chunk hex jumps, statistical bars, and the upgraded 5-preset offline ONNX panel.
+    /// Leads with the Balanced Face-Aware Multi-Model Ensemble Engine + 7-Preset Offline ONNX
+    /// panel, followed by AI signals, extended platforms, DWT-DCT watermarks, evidence & stats.
     fn render_authenticity_ai_models_subtab(
         &self,
         snap: &RenderTabSnapshot,
@@ -10858,7 +12652,10 @@ impl ExpertInspectorView {
         let (ai_bg, ai_fg, ai_icon) = ai_verdict_palette(report.verdict, theme);
         let conf_clamped = report.confidence.clamp(0.0, 100.0);
 
-        // 1. Offline ONNX Neural Model Panel (All 5 Presets)
+        // 0. Multi-Model Ensemble Consensus & Per-Model Transparent Data Section
+        let sec_ensemble = self.render_multi_model_ensemble_section(snap, cache, lang, theme, cx);
+
+        // 1. Offline ONNX Neural Model Panel (All 7 Presets)
         let sec_onnx = self.render_onnx_model_section(
             snap,
             cache.neural_running,
@@ -11351,10 +13148,11 @@ impl ExpertInspectorView {
             .flex_col()
             .w_full()
             .min_w_0()
+            .child(sec_ensemble)
+            .child(sec_onnx)
             .child(sec_ai_signals)
             .when_some(sec_details, |el, s| el.child(s))
             .child(sec_evidence)
-            .child(sec_onnx)
             .child(sec_copy)
     }
 
@@ -11903,10 +13701,25 @@ mod tests {
             ProvenanceStageKind::Transmission,
             ProvenanceStageKind::CurrentFile,
         ];
+        let ensemble_kinds = [
+            EnsembleRecommendationKind::LocalFaceSwapOrInpaint,
+            EnsembleRecommendationKind::FullImageAiGenerated,
+            EnsembleRecommendationKind::ModelDisagreementReview,
+            EnsembleRecommendationKind::SuspiciousSynthetic,
+            EnsembleRecommendationKind::ConsistentAuthentic,
+        ];
         for theme in [ThemeColors::light(), ThemeColors::dark()] {
             for verdict in verdicts {
                 let (bg, fg, _) = ai_verdict_palette(verdict, &theme);
                 assert_ne!(bg, fg);
+            }
+            for kind in ensemble_kinds {
+                let (bg, fg, _) = ensemble_recommendation_palette(kind, &theme);
+                assert_ne!(bg, fg);
+                let zh = ensemble_recommendation_short_label(kind, Lang::Zh);
+                let en = ensemble_recommendation_short_label(kind, Lang::En);
+                assert!(!zh.is_empty() && !en.is_empty());
+                assert!(!zh.contains('!') && !zh.contains('！'));
             }
             for av in auth_verdicts {
                 let (bg, fg, _) = authenticity_verdict_palette(av, &theme);
@@ -11937,29 +13750,79 @@ mod tests {
                 assert!(!label_en.is_empty());
                 assert_ne!(bg, fg);
             }
+            let _ = ensemble_prob_color(0.92, &theme);
+            let _ = ensemble_prob_color(0.55, &theme);
+            let _ = ensemble_prob_color(0.08, &theme);
         }
 
-        for &mode in ForensicCanvasOverlay::ACTIVE_MODES {
+        assert_eq!(ForensicCanvasOverlay::ACTIVE_MODES.len(), 7);
+        assert!(ForensicCanvasOverlay::ACTIVE_MODES.contains(&ForensicCanvasOverlay::NeuralLocal));
+        for mode in [
+            ForensicCanvasOverlay::None,
+            ForensicCanvasOverlay::NeuralLocal,
+            ForensicCanvasOverlay::Ela,
+            ForensicCanvasOverlay::BlockGrid,
+            ForensicCanvasOverlay::CopyMove,
+            ForensicCanvasOverlay::PatchHeatmap,
+            ForensicCanvasOverlay::NoiseResidual,
+            ForensicCanvasOverlay::FftSpectrum,
+        ] {
             let (_, zh_t, zh_s) = forensic_overlay_card_meta(mode, Lang::Zh);
             let (_, en_t, en_s) = forensic_overlay_card_meta(mode, Lang::En);
             assert!(!zh_t.is_empty() && !zh_s.is_empty());
             assert!(!en_t.is_empty() && !en_s.is_empty());
+            assert!(!zh_t.contains('!') && !zh_t.contains('！'));
+            assert!(!zh_s.contains('!') && !zh_s.contains('！'));
         }
 
-        for preset in [
+        let all_seven_presets = [
+            AiModelPreset::Frontier2026Fp16,
+            AiModelPreset::DeepfakeV2Int8,
+            AiModelPreset::AiDeepfakeReal3Class,
+            AiModelPreset::CommunityForensicsViT,
             AiModelPreset::DistilledInt8,
             AiModelPreset::SmogyInt8,
-            AiModelPreset::DeepfakeV2Int8,
-            AiModelPreset::CommunityForensicsViT,
             AiModelPreset::Custom,
-        ] {
-            assert!(!onnx_preset_meta_subline(preset, Lang::Zh).is_empty());
-            assert!(!onnx_preset_meta_subline(preset, Lang::En).is_empty());
+        ];
+        for preset in all_seven_presets {
+            let sub_zh = onnx_preset_meta_subline(preset, Lang::Zh);
+            let sub_en = onnx_preset_meta_subline(preset, Lang::En);
+            assert!(!sub_zh.is_empty() && !sub_en.is_empty());
             let (zh_t, zh_s) = onnx_preset_chip_labels(preset, Lang::Zh);
             let (en_t, en_s) = onnx_preset_chip_labels(preset, Lang::En);
             assert!(!zh_t.is_empty() && !zh_s.is_empty());
             assert!(!en_t.is_empty() && !en_s.is_empty());
+            assert!(!zh_t.contains('!') && !zh_t.contains('！'));
+            assert!(!zh_s.contains('!') && !zh_s.contains('！'));
         }
+        assert!(onnx_preset_highlight_badge(AiModelPreset::Frontier2026Fp16, Lang::Zh).is_some());
+        assert!(onnx_preset_highlight_badge(AiModelPreset::AiDeepfakeReal3Class, Lang::Zh).is_some());
+        assert!(onnx_preset_highlight_badge(AiModelPreset::SmogyInt8, Lang::Zh).is_none());
+        assert_eq!(format_prob_pct(0.924), "92%");
+        assert_eq!(format_prob_pct(f32::NAN), "0%");
+        assert_eq!(format_delta_pct(0.87), "+87%");
+        assert_eq!(format_delta_pct(0.0), "0%");
+        assert_eq!(
+            clamp_drawer_model_name("Frontier 2026 FLUX.2 (FP16 · 42 MB)"),
+            "Frontier 2026 FLUX.2 (FP16 · 42 MB)"
+        );
+        assert_eq!(
+            clamp_drawer_model_name("Deepfake Detector v2 (INT8 · 83 MB)"),
+            "Deepfake Detector v2 (INT8 · 83 MB)"
+        );
+        assert_eq!(
+            clamp_drawer_model_name("AI / 换脸 / 实拍 三分类 (INT8 · 83 MB)"),
+            "AI / 换脸 / 实拍 三分类 (INT8 · 83 MB)"
+        );
+        assert_eq!(
+            clamp_drawer_model_name("CommunityForensics CVPR25 (FP32 · 83 MB)"),
+            "CommunityForensics CVPR25…"
+        );
+        let long_custom =
+            clamp_drawer_model_name("custom_multimodal_synthetic_detector_2026_fp16.onnx");
+        assert!(long_custom.ends_with('…'));
+        assert!(!long_custom.contains('('));
+        assert!(long_custom.chars().count() < 34);
 
         for id in [
             "magic_format",

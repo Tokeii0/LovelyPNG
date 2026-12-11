@@ -20,18 +20,22 @@ pub mod types;
 pub mod validator;
 
 pub use ai_detect::{
-    detect_ai_generic_image, detect_ai_image, format_ai_report_summary, fuse_neural_result,
-    render_ai_visual_overlay, strip_all_ai_traces, AiCanvasVisualMode, AiDetectionReport,
+    build_per_model_ensemble_entry, compute_model_effective_prob, detect_ai_generic_image,
+    detect_ai_image, format_ai_report_summary, fuse_neural_result, render_ai_visual_overlay,
+    strip_all_ai_traces, summarize_neural_ensemble, AiCanvasVisualMode, AiDetectionReport,
     AiEvidenceItem, AiEvidenceKind, AiEvidenceStrength, AiSignalScores, AiStripSummary, AiVerdict,
-    C2paInfo, ImageSourceFormat, NationalAigcInfo, NeuralModelResult, StealthWatermarkInfo,
+    C2paInfo, DetectedFaceRegion, EnsembleRecommendationKind, ImageSourceFormat, ModelSpecialty,
+    NationalAigcInfo, NeuralEnsembleReport, NeuralModelResult, NeuralTileScore,
+    PerModelEnsembleEntry, StealthWatermarkInfo, ThreeClassProbs,
 };
 pub use authenticity::{
     analyze_authenticity_generic, analyze_authenticity_png, export_authenticity_report_html,
-    export_authenticity_report_json, fuse_authenticity_neural, parse_timestamp_to_epoch_secs,
-    refresh_authenticity_ela, AuthenticityReport, AuthenticityVerdict, ContradictionFinding,
-    ContradictionSeverity, EvidenceTier, FileContextHint, PillarStatus, PillarSummary,
-    ProvenanceNode, ProvenanceStageKind, TimelineAnomaly, TimelineEvent, ToolCategory,
-    ToolFingerprint, TransmissionPathReport, TransmissionPlatformHint,
+    export_authenticity_report_json, fuse_authenticity_ensemble, fuse_authenticity_neural,
+    parse_timestamp_to_epoch_secs, refresh_authenticity_ela, AuthenticityReport,
+    AuthenticityVerdict, ContradictionFinding, ContradictionSeverity, EvidenceTier,
+    FileContextHint, PillarStatus, PillarSummary, ProvenanceNode, ProvenanceStageKind,
+    TimelineAnomaly, TimelineEvent, ToolCategory, ToolFingerprint, TransmissionPathReport,
+    TransmissionPlatformHint,
 };
 pub use authenticity_c2pa::{
     analyze_c2pa_bytes, analyze_c2pa_full, decode_cbor, decode_cbor_prefix,
@@ -53,9 +57,9 @@ pub use authenticity_container::{
 };
 pub use authenticity_tamper::{
     analyze_ela, analyze_jpeg_block_grid, compare_exif_thumbnail, detect_copy_move,
-    render_block_grid_overlay, render_copy_move_overlay, render_ela_overlay, BlockGridReport,
-    CopyMoveMatch, CopyMoveReport, ElaReport, ExifThumbnailReport, TamperRegion,
-    DEFAULT_ELA_QUALITY, DEFAULT_ELA_SCALE,
+    render_block_grid_overlay, render_copy_move_overlay, render_ela_overlay,
+    render_neural_local_overlay, BlockGridReport, CopyMoveMatch, CopyMoveReport, ElaReport,
+    ExifThumbnailReport, TamperRegion, DEFAULT_ELA_QUALITY, DEFAULT_ELA_SCALE,
 };
 pub use carving::*;
 pub use decoder::{

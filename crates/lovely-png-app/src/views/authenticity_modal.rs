@@ -3,16 +3,17 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     Context, Div, Entity, FontWeight, Hsla, MouseButton, Render, RenderImage, ScrollHandle,
-    SharedString, Window, div, point, px,
+    SharedString, Window, div, point, px, relative,
 };
 use lovely_png_core::{
     AuthenticityReport, AuthenticityVerdict, BlockGridReport, C2paActionItem, C2paCertificateInfo,
     C2paFullReport, C2paHashStatus, C2paIngredientItem, CodecFingerprintReport,
-    ContradictionFinding, ContradictionSeverity, CopyMoveReport, DeepExifInfo, ElaReport,
-    EvidenceTier, ExifThumbnailReport, GpsCoordinates, Iptc8bimInfo, JpegCodecFingerprint,
-    JpegQuantTable, PillarStatus, PillarSummary, PngCodecFingerprint, ProvenanceNode,
-    ProvenanceStageKind, RgbaImageBuffer, StructuredXmpInfo, TimelineAnomaly, TimelineEvent,
-    ToolCategory, ToolFingerprint, TransmissionPathReport, decode_document,
+    ContradictionFinding, ContradictionSeverity, CopyMoveReport, DeepExifInfo, DetectedFaceRegion,
+    ElaReport, EnsembleRecommendationKind, EvidenceTier, ExifThumbnailReport, GpsCoordinates,
+    Iptc8bimInfo, JpegCodecFingerprint, JpegQuantTable, ModelSpecialty, NeuralEnsembleReport,
+    PerModelEnsembleEntry, PillarStatus, PillarSummary, PngCodecFingerprint, ProvenanceNode,
+    ProvenanceStageKind, RgbaImageBuffer, StructuredXmpInfo, ThreeClassProbs, TimelineAnomaly,
+    TimelineEvent, ToolCategory, ToolFingerprint, TransmissionPathReport, decode_document,
 };
 
 use crate::components::thumbnail::{
@@ -23,7 +24,9 @@ use crate::components::{
     segmented_pill_container, segmented_pill_item, status_dot,
 };
 use crate::i18n::{Lang, format_bytes, tr};
-use crate::state::{AppStore, AuthenticityModalTab, ForensicCanvasOverlay, PendingAppAction};
+use crate::state::{
+    AiModelDownloadState, AppStore, AuthenticityModalTab, ForensicCanvasOverlay, PendingAppAction,
+};
 use crate::theme::{
     RADIUS_CARD, RADIUS_PILL, RADIUS_SUBCARD, ThemeColors, hexa_hsla, mono_font, ui_font_medium,
     ui_font_semibold,
@@ -149,6 +152,220 @@ fn score_palette(score: f32, theme: &ThemeColors) -> (Hsla, Hsla) {
     } else {
         (theme.success_soft, theme.success)
     }
+}
+
+pub(crate) fn ensemble_recommendation_palette(
+    kind: EnsembleRecommendationKind,
+    theme: &ThemeColors,
+) -> (Hsla, Hsla, IconName) {
+    match kind {
+        EnsembleRecommendationKind::LocalFaceSwapOrInpaint => {
+            (theme.danger_soft, theme.danger, IconName::AlertTriangle)
+        }
+        EnsembleRecommendationKind::FullImageAiGenerated => {
+            (theme.indigo_soft, theme.indigo, IconName::Sparkles)
+        }
+        EnsembleRecommendationKind::ModelDisagreementReview => {
+            (theme.warning_soft, theme.warning, IconName::AlertTriangle)
+        }
+        EnsembleRecommendationKind::SuspiciousSynthetic => {
+            (theme.warning_soft, theme.warning, IconName::Info)
+        }
+        EnsembleRecommendationKind::ConsistentAuthentic => {
+            (theme.success_soft, theme.success, IconName::CheckCircle)
+        }
+    }
+}
+
+pub(crate) fn ensemble_recommendation_short_tag(
+    kind: EnsembleRecommendationKind,
+    lang: Lang,
+) -> &'static str {
+    match kind {
+        EnsembleRecommendationKind::LocalFaceSwapOrInpaint => {
+            tr(lang, "局部换脸 / 重绘", "Local Swap / Inpaint")
+        }
+        EnsembleRecommendationKind::FullImageAiGenerated => {
+            tr(lang, "全图 AI 生成", "Full-Image AI")
+        }
+        EnsembleRecommendationKind::ModelDisagreementReview => {
+            tr(lang, "模型分歧复核", "Disagreement Review")
+        }
+        EnsembleRecommendationKind::SuspiciousSynthetic => {
+            tr(lang, "中度疑似合成", "Suspicious Synthetic")
+        }
+        EnsembleRecommendationKind::ConsistentAuthentic => {
+            tr(lang, "一致偏向实拍", "Consistent Authentic")
+        }
+    }
+}
+
+/// Risk palette for normalized probabilities (`0.0..=1.0`):
+/// teal `< 40%`, amber `40%..65%`, coral red `>= 65%`.
+pub(crate) fn prob_risk_palette(prob: f32, theme: &ThemeColors) -> (Hsla, Hsla) {
+    let p = if prob.is_finite() {
+        prob.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if p >= 0.65 {
+        (theme.danger_soft, theme.danger)
+    } else if p >= 0.40 {
+        (theme.warning_soft, theme.warning)
+    } else {
+        (theme.teal_soft, theme.teal)
+    }
+}
+
+/// Risk palette for local-vs-background contrast delta (`0.0..=1.0`):
+/// amber `25%..40%`, coral red `>= 40%`, neutral slate `< 25%`.
+pub(crate) fn delta_risk_palette(delta: f32, theme: &ThemeColors) -> (Hsla, Hsla) {
+    let d = if delta.is_finite() {
+        delta.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if d >= 0.40 {
+        (theme.danger_soft, theme.danger)
+    } else if d >= 0.25 {
+        (theme.warning_soft, theme.warning)
+    } else {
+        (theme.slate_badge_bg, theme.text_secondary)
+    }
+}
+
+fn specialty_pill_palette(specialty: ModelSpecialty, theme: &ThemeColors) -> (Hsla, Hsla) {
+    match specialty {
+        ModelSpecialty::FrontierModernAi => (theme.indigo_soft, theme.indigo),
+        ModelSpecialty::FaceDeepfake => (theme.teal_soft, theme.teal),
+        ModelSpecialty::ThreeClassSynthetic => (theme.accent_soft, theme.accent),
+        ModelSpecialty::CrossGeneratorForensics => (theme.info_soft, theme.info),
+        ModelSpecialty::GeneralLightweight
+        | ModelSpecialty::LegacyDiffusion
+        | ModelSpecialty::Custom => (theme.slate_badge_bg, theme.slate_badge_fg),
+    }
+}
+
+pub(crate) fn format_prob_pct(prob: f32) -> String {
+    let pct = if prob.is_finite() {
+        (prob * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    format!("{pct:.0}%")
+}
+
+pub(crate) fn format_signed_delta_pct(delta: f32) -> String {
+    let pct = if delta.is_finite() {
+        (delta * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    if pct >= 0.5 {
+        format!("+{pct:.0}%")
+    } else {
+        "0%".to_string()
+    }
+}
+
+pub(crate) fn format_three_class_inline(tc: ThreeClassProbs, lang: Lang) -> String {
+    let ai = if tc.artificial.is_finite() {
+        (tc.artificial * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let df = if tc.deepfake.is_finite() {
+        (tc.deepfake * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let real = if tc.real.is_finite() {
+        (tc.real * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    match lang {
+        Lang::Zh => format!("纯AI {ai:.0}% / 换脸 {df:.0}% / 实拍 {real:.0}%"),
+        Lang::En => format!("AI {ai:.0}% / Swap {df:.0}% / Real {real:.0}%"),
+    }
+}
+
+pub(crate) fn compute_face_peak_prob(ens: &NeuralEnsembleReport) -> Option<f32> {
+    let has_non_legacy = ens
+        .model_entries
+        .iter()
+        .any(|e| e.specialty != ModelSpecialty::LegacyDiffusion);
+    let entry_max = ens
+        .model_entries
+        .iter()
+        .filter(|e| !has_non_legacy || e.specialty != ModelSpecialty::LegacyDiffusion)
+        .filter_map(|e| e.face_max_prob)
+        .filter(|p| p.is_finite())
+        .reduce(f32::max);
+    let box_max = ens
+        .detected_faces
+        .iter()
+        .map(|f| f.best_fake_prob)
+        .filter(|p| p.is_finite())
+        .reduce(f32::max);
+    let consensus = ens.face_consensus_prob.filter(|p| p.is_finite());
+
+    match (entry_max, box_max, consensus) {
+        (None, None, None) => None,
+        (None, None, Some(c)) => Some(c.clamp(0.0, 1.0)),
+        (a, b, _) => Some(a.unwrap_or(0.0).max(b.unwrap_or(0.0)).clamp(0.0, 1.0)),
+    }
+}
+
+pub(crate) fn format_face_chip_label(
+    index_1based: usize,
+    face: &DetectedFaceRegion,
+    lang: Lang,
+) -> String {
+    let pct = format_prob_pct(face.best_fake_prob);
+    let model = truncate_display_label(&face.top_model_name, 24);
+    match lang {
+        Lang::Zh => {
+            if model.is_empty() {
+                format!(
+                    "人脸 #{index_1based} ({},{} {}×{}) · 最高疑似 {pct}",
+                    face.x, face.y, face.width, face.height
+                )
+            } else {
+                format!(
+                    "人脸 #{index_1based} ({},{} {}×{}) · 最高疑似 {pct} · {model}",
+                    face.x, face.y, face.width, face.height
+                )
+            }
+        }
+        Lang::En => {
+            if model.is_empty() {
+                format!(
+                    "Face #{index_1based} ({},{} {}×{}) · Peak {pct}",
+                    face.x, face.y, face.width, face.height
+                )
+            } else {
+                format!(
+                    "Face #{index_1based} ({},{} {}×{}) · Peak {pct} · {model}",
+                    face.x, face.y, face.width, face.height
+                )
+            }
+        }
+    }
+}
+
+pub(crate) fn sanitize_ui_copy(raw: &str) -> String {
+    raw.trim()
+        .replace('！', "。")
+        .replace('!', ".")
+}
+
+#[derive(Debug, Clone)]
+struct EnsembleModalStatus {
+    running: bool,
+    progress_text: Option<String>,
+    error_text: Option<String>,
+    download_state: AiModelDownloadState,
 }
 
 fn short_pillar_title(pillar: &PillarSummary, lang: Lang) -> &str {
@@ -1776,12 +1993,13 @@ impl AuthenticityModalView {
     }
 
     // -----------------------------------------------------------------------
-    // Tab 2: Cross-Check Contradictions, EXIF Thumbnail Diff, Tamper & Tools
+    // Tab 2: Multi-Model Ensemble, Cross-Check Contradictions, EXIF & Tamper
     // -----------------------------------------------------------------------
 
     fn render_tab_contradictions_and_tamper(
         &self,
         report: &AuthenticityReport,
+        ensemble_status: &EnsembleModalStatus,
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
@@ -1791,6 +2009,13 @@ impl AuthenticityModalView {
             .flex_col()
             .gap(px(12.0))
             .w_full()
+            .child(self.render_neural_ensemble_section(
+                report.neural_ensemble.as_ref(),
+                ensemble_status,
+                lang,
+                theme,
+                cx,
+            ))
             .child(Self::render_contradictions_section(
                 &report.contradictions,
                 lang,
@@ -1820,6 +2045,1317 @@ impl AuthenticityModalView {
             lang,
             theme,
         ))
+    }
+
+    fn render_ensemble_live_status_banners(
+        status: &EnsembleModalStatus,
+        lang: Lang,
+        theme: &ThemeColors,
+    ) -> Option<Div> {
+        let mut banners = div().flex().flex_col().gap(px(6.0)).w_full();
+        let mut has_any = false;
+
+        if status.running {
+            has_any = true;
+            let text = status
+                .progress_text
+                .as_deref()
+                .map(sanitize_ui_copy)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    tr(
+                        lang,
+                        "正在执行多模型神经联合复核与人脸特写对比…",
+                        "Running multi-model neural ensemble and face-crop comparison…",
+                    )
+                    .to_string()
+                });
+            banners = banners.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.5))
+                    .rounded(px(8.0))
+                    .bg(theme.accent_soft)
+                    .border_1()
+                    .border_color(theme.accent_border)
+                    .child(icon(IconName::RefreshCw, 13.5, theme.accent))
+                    .child(
+                        div()
+                            .font(ui_font_medium())
+                            .text_size(px(11.0))
+                            .line_height(px(15.5))
+                            .text_color(theme.accent)
+                            .flex_1()
+                            .min_w_0()
+                            .child(text),
+                    ),
+            );
+        }
+
+        if let AiModelDownloadState::Downloading {
+            downloaded_bytes,
+            total_bytes,
+            ..
+        } = &status.download_state
+        {
+            has_any = true;
+            let stage_label = status
+                .download_state
+                .display_stage_label(lang)
+                .map(sanitize_ui_copy)
+                .unwrap_or_else(|| {
+                    tr(lang, "正在下载推荐模型组合…", "Downloading recommended bundle…")
+                        .to_string()
+                });
+            let dl_usize = usize::try_from(*downloaded_bytes).unwrap_or(usize::MAX);
+            let (progress_meta, ratio_opt) = match total_bytes.filter(|&t| t > 0) {
+                Some(total) => {
+                    let ratio = (*downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0);
+                    let total_usize = usize::try_from(total).unwrap_or(usize::MAX);
+                    (
+                        format!(
+                            "{} / {} ({:.0}%)",
+                            format_bytes(dl_usize),
+                            format_bytes(total_usize),
+                            ratio * 100.0
+                        ),
+                        Some(ratio),
+                    )
+                }
+                None => (format_bytes(dl_usize), None),
+            };
+
+            let mut dl_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.5))
+                .rounded(px(8.0))
+                .bg(theme.info_soft)
+                .border_1()
+                .border_color(theme.info.opacity(0.35))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .w_full()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .flex_1()
+                                .min_w_0()
+                                .child(icon(IconName::Download, 13.5, theme.info))
+                                .child(
+                                    div()
+                                        .font(ui_font_medium())
+                                        .text_size(px(11.0))
+                                        .text_color(theme.info)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(stage_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(10.5))
+                                .text_color(theme.text_secondary)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(progress_meta),
+                        ),
+                );
+
+            if let Some(ratio) = ratio_opt {
+                dl_box = dl_box.child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(theme.track_bg)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(ratio))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(theme.info),
+                        ),
+                );
+            }
+            banners = banners.child(dl_box);
+        }
+
+        let err_msg = status
+            .error_text
+            .as_deref()
+            .or(match &status.download_state {
+                AiModelDownloadState::Error(msg) => Some(msg.as_str()),
+                _ => None,
+            })
+            .map(sanitize_ui_copy)
+            .filter(|s| !s.is_empty());
+
+        if let Some(err) = err_msg {
+            has_any = true;
+            banners = banners.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(7.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.5))
+                    .rounded(px(8.0))
+                    .bg(theme.danger_soft)
+                    .border_1()
+                    .border_color(theme.danger.opacity(0.36))
+                    .child(icon(IconName::AlertTriangle, 13.5, theme.danger))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .line_height(px(15.5))
+                            .text_color(theme.danger)
+                            .flex_1()
+                            .min_w_0()
+                            .child(err),
+                    ),
+            );
+        }
+
+        has_any.then_some(banners)
+    }
+
+    fn render_neural_ensemble_section(
+        &self,
+        ensemble: Option<&NeuralEnsembleReport>,
+        status: &EnsembleModalStatus,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(ens) = ensemble else {
+            return self.render_neural_ensemble_empty_cta(status, lang, theme, cx);
+        };
+
+        let (rec_bg, rec_fg, rec_icon) = ensemble_recommendation_palette(ens.recommendation, theme);
+        let scan_mode_pill = if ens.face_detector_used {
+            pill_badge(
+                tr(lang, "YuNet 人脸定位", "YuNet Face Locate"),
+                theme.teal_soft,
+                theme.teal,
+            )
+        } else {
+            pill_badge(
+                tr(lang, "局部网格扫描", "Local Grid Scan"),
+                theme.info_soft,
+                theme.info,
+            )
+        }
+        .text_size(px(10.0))
+        .px(px(7.5))
+        .py(px(2.0));
+
+        let latency_pill = pill_badge(
+            match lang {
+                Lang::Zh => format!("{} 模型 · {} ms", ens.model_entries.len(), ens.total_inference_ms),
+                Lang::En => format!("{} models · {} ms", ens.model_entries.len(), ens.total_inference_ms),
+            },
+            theme.slate_badge_bg,
+            theme.slate_badge_fg,
+        )
+        .font(mono_font())
+        .text_size(px(10.0))
+        .px(px(7.5))
+        .py(px(2.0));
+
+        let header_right = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0()
+            .child(scan_mode_pill)
+            .child(latency_pill)
+            .child(evidence_tier_badge(
+                EvidenceTier::ProbabilityInference,
+                lang,
+                theme,
+            ));
+
+        let mut card = section_card(theme).child(section_heading(
+            IconName::Sparkles,
+            rec_fg,
+            tr(
+                lang,
+                "多模型神经联合交叉取证与人脸特写对照",
+                "Multi-Model Neural Ensemble & Face Comparison",
+            ),
+            Some(header_right),
+            theme,
+        ));
+
+        if let Some(live_banners) = Self::render_ensemble_live_status_banners(status, lang, theme) {
+            card = card.child(live_banners);
+        }
+
+        // 1. Recommended Consensus Answer Header Card
+        let conf_pct = if ens.recommended_confidence.is_finite() {
+            ens.recommended_confidence.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let conf_badge = pill_badge(
+            match lang {
+                Lang::Zh => format!("推荐置信度 {conf_pct:.0}%"),
+                Lang::En => format!("Confidence {conf_pct:.0}%"),
+            },
+            rec_bg,
+            rec_fg,
+        )
+        .font(mono_font())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(11.0))
+        .px(px(9.0))
+        .py(px(3.0));
+
+        let rec_tag_badge = div()
+            .flex()
+            .items_center()
+            .gap(px(4.5))
+            .px(px(8.5))
+            .py(px(2.5))
+            .rounded(px(RADIUS_PILL))
+            .bg(rec_bg)
+            .border_1()
+            .border_color(rec_fg.opacity(0.32))
+            .text_color(rec_fg)
+            .font(ui_font_semibold())
+            .text_size(px(10.5))
+            .line_height(px(14.5))
+            .whitespace_nowrap()
+            .flex_shrink_0()
+            .child(icon(rec_icon, 12.0, rec_fg))
+            .child(ensemble_recommendation_short_tag(ens.recommendation, lang));
+
+        let kpi_pill = |label: &str, value: String, value_color: Hsla, sub_note: String| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .flex_1()
+                .min_w_0()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme.subcard_bg)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .line_height(px(14.0))
+                        .text_color(theme.text_muted)
+                        .whitespace_nowrap()
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .w_full()
+                        .child(
+                            div()
+                                .font(mono_font())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(14.0))
+                                .line_height(px(18.0))
+                                .text_color(value_color)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(value),
+                        )
+                        .when(!sub_note.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .font(mono_font())
+                                    .text_size(px(9.5))
+                                    .line_height(px(13.0))
+                                    .text_color(theme.text_muted)
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(sub_note),
+                            )
+                        }),
+                )
+        };
+
+        let (_, global_fg) = prob_risk_palette(ens.global_consensus_prob, theme);
+        let global_sub = match lang {
+            Lang::Zh => format!("背景 {}", format_prob_pct(ens.background_consensus_prob)),
+            Lang::En => format!("Bg {}", format_prob_pct(ens.background_consensus_prob)),
+        };
+
+        let face_peak = compute_face_peak_prob(ens);
+        let (face_val, face_fg, face_sub) = match face_peak {
+            Some(fp) => {
+                let (_, fg) = prob_risk_palette(fp, theme);
+                let sub = if !ens.detected_faces.is_empty() {
+                    match lang {
+                        Lang::Zh => format!("{} 处人脸", ens.detected_faces.len()),
+                        Lang::En => format!("{} face(s)", ens.detected_faces.len()),
+                    }
+                } else if let Some(fc) = ens.face_consensus_prob {
+                    match lang {
+                        Lang::Zh => format!("共识 {}", format_prob_pct(fc)),
+                        Lang::En => format!("Mean {}", format_prob_pct(fc)),
+                    }
+                } else {
+                    String::new()
+                };
+                (format_prob_pct(fp), fg, sub)
+            }
+            None => (
+                tr(lang, "未检出", "None").to_string(),
+                theme.text_muted,
+                tr(lang, "已用局部网格", "Grid scan").to_string(),
+            ),
+        };
+
+        let (_, local_fg) = prob_risk_palette(ens.local_peak_prob, theme);
+        let local_sub = if !ens.local_tiles.is_empty() {
+            match lang {
+                Lang::Zh => format!("{} 局部块", ens.local_tiles.len()),
+                Lang::En => format!("{} tiles", ens.local_tiles.len()),
+            }
+        } else {
+            String::new()
+        };
+
+        let (_, delta_fg) = delta_risk_palette(ens.local_vs_bg_delta, theme);
+        let delta_sub = if ens.max_model_spread >= 0.25 && ens.model_entries.len() >= 2 {
+            match lang {
+                Lang::Zh => format!("模型跨度 {}", format_prob_pct(ens.max_model_spread)),
+                Lang::En => format!("Spread {}", format_prob_pct(ens.max_model_spread)),
+            }
+        } else {
+            tr(lang, "局部-背景反差", "Peak vs Bg").to_string()
+        };
+
+        let kpi_row = div()
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .w_full()
+            .child(kpi_pill(
+                tr(lang, "整图共识", "Global Consensus"),
+                format_prob_pct(ens.global_consensus_prob),
+                global_fg,
+                global_sub,
+            ))
+            .child(kpi_pill(
+                tr(lang, "人脸特写峰值", "Face Crop Peak"),
+                face_val,
+                face_fg,
+                face_sub,
+            ))
+            .child(kpi_pill(
+                tr(lang, "局部块最高分", "Local Tile Peak"),
+                format_prob_pct(ens.local_peak_prob),
+                local_fg,
+                local_sub,
+            ))
+            .child(kpi_pill(
+                tr(lang, "局部-背景落差", "Local-Bg Delta"),
+                format_signed_delta_pct(ens.local_vs_bg_delta),
+                delta_fg,
+                delta_sub,
+            ));
+
+        let disagreement_note = match lang {
+            Lang::Zh => ens.disagreement_note_zh.as_deref(),
+            Lang::En => ens.disagreement_note_en.as_deref(),
+        }
+        .map(sanitize_ui_copy)
+        .filter(|s| !s.is_empty());
+
+        let is_running = status.running;
+        let is_downloading = status.download_state.is_downloading();
+        let show_bundle_upgrade =
+            !crate::onnx_ai::is_recommended_ensemble_ready() && !is_downloading;
+
+        let mut actions_row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.0))
+            .w_full()
+            .child(
+                compact_button_with_icon(
+                    "auth-modal-show-neural-local",
+                    IconName::Eye,
+                    tr(
+                        lang,
+                        "在主画布显示神经人脸/局部热图",
+                        "Show Neural Face/Local Heatmap",
+                    ),
+                    ButtonVariant::Primary,
+                    false,
+                    theme,
+                )
+                .h(px(29.0))
+                .px(px(11.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.activate_overlay_and_close(ForensicCanvasOverlay::NeuralLocal, cx);
+                })),
+            )
+            .child(
+                compact_button_with_icon(
+                    "auth-modal-rerun-ensemble",
+                    IconName::RefreshCw,
+                    if is_running {
+                        tr(lang, "正在多模型复核…", "Running Ensemble…")
+                    } else {
+                        tr(lang, "重新运行多模型联合复核", "Re-run Multi-Model Ensemble")
+                    },
+                    ButtonVariant::SoftAccent,
+                    is_running,
+                    theme,
+                )
+                .h(px(29.0))
+                .px(px(11.0))
+                .when(!is_running, |btn| {
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.request_app_action(PendingAppAction::RunMultiModelEnsemble, cx);
+                    }))
+                }),
+            );
+
+        if show_bundle_upgrade {
+            actions_row = actions_row.child(
+                compact_button_with_icon(
+                    "auth-modal-upgrade-ensemble-bundle",
+                    IconName::Download,
+                    tr(
+                        lang,
+                        "下载推荐组合 (FLUX.2 + Deepfake v2 + YuNet)",
+                        "Download Bundle (FLUX.2 + Deepfake v2 + YuNet)",
+                    ),
+                    ButtonVariant::Secondary,
+                    false,
+                    theme,
+                )
+                .h(px(29.0))
+                .px(px(10.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.request_app_action(
+                        PendingAppAction::DownloadRecommendedEnsembleBundle,
+                        cx,
+                    );
+                })),
+            );
+        }
+
+        let mut consensus_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(theme.card_bg)
+            .border_1()
+            .border_color(rec_fg.opacity(0.36))
+            .border_l_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(rec_tag_badge)
+                            .child(
+                                div()
+                                    .font(ui_font_semibold())
+                                    .text_size(px(12.5))
+                                    .line_height(px(18.0))
+                                    .text_color(theme.text_primary)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(sanitize_ui_copy(tr(
+                                        lang,
+                                        &ens.title_zh,
+                                        &ens.title_en,
+                                    ))),
+                            ),
+                    )
+                    .child(conf_badge),
+            )
+            .child(kpi_row)
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.0))
+                    .text_color(theme.text_primary)
+                    .w_full()
+                    .child(sanitize_ui_copy(tr(lang, &ens.reason_zh, &ens.reason_en))),
+            );
+
+        if let Some(note) = disagreement_note {
+            consensus_card = consensus_card.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(7.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.5))
+                    .rounded(px(8.0))
+                    .bg(theme.warning_soft.opacity(if theme.is_dark { 0.55 } else { 0.85 }))
+                    .border_1()
+                    .border_color(theme.warning.opacity(0.38))
+                    .child(
+                        div()
+                            .pt(px(1.5))
+                            .child(icon(IconName::AlertTriangle, 13.5, theme.warning)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .line_height(px(16.0))
+                            .text_color(theme.text_primary)
+                            .flex_1()
+                            .min_w_0()
+                            .child(note),
+                    ),
+            );
+        }
+
+        consensus_card = consensus_card.child(actions_row);
+        card = card.child(consensus_card);
+
+        // 2. Wide Structured Multi-Model Data Table
+        card = card.child(Self::render_ensemble_models_table(
+            &ens.model_entries,
+            lang,
+            theme,
+        ));
+
+        // 3. Detected Faces Strip (when non-empty)
+        if !ens.detected_faces.is_empty() {
+            card = card.child(Self::render_detected_faces_strip(
+                &ens.detected_faces,
+                lang,
+                theme,
+            ));
+        }
+
+        card
+    }
+
+    fn render_ensemble_models_table(
+        entries: &[PerModelEnsembleEntry],
+        lang: Lang,
+        theme: &ThemeColors,
+    ) -> Div {
+        let header_cell = |label: &str, width_px: Option<f32>| {
+            let base = div()
+                .font(ui_font_semibold())
+                .text_size(px(10.5))
+                .line_height(px(14.5))
+                .text_color(theme.text_secondary)
+                .whitespace_nowrap();
+            match width_px {
+                Some(w) => base.w(px(w)).flex_shrink_0().child(label.to_string()),
+                None => base.flex_1().min_w_0().child(label.to_string()),
+            }
+        };
+
+        let mut table = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded(px(9.0))
+            .bg(theme.card_bg)
+            .border_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .bg(theme.slate_badge_bg)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(header_cell(
+                        tr(lang, "模型与专长", "Model & Specialty"),
+                        Some(204.0),
+                    ))
+                    .child(header_cell(tr(lang, "整图分", "Global"), Some(54.0)))
+                    .child(header_cell(tr(lang, "人脸特写", "Face"), Some(58.0)))
+                    .child(header_cell(tr(lang, "局部峰值", "Local"), Some(58.0)))
+                    .child(header_cell(tr(lang, "背景中位", "Bg Med"), Some(58.0)))
+                    .child(header_cell(tr(lang, "局部落差", "Delta"), Some(64.0)))
+                    .child(header_cell(
+                        tr(lang, "单项裁决与三分类", "Verdict & 3-Class"),
+                        None,
+                    )),
+            );
+
+        if entries.is_empty() {
+            return table.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(12.0))
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(tr(
+                        lang,
+                        "当前联合报告不包含单模型推理明细。",
+                        "No per-model inference entries recorded in this ensemble report.",
+                    )),
+            );
+        }
+
+        for (idx, entry) in entries.iter().enumerate() {
+            let high_risk_row = entry.effective_prob >= 0.65
+                || (entry.local_vs_bg_delta >= 0.25
+                    && entry.face_max_prob.is_some_and(|p| p >= 0.65));
+            let med_risk_row = !high_risk_row && entry.effective_prob >= 0.40;
+
+            let row_bg = if high_risk_row {
+                theme.danger_soft.opacity(if theme.is_dark { 0.35 } else { 0.48 })
+            } else if med_risk_row {
+                theme.warning_soft.opacity(if theme.is_dark { 0.28 } else { 0.42 })
+            } else if idx % 2 == 1 {
+                theme.subcard_bg.opacity(0.65)
+            } else {
+                theme.card_bg
+            };
+
+            let (sp_bg, sp_fg) = specialty_pill_palette(entry.specialty, theme);
+            let mut model_meta = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(5.0))
+                .w_full()
+                .child(
+                    pill_badge(
+                        tr(lang, &entry.specialty_zh, &entry.specialty_en).to_string(),
+                        sp_bg,
+                        sp_fg,
+                    )
+                    .text_size(px(9.5))
+                    .px(px(6.0))
+                    .py(px(1.0)),
+                )
+                .child(
+                    div()
+                        .font(mono_font())
+                        .text_size(px(9.5))
+                        .text_color(theme.text_muted)
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .child(format!("{} ms", entry.inference_ms)),
+                );
+            if entry.tta_views > 1 {
+                model_meta = model_meta.child(
+                    div()
+                        .font(mono_font())
+                        .text_size(px(9.5))
+                        .text_color(theme.text_muted)
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .child(format!("{}v", entry.tta_views)),
+                );
+            }
+
+            let model_col = div()
+                .w(px(204.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .font(ui_font_semibold())
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(theme.text_primary)
+                        .child(entry.model_name.clone()),
+                )
+                .child(model_meta);
+
+            let global_color = if entry.global_ai_prob >= 0.40 {
+                prob_risk_palette(entry.global_ai_prob, theme).1
+            } else {
+                theme.text_primary
+            };
+            let global_cell = div()
+                .w(px(54.0))
+                .flex_shrink_0()
+                .font(mono_font())
+                .font_weight(if entry.global_ai_prob >= 0.65 {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(global_color)
+                .whitespace_nowrap()
+                .child(format_prob_pct(entry.global_ai_prob));
+
+            let face_cell = match entry.face_max_prob {
+                Some(fp) => {
+                    let (f_bg, f_fg) = prob_risk_palette(fp, theme);
+                    div().w(px(58.0)).flex_shrink_0().flex().child(
+                        pill_badge(format_prob_pct(fp), f_bg, f_fg)
+                            .font(mono_font())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(10.5))
+                            .px(px(6.5))
+                            .py(px(1.5)),
+                    )
+                }
+                None => div()
+                    .w(px(58.0))
+                    .flex_shrink_0()
+                    .font(mono_font())
+                    .text_size(px(11.0))
+                    .line_height(px(16.0))
+                    .text_color(theme.text_muted)
+                    .whitespace_nowrap()
+                    .child("-"),
+            };
+
+            let local_color = if entry.local_max_prob >= 0.40 {
+                prob_risk_palette(entry.local_max_prob, theme).1
+            } else {
+                theme.text_primary
+            };
+            let local_cell = div()
+                .w(px(58.0))
+                .flex_shrink_0()
+                .font(mono_font())
+                .font_weight(if entry.local_max_prob >= 0.65 {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(local_color)
+                .whitespace_nowrap()
+                .child(format_prob_pct(entry.local_max_prob));
+
+            let bg_color = if entry.background_median_prob >= 0.65 {
+                theme.danger
+            } else if entry.background_median_prob >= 0.40 {
+                theme.warning
+            } else {
+                theme.text_secondary
+            };
+            let bg_cell = div()
+                .w(px(58.0))
+                .flex_shrink_0()
+                .font(mono_font())
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .text_color(bg_color)
+                .whitespace_nowrap()
+                .child(format_prob_pct(entry.background_median_prob));
+
+            let delta_cell = if entry.local_vs_bg_delta >= 0.25 {
+                let (d_bg, d_fg) = delta_risk_palette(entry.local_vs_bg_delta, theme);
+                div().w(px(64.0)).flex_shrink_0().flex().child(
+                    pill_badge(format_signed_delta_pct(entry.local_vs_bg_delta), d_bg, d_fg)
+                        .font(mono_font())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(10.5))
+                        .px(px(6.5))
+                        .py(px(1.5)),
+                )
+            } else {
+                div()
+                    .w(px(64.0))
+                    .flex_shrink_0()
+                    .font(mono_font())
+                    .text_size(px(11.0))
+                    .line_height(px(16.0))
+                    .text_color(theme.text_muted)
+                    .whitespace_nowrap()
+                    .child(format_signed_delta_pct(entry.local_vs_bg_delta))
+            };
+
+            let mut verdict_col = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(15.5))
+                        .text_color(theme.text_primary)
+                        .child(sanitize_ui_copy(tr(
+                            lang,
+                            &entry.verdict_zh,
+                            &entry.verdict_en,
+                        ))),
+                );
+
+            if let Some(tcf) = entry.three_class_face {
+                verdict_col = verdict_col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(5.0))
+                        .w_full()
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(px(6.0))
+                        .bg(theme.indigo_soft.opacity(if theme.is_dark { 0.55 } else { 0.85 }))
+                        .border_1()
+                        .border_color(theme.indigo.opacity(0.28))
+                        .child(
+                            div()
+                                .font(ui_font_semibold())
+                                .text_size(px(9.5))
+                                .text_color(theme.indigo)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(tr(lang, "人脸三分类", "Face 3-Class")),
+                        )
+                        .child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(10.0))
+                                .text_color(theme.text_primary)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(format_three_class_inline(tcf, lang)),
+                        ),
+                );
+            }
+
+            if let Some(tcg) = entry.three_class {
+                verdict_col = verdict_col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(5.0))
+                        .w_full()
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(px(6.0))
+                        .bg(theme.subcard_bg)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .font(ui_font_medium())
+                                .text_size(px(9.5))
+                                .text_color(theme.text_secondary)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(tr(lang, "整图三分类", "Global 3-Class")),
+                        )
+                        .child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(10.0))
+                                .text_color(theme.text_secondary)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(format_three_class_inline(tcg, lang)),
+                        ),
+                );
+            }
+
+            let mut row = div()
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .bg(row_bg);
+
+            if idx + 1 < entries.len() {
+                row = row.border_b_1().border_color(theme.border_subtle);
+            }
+            if high_risk_row {
+                row = row.border_l_2().border_color(theme.danger);
+            } else if med_risk_row {
+                row = row.border_l_2().border_color(theme.warning);
+            }
+
+            row = row
+                .child(model_col)
+                .child(global_cell)
+                .child(face_cell)
+                .child(local_cell)
+                .child(bg_cell)
+                .child(delta_cell)
+                .child(verdict_col);
+
+            table = table.child(row);
+        }
+
+        table
+    }
+
+    fn render_detected_faces_strip(
+        faces: &[DetectedFaceRegion],
+        lang: Lang,
+        theme: &ThemeColors,
+    ) -> Div {
+        let legend = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .child(status_dot(theme.teal))
+                    .child(
+                        div()
+                            .font(mono_font())
+                            .text_size(px(9.5))
+                            .text_color(theme.text_muted)
+                            .child("<40%"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .child(status_dot(theme.warning))
+                    .child(
+                        div()
+                            .font(mono_font())
+                            .text_size(px(9.5))
+                            .text_color(theme.text_muted)
+                            .child("40-65%"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .child(status_dot(theme.danger))
+                    .child(
+                        div()
+                            .font(mono_font())
+                            .text_size(px(9.5))
+                            .text_color(theme.text_muted)
+                            .child(">=65%"),
+                    ),
+            );
+
+        let mut chips = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(7.0))
+            .w_full();
+
+        for (idx, face) in faces.iter().enumerate() {
+            let (f_bg, f_fg) = prob_risk_palette(face.best_fake_prob, theme);
+            let label = format_face_chip_label(idx + 1, face, lang);
+            chips = chips.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(9.0))
+                    .py(px(4.5))
+                    .rounded(px(8.0))
+                    .bg(f_bg)
+                    .border_1()
+                    .border_color(f_fg.opacity(0.36))
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .child(status_dot(f_fg))
+                    .child(
+                        div()
+                            .font(mono_font())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(10.5))
+                            .line_height(px(14.5))
+                            .text_color(f_fg)
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .w_full()
+            .p(px(10.0))
+            .rounded(px(9.0))
+            .bg(theme.card_bg)
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(icon(IconName::Scan, 13.0, theme.teal))
+                            .child(
+                                div()
+                                    .font(ui_font_semibold())
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(tr(
+                                        lang,
+                                        "检出人脸特写区域对照",
+                                        "Detected Face Regions Breakdown",
+                                    )),
+                            )
+                            .child(
+                                pill_badge(
+                                    match lang {
+                                        Lang::Zh => format!("{} 处", faces.len()),
+                                        Lang::En => format!("{}", faces.len()),
+                                    },
+                                    theme.slate_badge_bg,
+                                    theme.slate_badge_fg,
+                                )
+                                .font(mono_font())
+                                .text_size(px(9.5))
+                                .px(px(6.0))
+                                .py(px(1.0)),
+                            ),
+                    )
+                    .child(legend),
+            )
+            .child(chips)
+    }
+
+    fn render_neural_ensemble_empty_cta(
+        &self,
+        status: &EnsembleModalStatus,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_running = status.running;
+        let is_downloading = status.download_state.is_downloading();
+
+        let header_right = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0()
+            .child(
+                pill_badge(
+                    tr(lang, "尚未联合复核", "Not Run Yet"),
+                    theme.slate_badge_bg,
+                    theme.slate_badge_fg,
+                )
+                .text_size(px(10.0))
+                .px(px(7.5))
+                .py(px(2.0)),
+            )
+            .child(evidence_tier_badge(
+                EvidenceTier::ProbabilityInference,
+                lang,
+                theme,
+            ));
+
+        let mut card = section_card(theme).child(section_heading(
+            IconName::Sparkles,
+            theme.indigo,
+            tr(
+                lang,
+                "多模型神经联合交叉取证与人脸特写对照",
+                "Multi-Model Neural Ensemble & Face Comparison",
+            ),
+            Some(header_right),
+            theme,
+        ));
+
+        if let Some(live_banners) = Self::render_ensemble_live_status_banners(status, lang, theme) {
+            card = card.child(live_banners);
+        }
+
+        let cta = div()
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(theme.card_bg)
+            .border_1()
+            .border_color(theme.accent_border)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(10.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(32.0))
+                            .rounded(px(8.0))
+                            .bg(theme.indigo_soft)
+                            .flex_shrink_0()
+                            .child(icon(IconName::Scan, 16.0, theme.indigo)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font(ui_font_semibold())
+                                    .text_size(px(12.0))
+                                    .line_height(px(17.0))
+                                    .text_color(theme.text_primary)
+                                    .child(tr(
+                                        lang,
+                                        "启动人脸感知多模型联合交叉取证",
+                                        "Run Face-Aware Multi-Model Cross-Verification",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .line_height(px(16.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(tr(
+                                        lang,
+                                        "单一全图检测器容易在真实背景中漏检局部换脸（如 FLUX.2 / ReActor 替换），或对新一代扩散架构产生盲区。联合复核会通过 YuNet 自动裁剪人脸与背景做局部反差比对，生成透明的多模型对照表与推荐答案。",
+                                        "Single whole-image detectors often miss localized face-swaps (such as FLUX.2 / ReActor edits) diluted by authentic backgrounds. Multi-model ensemble pairs YuNet face crops with local background contrast to deliver a transparent comparison table and consensus answer.",
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(
+                        compact_button_with_icon(
+                            "auth-modal-run-ensemble",
+                            IconName::Zap,
+                            if is_running {
+                                tr(lang, "正在联合复核…", "Running Ensemble…")
+                            } else {
+                                tr(lang, "一键多模型联合复核", "Run Multi-Model Ensemble")
+                            },
+                            ButtonVariant::Primary,
+                            is_running,
+                            theme,
+                        )
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .when(!is_running, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.request_app_action(
+                                    PendingAppAction::RunMultiModelEnsemble,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                    .child(
+                        compact_button_with_icon(
+                            "auth-modal-download-ensemble-bundle",
+                            IconName::Download,
+                            if is_downloading {
+                                tr(lang, "正在下载推荐组合…", "Downloading Bundle…")
+                            } else {
+                                tr(
+                                    lang,
+                                    "下载推荐组合 (FLUX.2 + Deepfake v2 + YuNet)",
+                                    "Download Bundle (FLUX.2 + Deepfake v2 + YuNet)",
+                                )
+                            },
+                            ButtonVariant::SoftAccent,
+                            is_downloading,
+                            theme,
+                        )
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .when(!is_downloading, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.request_app_action(
+                                    PendingAppAction::DownloadRecommendedEnsembleBundle,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    ),
+            );
+
+        card.child(cta)
     }
 
     fn render_contradictions_section(
@@ -4655,10 +6191,10 @@ impl Render for AuthenticityModalView {
             });
         }
 
-        // Snapshot active document metadata & AuthenticityReport.
-        let snapshot = {
+        // Snapshot active document metadata, AuthenticityReport & live ensemble state.
+        let (snapshot, ensemble_status) = {
             let store = self.store.read(cx);
-            store.active_tab().map(|tab| {
+            let snap = store.active_tab().map(|tab| {
                 let file_name = tab
                     .file_context
                     .file_name
@@ -4666,7 +6202,25 @@ impl Render for AuthenticityModalView {
                     .unwrap_or_else(|| tab.title.clone());
                 let report = tab.authenticity_cache.as_ref().map(|c| c.report.clone());
                 (tab.id, tab.content_revision, file_name, report)
-            })
+            });
+            let (running, progress_text, error_text) = store
+                .active_tab()
+                .and_then(|tab| tab.authenticity_cache.as_ref())
+                .map(|c| {
+                    (
+                        c.ensemble_running,
+                        c.ensemble_progress_text.clone(),
+                        c.ensemble_error.clone(),
+                    )
+                })
+                .unwrap_or((false, None, None));
+            let status = EnsembleModalStatus {
+                running,
+                progress_text,
+                error_text,
+                download_state: store.prefs.ai_model_download_state.clone(),
+            };
+            (snap, status)
         };
 
         if let Some((tab_id, content_rev, _, ref report_opt)) = snapshot {
@@ -4722,9 +6276,14 @@ impl Render for AuthenticityModalView {
                 AuthenticityModalTab::ChainAndTimeline => {
                     Self::render_tab_chain_and_timeline(report, lang, &theme)
                 }
-                AuthenticityModalTab::ContradictionsAndTamper => {
-                    self.render_tab_contradictions_and_tamper(report, lang, &theme, cx)
-                }
+                AuthenticityModalTab::ContradictionsAndTamper => self
+                    .render_tab_contradictions_and_tamper(
+                        report,
+                        &ensemble_status,
+                        lang,
+                        &theme,
+                        cx,
+                    ),
                 AuthenticityModalTab::MetadataAndC2pa => {
                     self.render_tab_metadata_and_c2pa(report, lang, &theme)
                 }
@@ -4853,5 +6412,231 @@ mod tests {
             "31.23042° N"
         );
         assert_eq!(format_gps_coord(-122.4194, None, "E", "W"), "122.41940° W");
+    }
+
+    #[test]
+    fn ensemble_recommendation_palettes_and_tags_cover_all_five_kinds() {
+        let light = ThemeColors::light();
+        let dark = ThemeColors::dark();
+        let kinds = [
+            EnsembleRecommendationKind::LocalFaceSwapOrInpaint,
+            EnsembleRecommendationKind::FullImageAiGenerated,
+            EnsembleRecommendationKind::ModelDisagreementReview,
+            EnsembleRecommendationKind::SuspiciousSynthetic,
+            EnsembleRecommendationKind::ConsistentAuthentic,
+        ];
+        for kind in kinds {
+            let (l_bg, l_fg, l_icon) = ensemble_recommendation_palette(kind, &light);
+            let (d_bg, d_fg, d_icon) = ensemble_recommendation_palette(kind, &dark);
+            assert_ne!(l_bg, l_fg);
+            assert_ne!(d_bg, d_fg);
+            assert_eq!(l_icon, d_icon);
+
+            for lang in [Lang::Zh, Lang::En] {
+                let tag = ensemble_recommendation_short_tag(kind, lang);
+                assert!(!tag.is_empty());
+                assert!(!tag.contains('!'));
+                assert!(!tag.contains('！'));
+            }
+        }
+    }
+
+    #[test]
+    fn ensemble_prob_and_delta_palettes_follow_risk_thresholds() {
+        let light = ThemeColors::light();
+        assert_eq!(prob_risk_palette(0.15, &light), (light.teal_soft, light.teal));
+        assert_eq!(
+            prob_risk_palette(0.40, &light),
+            (light.warning_soft, light.warning)
+        );
+        assert_eq!(
+            prob_risk_palette(0.65, &light),
+            (light.danger_soft, light.danger)
+        );
+        assert_eq!(prob_risk_palette(f32::NAN, &light), (light.teal_soft, light.teal));
+
+        assert_eq!(
+            delta_risk_palette(0.10, &light),
+            (light.slate_badge_bg, light.text_secondary)
+        );
+        assert_eq!(
+            delta_risk_palette(0.25, &light),
+            (light.warning_soft, light.warning)
+        );
+        assert_eq!(
+            delta_risk_palette(0.45, &light),
+            (light.danger_soft, light.danger)
+        );
+    }
+
+    #[test]
+    fn ensemble_formatters_and_face_peak_handle_edge_cases_cleanly() {
+        assert_eq!(format_prob_pct(0.924), "92%");
+        assert_eq!(format_prob_pct(-0.2), "0%");
+        assert_eq!(format_prob_pct(1.5), "100%");
+        assert_eq!(format_prob_pct(f32::NAN), "0%");
+
+        assert_eq!(format_signed_delta_pct(0.0), "0%");
+        assert_eq!(format_signed_delta_pct(0.004), "0%");
+        assert_eq!(format_signed_delta_pct(0.68), "+68%");
+
+        let tc = ThreeClassProbs {
+            artificial: 0.05,
+            deepfake: 0.87,
+            real: 0.08,
+        };
+        assert_eq!(
+            format_three_class_inline(tc, Lang::Zh),
+            "纯AI 5% / 换脸 87% / 实拍 8%"
+        );
+        assert_eq!(
+            format_three_class_inline(tc, Lang::En),
+            "AI 5% / Swap 87% / Real 8%"
+        );
+
+        let face = DetectedFaceRegion {
+            x: 120,
+            y: 84,
+            width: 180,
+            height: 210,
+            detect_score: 0.96,
+            best_fake_prob: 0.92,
+            mean_fake_prob: 0.78,
+            top_model_name: "Deepfake v2".to_string(),
+        };
+        assert_eq!(
+            format_face_chip_label(1, &face, Lang::Zh),
+            "人脸 #1 (120,84 180×210) · 最高疑似 92% · Deepfake v2"
+        );
+        assert_eq!(
+            format_face_chip_label(1, &face, Lang::En),
+            "Face #1 (120,84 180×210) · Peak 92% · Deepfake v2"
+        );
+
+        assert_eq!(sanitize_ui_copy("异常警告！请复核!"), "异常警告。请复核.");
+
+        let entry = lovely_png_core::build_per_model_ensemble_entry(
+            "deepfake_v2_int8",
+            "Deepfake v2",
+            ModelSpecialty::FaceDeepfake,
+            0.73,
+            Some(0.92),
+            0.92,
+            0.05,
+            None,
+            Some(tc),
+            4,
+            185,
+        );
+        let ens = lovely_png_core::summarize_neural_ensemble(
+            vec![entry],
+            vec![face],
+            Vec::new(),
+            true,
+        );
+        assert_eq!(compute_face_peak_prob(&ens), Some(0.92));
+
+        let empty_ens =
+            lovely_png_core::summarize_neural_ensemble(Vec::new(), Vec::new(), Vec::new(), false);
+        assert_eq!(compute_face_peak_prob(&empty_ens), None);
+    }
+
+    #[test]
+    fn compute_face_peak_prob_ignores_legacy_diffusion_outlier_when_non_legacy_present() {
+        let face = DetectedFaceRegion {
+            x: 227,
+            y: 93,
+            width: 30,
+            height: 39,
+            detect_score: 0.95,
+            best_fake_prob: 0.67,
+            mean_fake_prob: 0.42,
+            top_model_name: "Deepfake Detector v2".to_string(),
+        };
+        let deepfake = lovely_png_core::build_per_model_ensemble_entry(
+            "deepfake_v2_int8",
+            "Deepfake Detector v2",
+            ModelSpecialty::FaceDeepfake,
+            0.35,
+            Some(0.67),
+            0.67,
+            0.32,
+            None,
+            None,
+            4,
+            180,
+        );
+        let forensics = lovely_png_core::build_per_model_ensemble_entry(
+            "comm_forensics_int8",
+            "CommunityForensics CVPR25",
+            ModelSpecialty::CrossGeneratorForensics,
+            0.02,
+            Some(0.05),
+            0.05,
+            0.02,
+            None,
+            None,
+            4,
+            210,
+        );
+        let smogy_outlier = lovely_png_core::build_per_model_ensemble_entry(
+            "smogy_int8",
+            "SMOGY Legacy Diffusion",
+            ModelSpecialty::LegacyDiffusion,
+            1.0,
+            Some(1.0),
+            1.0,
+            1.0,
+            None,
+            None,
+            4,
+            140,
+        );
+
+        // With non-legacy entries present, flat-100% LegacyDiffusion must not hijack face peak.
+        let ens_multi = lovely_png_core::summarize_neural_ensemble(
+            vec![deepfake.clone(), forensics, smogy_outlier.clone()],
+            vec![face.clone()],
+            Vec::new(),
+            true,
+        );
+        let peak_multi = compute_face_peak_prob(&ens_multi).expect("face peak should exist");
+        assert!((peak_multi - 0.67).abs() < 1e-6, "got {peak_multi}");
+        assert_eq!(format_prob_pct(peak_multi), "67%");
+
+        // Even with just 1 non-legacy entry + 1 flat-100% LegacyDiffusion outlier, peak stays 67%.
+        let ens_pair = lovely_png_core::summarize_neural_ensemble(
+            vec![deepfake, smogy_outlier],
+            vec![face],
+            Vec::new(),
+            true,
+        );
+        let peak_pair = compute_face_peak_prob(&ens_pair).expect("face peak should exist");
+        assert!((peak_pair - 0.67).abs() < 1e-6, "got {peak_pair}");
+        assert_eq!(format_prob_pct(peak_pair), "67%");
+
+        // Fallback: when ONLY LegacyDiffusion models ran, its face_max_prob is still used.
+        let legacy_only_entry = lovely_png_core::build_per_model_ensemble_entry(
+            "smogy_int8",
+            "SMOGY Legacy Diffusion",
+            ModelSpecialty::LegacyDiffusion,
+            0.84,
+            Some(0.84),
+            0.84,
+            0.80,
+            None,
+            None,
+            4,
+            140,
+        );
+        let ens_legacy_only = lovely_png_core::summarize_neural_ensemble(
+            vec![legacy_only_entry],
+            Vec::new(),
+            Vec::new(),
+            true,
+        );
+        let peak_legacy = compute_face_peak_prob(&ens_legacy_only).expect("fallback face peak");
+        assert!((peak_legacy - 0.84).abs() < 1e-6, "got {peak_legacy}");
+        assert_eq!(format_prob_pct(peak_legacy), "84%");
     }
 }

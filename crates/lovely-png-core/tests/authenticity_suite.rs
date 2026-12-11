@@ -2,14 +2,16 @@ use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
 use lovely_png_core::metadata::{make_itxt_chunk, make_text_chunk, make_time_chunk};
 use lovely_png_core::{
-    analyze_authenticity_generic, analyze_authenticity_png, build_png_document_from_rgba,
-    compute_crc, decode_document, export_authenticity_report_html,
-    export_authenticity_report_json, fuse_authenticity_neural, parse_timestamp_to_epoch_secs,
-    refresh_authenticity_ela, render_ela_overlay, sha256, AiVerdict, AuthenticityVerdict,
-    C2paHashStatus, CborValue, ChunkType, ContradictionSeverity, DetectedFileFormat, EvidenceTier,
-    FileContextHint, ImageSourceFormat, NeuralModelResult, PillarStatus, PngDocument,
-    PreviewOptions, ProvenanceStageKind, RgbaImageBuffer, DEFAULT_ELA_QUALITY, DEFAULT_ELA_SCALE,
-    PNG_SIGNATURE,
+    analyze_authenticity_generic, analyze_authenticity_png, build_per_model_ensemble_entry,
+    build_png_document_from_rgba, compute_crc, decode_document, export_authenticity_report_html,
+    export_authenticity_report_json, fuse_authenticity_ensemble, fuse_authenticity_neural,
+    parse_timestamp_to_epoch_secs, refresh_authenticity_ela, render_ela_overlay,
+    render_neural_local_overlay, sha256, summarize_neural_ensemble, AiVerdict, AuthenticityVerdict,
+    C2paHashStatus, CborValue, ChunkType, ContradictionSeverity, DetectedFaceRegion,
+    DetectedFileFormat, EnsembleRecommendationKind, EvidenceTier, FileContextHint,
+    ImageSourceFormat, ModelSpecialty, NeuralModelResult, NeuralTileScore, PillarStatus,
+    PngDocument, PreviewOptions, ProvenanceStageKind, RgbaImageBuffer, ThreeClassProbs,
+    DEFAULT_ELA_QUALITY, DEFAULT_ELA_SCALE, PNG_SIGNATURE,
 };
 
 // ---------------------------------------------------------------------------
@@ -1007,4 +1009,536 @@ fn scenario_5_ai_comfyui_national_aigc_and_neural_fusion_vs_fake_camera_exif() {
         .find(|c| c.id == "CAMERA_EXIF_VS_AI_EVIDENCE")
         .expect("Camera vs AI contradiction must remain present");
     assert!(cam_ai.detail_zh.contains("SDXL-Forensics-ONNX"));
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 6: Zero Copy-Move False Positives Across All 6 Built-In Presets
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scenario_6_all_builtin_sample_presets_have_zero_copy_move_false_positives() {
+    use lovely_png_core::{generate_sample_png, list_sample_presets};
+
+    let presets = list_sample_presets();
+    assert_eq!(presets.len(), 6, "expected 6 built-in presets");
+
+    for preset in presets {
+        let doc = generate_sample_png(preset.id)
+            .unwrap_or_else(|e| panic!("failed to generate preset {}: {e}", preset.id));
+        let raw = doc.to_bytes();
+        let decoded = decode_document(&doc, &PreviewOptions::default())
+            .ok()
+            .map(|d| d.image);
+
+        let report = analyze_authenticity_png(
+            &doc,
+            &raw,
+            decoded.as_ref(),
+            FileContextHint {
+                file_name: Some(format!("{}.png", preset.id)),
+                ..Default::default()
+            },
+            DEFAULT_ELA_QUALITY,
+            DEFAULT_ELA_SCALE,
+        );
+
+        assert!(
+            report.copy_move.matches.is_empty(),
+            "preset {} produced copy-move false positive: {:?}",
+            preset.id,
+            report.copy_move
+        );
+        assert_eq!(
+            report.copy_move.anomaly_score, 0.0,
+            "preset {} should have 0 copy-move score",
+            preset.id
+        );
+        assert!(
+            !report
+                .contradictions
+                .iter()
+                .any(|c| c.id == "LOCAL_TAMPER_COPY_MOVE"),
+            "preset {} unexpectedly triggered LOCAL_TAMPER_COPY_MOVE",
+            preset.id
+        );
+
+        if preset.id == "ai_artwork" {
+            assert_eq!(
+                report.verdict,
+                AuthenticityVerdict::AiGeneratedConfirmed,
+                "ai_artwork should be AiGeneratedConfirmed, got {:?} with {:?}",
+                report.verdict,
+                report.contradictions
+            );
+        } else if preset.id != "forensics_lab" {
+            // forensics_lab intentionally embeds a polyglot trailing ZIP; all other presets must not be TamperedOrContradictory
+            assert_ne!(
+                report.verdict,
+                AuthenticityVerdict::TamperedOrContradictory,
+                "clean preset {} was falsely flagged TamperedOrContradictory: {:?}",
+                preset.id,
+                report.contradictions
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 7: Copy-Move Tiering (JPEG Q90 Clone -> Medium/ProbabilityInference)
+//             & Repeated-Card UI Screenshot -> Zero False Positives
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scenario_7_copy_move_tiering_and_ui_screenshot_zero_false_positives() {
+    // Part A: Rich 2D textured photo with a 52x52 clone re-compressed at JPEG Q=90
+    // (non-exact similarity < 98.5%, no EXIF/C2PA/ELA tampering -> Medium / ProbabilityInference)
+    let mut img = make_textured_rgba(256, 256, 2026);
+    // Paint realistic multi-scale 2D photographic texture (3px + 7px organic detail + subtle grain)
+    // inside the 52x52 source patch and clone it to non-8x8-aligned destination (163, 155).
+    let mut prng = 0x9E37_79B9u32;
+    let mut next_f = || -> f32 {
+        prng = prng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((prng >> 8) as f32) / 16_777_216.0 - 0.5
+    };
+    let gw = 20usize;
+    let mut fine_grid = vec![0.0_f32; gw * gw];
+    let mut mid_r = vec![0.0_f32; gw * gw];
+    let mut mid_g = vec![0.0_f32; gw * gw];
+    let mut mid_b = vec![0.0_f32; gw * gw];
+    for i in 0..(gw * gw) {
+        fine_grid[i] = next_f() * 72.0;
+        mid_r[i] = next_f() * 90.0;
+        mid_g[i] = next_f() * 84.0;
+        mid_b[i] = next_f() * 80.0;
+    }
+    let sample_patch = |grid: &[f32], x: u32, y: u32, cell: f32| -> f32 {
+        let fx = x as f32 / cell;
+        let fy = y as f32 / cell;
+        let x0 = (fx.floor() as usize).min(gw - 2);
+        let y0 = (fy.floor() as usize).min(gw - 2);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let top = grid[y0 * gw + x0] * (1.0 - tx) + grid[y0 * gw + x0 + 1] * tx;
+        let bot = grid[(y0 + 1) * gw + x0] * (1.0 - tx) + grid[(y0 + 1) * gw + x0 + 1] * tx;
+        top * (1.0 - ty) + bot * ty
+    };
+    for dy in 0..52u32 {
+        for dx in 0..52u32 {
+            let fy = sample_patch(&fine_grid, dx, dy, 3.0);
+            let mr = sample_patch(&mid_r, dx, dy, 7.0);
+            let mg = sample_patch(&mid_g, dx, dy, 7.0);
+            let mb = sample_patch(&mid_b, dx, dy, 7.0);
+            let grain = next_f() * 10.0;
+            let r = (128.0 + mr + fy + grain).clamp(0.0, 255.0) as u8;
+            let g = (122.0 + mg + fy + grain).clamp(0.0, 255.0) as u8;
+            let b = (130.0 + mb + fy + grain).clamp(0.0, 255.0) as u8;
+            let sidx = (((28 + dy) * img.width + (24 + dx)) * 4) as usize;
+            let didx = (((155 + dy) * img.width + (163 + dx)) * 4) as usize;
+            img.pixels[sidx..sidx + 4].copy_from_slice(&[r, g, b, 255]);
+            img.pixels[didx..didx + 4].copy_from_slice(&[r, g, b, 255]);
+        }
+    }
+
+    let jpeg_bytes = encode_rgba_as_jpeg(&img, 90);
+    let decoded_jpg = image::load_from_memory(&jpeg_bytes)
+        .expect("decode JPEG Q90")
+        .to_rgba8();
+    let jpg_rgba = RgbaImageBuffer {
+        width: decoded_jpg.width(),
+        height: decoded_jpg.height(),
+        pixels: decoded_jpg.into_raw(),
+    };
+
+    let jpg_report = analyze_authenticity_generic(
+        &jpeg_bytes,
+        &jpg_rgba,
+        ImageSourceFormat::Jpeg,
+        FileContextHint {
+            file_name: Some("photo_cloned_q90.jpg".to_owned()),
+            ..Default::default()
+        },
+        DEFAULT_ELA_QUALITY,
+        DEFAULT_ELA_SCALE,
+    );
+
+    assert!(
+        !jpg_report.copy_move.matches.is_empty(),
+        "JPEG Q=90 copy-move clone should still be detected: {:?}",
+        jpg_report.copy_move
+    );
+    let cm_finding = jpg_report
+        .contradictions
+        .iter()
+        .find(|c| c.id == "LOCAL_TAMPER_COPY_MOVE")
+        .expect("should emit LOCAL_TAMPER_COPY_MOVE");
+    assert_eq!(
+        cm_finding.severity,
+        ContradictionSeverity::Medium,
+        "uncorroborated JPEG Q90 clone with <98.5% similarity should be Medium: {cm_finding:?}"
+    );
+    assert_eq!(
+        cm_finding.tier,
+        EvidenceTier::ProbabilityInference,
+        "uncorroborated Copy-Move should be ProbabilityInference: {cm_finding:?}"
+    );
+    assert_ne!(
+        jpg_report.verdict,
+        AuthenticityVerdict::TamperedOrContradictory,
+        "single Medium ProbabilityInference copy-move should not hijack verdict into TamperedOrContradictory"
+    );
+
+    // Part B: Synthetic UI screenshot with repeated identical button cards -> zero false positives
+    let mut ui = RgbaImageBuffer::new_transparent(320, 200);
+    for px in ui.pixels.chunks_exact_mut(4) {
+        px.copy_from_slice(&[244, 246, 250, 255]);
+    }
+    for idx in 0..4u32 {
+        let bx = 18 + (idx % 2) * 150;
+        let by = 16 + (idx / 2) * 88;
+        for dy in 0..70u32 {
+            for dx in 0..132u32 {
+                let border = dx < 2 || dy < 2 || dx >= 130 || dy >= 68;
+                let badge = (10..30).contains(&dx) && (22..42).contains(&dy);
+                let line = (40..118).contains(&dx) && (26..32).contains(&dy) && (dx % 8 != 0);
+                let px = if border {
+                    [200, 208, 220, 255]
+                } else if badge {
+                    [79, 70, 229, 255]
+                } else if line {
+                    [30, 41, 59, 255]
+                } else {
+                    [255, 255, 255, 255]
+                };
+                ui.set_pixel(bx + dx, by + dy, px);
+            }
+        }
+    }
+    let ui_doc = build_png_document_from_rgba(ui.width, ui.height, &ui.pixels, 6, None)
+        .expect("build UI PNG");
+    let ui_raw = ui_doc.to_bytes();
+    let ui_rep = analyze_authenticity_png(
+        &ui_doc,
+        &ui_raw,
+        Some(&ui),
+        FileContextHint {
+            file_name: Some("ui_dashboard.png".to_owned()),
+            ..Default::default()
+        },
+        DEFAULT_ELA_QUALITY,
+        DEFAULT_ELA_SCALE,
+    );
+    assert!(
+        ui_rep.copy_move.matches.is_empty(),
+        "UI screenshot triggered copy-move false positive: {:?}",
+        ui_rep.copy_move
+    );
+    assert!(
+        !ui_rep
+            .contradictions
+            .iter()
+            .any(|c| c.id.starts_with("LOCAL_TAMPER_")),
+        "UI screenshot triggered local tamper false positive: {:?}",
+        ui_rep.contradictions
+    );
+    assert_ne!(ui_rep.verdict, AuthenticityVerdict::TamperedOrContradictory);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 8: Balanced Face-Aware + Local-Patch + Multi-Model Ensemble Engine
+//             & Neural Local/Face Heatmap Overlay + Report Fusion + Exports
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scenario_8_neural_ensemble_all_five_scenarios_fusion_and_local_overlay() {
+    let img = make_textured_rgba(256, 256, 808);
+    let doc = build_png_document_from_rgba(img.width, img.height, &img.pixels, 6, None)
+        .expect("build PNG");
+    let raw_bytes = doc.to_bytes();
+
+    // 1. User's exact FLUX.2 face-swap scenario:
+    //    SMOGY = 0% + Deepfake v2 = 73% global / 91% face crop / 4% background
+    let smogy_entry = build_per_model_ensemble_entry(
+        "smogy_int8",
+        "SMOGY Swin AI Detector",
+        ModelSpecialty::LegacyDiffusion,
+        0.00,
+        Some(0.01),
+        0.02,
+        0.00,
+        None,
+        None,
+        5,
+        98,
+    );
+    let deepfake_entry = build_per_model_ensemble_entry(
+        "deepfake_v2_int8",
+        "Deepfake v2 Face Specialist",
+        ModelSpecialty::FaceDeepfake,
+        0.73,
+        Some(0.91),
+        0.91,
+        0.04,
+        None,
+        None,
+        5,
+        142,
+    );
+    let face_box = DetectedFaceRegion {
+        x: 84,
+        y: 44,
+        width: 88,
+        height: 88,
+        detect_score: 0.98,
+        best_fake_prob: 0.91,
+        mean_fake_prob: 0.46,
+        top_model_name: "Deepfake v2 Face Specialist".to_owned(),
+    };
+    let tiles = vec![
+        NeuralTileScore {
+            x: 0,
+            y: 0,
+            width: 128,
+            height: 128,
+            is_face_region: false,
+            fake_prob: 0.04,
+            top_model_name: "Deepfake v2 Face Specialist".to_owned(),
+        },
+        NeuralTileScore {
+            x: 64,
+            y: 32,
+            width: 128,
+            height: 128,
+            is_face_region: true,
+            fake_prob: 0.91,
+            top_model_name: "Deepfake v2 Face Specialist".to_owned(),
+        },
+    ];
+    let fs_ensemble =
+        summarize_neural_ensemble(vec![smogy_entry, deepfake_entry], vec![face_box], tiles, true);
+    assert_eq!(
+        fs_ensemble.recommendation,
+        EnsembleRecommendationKind::LocalFaceSwapOrInpaint
+    );
+    assert!(fs_ensemble.effective_ai_probability >= 0.82);
+    assert!(fs_ensemble.reason_zh.contains("SMOGY"));
+    assert!(!fs_ensemble.reason_zh.contains('!') && !fs_ensemble.reason_zh.contains('！'));
+
+    // Fuse into AuthenticityReport and check Pillar 3, Pillar 5, cross-check, JSON & HTML export
+    let mut report = analyze_authenticity_png(
+        &doc,
+        &raw_bytes,
+        Some(&img),
+        FileContextHint {
+            file_name: Some("flux2_faceswap_<script>x</script>.png".to_owned()),
+            ..Default::default()
+        },
+        DEFAULT_ELA_QUALITY,
+        DEFAULT_ELA_SCALE,
+    );
+    fuse_authenticity_ensemble(&mut report, fs_ensemble.clone());
+
+    assert!(report.neural_ensemble.is_some());
+    assert_eq!(
+        report
+            .ai_report
+            .neural_result
+            .as_ref()
+            .unwrap()
+            .model_name,
+        "多模型联合复核 (2 模型)"
+    );
+    let contrast_finding = report
+        .contradictions
+        .iter()
+        .find(|c| c.id == "LOCAL_NEURAL_FACESWAP_CONTRAST")
+        .expect("must emit LOCAL_NEURAL_FACESWAP_CONTRAST");
+    assert_eq!(contrast_finding.tier, EvidenceTier::StrongFingerprint);
+    assert_eq!(contrast_finding.severity, ContradictionSeverity::High);
+    assert_eq!(report.pillars[2].id, "ai_watermark");
+    assert_eq!(report.pillars[2].status, PillarStatus::Alert);
+    assert_eq!(report.pillars[4].id, "local_tamper");
+    assert_eq!(report.pillars[4].status, PillarStatus::Alert);
+    assert!(
+        report.summary_zh.contains("局部换脸") || report.summary_zh.contains("局部 AI 重绘"),
+        "summary_zh should highlight local face-swap: {}",
+        report.summary_zh
+    );
+    assert_ne!(report.verdict, AuthenticityVerdict::AuthenticConsistent);
+
+    // JSON export includes neural_ensemble
+    let json_str = export_authenticity_report_json(&report).expect("JSON export");
+    let json_val: serde_json::Value = serde_json::from_str(&json_str).expect("parse JSON");
+    assert_eq!(
+        json_val["neural_ensemble"]["recommendation"],
+        "LocalFaceSwapOrInpaint"
+    );
+    assert_eq!(json_val["neural_ensemble"]["model_entries"].as_array().unwrap().len(), 2);
+
+    // HTML export includes ensemble section, per-model table, and escapes XSS cleanly
+    let overlay = render_neural_local_overlay(&img, &fs_ensemble);
+    assert_eq!((overlay.width, overlay.height), (img.width, img.height));
+    assert_eq!(overlay.pixels.len(), (img.width * img.height * 4) as usize);
+    // Verify high-risk coral-red face border pixel was rendered at top edge of face box (84..172, y=44)
+    let border_px = overlay.get_pixel(120, 44).expect("face border pixel");
+    assert!(
+        border_px[0] > 200 && border_px[1] < 110 && border_px[2] < 130 && border_px[3] == 255,
+        "expected bright coral-red border on high-risk face box, got {border_px:?}"
+    );
+    // Verify authentic background corner (4, 4) remained dimmed neutral (no coral tint!)
+    let bg_px = overlay.get_pixel(4, 4).expect("bg pixel");
+    assert_eq!(bg_px[3], 255);
+    assert!(
+        bg_px[0] < 190,
+        "background pixel should stay calm/dimmed without fake heatmap tint, got {bg_px:?}"
+    );
+
+    let html = export_authenticity_report_html(&report, Some(&img), Some(&overlay));
+    assert!(html.contains("多模型神经联合复核与局部/人脸对比"));
+    assert!(html.contains("Deepfake v2 Face Specialist"));
+    assert!(html.contains("SMOGY Swin AI Detector"));
+    assert!(!html.contains("<script>x</script>"));
+
+    // 2. SMOGY = 0% + Deepfake v2 = 73% with NO face detected -> ModelDisagreementReview
+    let dis_ensemble = summarize_neural_ensemble(
+        vec![
+            build_per_model_ensemble_entry(
+                "smogy_int8",
+                "SMOGY",
+                ModelSpecialty::LegacyDiffusion,
+                0.0,
+                None,
+                0.02,
+                0.0,
+                None,
+                None,
+                4,
+                90,
+            ),
+            build_per_model_ensemble_entry(
+                "deepfake_v2_int8",
+                "Deepfake v2",
+                ModelSpecialty::FaceDeepfake,
+                0.73,
+                None,
+                0.73,
+                0.52,
+                None,
+                None,
+                4,
+                125,
+            ),
+        ],
+        vec![],
+        vec![],
+        false,
+    );
+    assert_eq!(
+        dis_ensemble.recommendation,
+        EnsembleRecommendationKind::ModelDisagreementReview
+    );
+    assert!(dis_ensemble.effective_ai_probability >= 0.55);
+
+    // 3. Frontier2026 = 99% + SMOGY = 1% on full FLUX.2 image -> FullImageAiGenerated
+    let full_ai_ensemble = summarize_neural_ensemble(
+        vec![
+            build_per_model_ensemble_entry(
+                "frontier_2026_fp16",
+                "Frontier 2026 FLUX.2",
+                ModelSpecialty::FrontierModernAi,
+                0.99,
+                None,
+                0.98,
+                0.94,
+                None,
+                None,
+                5,
+                240,
+            ),
+            build_per_model_ensemble_entry(
+                "smogy_int8",
+                "SMOGY",
+                ModelSpecialty::LegacyDiffusion,
+                0.01,
+                None,
+                0.02,
+                0.01,
+                None,
+                None,
+                5,
+                95,
+            ),
+        ],
+        vec![],
+        vec![],
+        true,
+    );
+    assert_eq!(
+        full_ai_ensemble.recommendation,
+        EnsembleRecommendationKind::FullImageAiGenerated
+    );
+    assert!(full_ai_ensemble.effective_ai_probability >= 0.85);
+
+    // 4. All models < 10% -> ConsistentAuthentic (plus teal face border check in overlay)
+    let auth_ensemble = summarize_neural_ensemble(
+        vec![
+            build_per_model_ensemble_entry(
+                "frontier_2026_fp16",
+                "Frontier 2026 FLUX.2",
+                ModelSpecialty::FrontierModernAi,
+                0.04,
+                Some(0.05),
+                0.06,
+                0.03,
+                None,
+                None,
+                5,
+                210,
+            ),
+            build_per_model_ensemble_entry(
+                "ai_deepfake_real_3class",
+                "3-Class Model",
+                ModelSpecialty::ThreeClassSynthetic,
+                0.07,
+                Some(0.08),
+                0.08,
+                0.05,
+                Some(ThreeClassProbs {
+                    artificial: 0.04,
+                    deepfake: 0.03,
+                    real: 0.93,
+                }),
+                Some(ThreeClassProbs {
+                    artificial: 0.03,
+                    deepfake: 0.05,
+                    real: 0.92,
+                }),
+                5,
+                160,
+            ),
+        ],
+        vec![DetectedFaceRegion {
+            x: 84,
+            y: 44,
+            width: 88,
+            height: 88,
+            detect_score: 0.96,
+            best_fake_prob: 0.08,
+            mean_fake_prob: 0.065,
+            top_model_name: "3-Class Model".to_owned(),
+        }],
+        vec![],
+        true,
+    );
+    assert_eq!(
+        auth_ensemble.recommendation,
+        EnsembleRecommendationKind::ConsistentAuthentic
+    );
+    assert!(auth_ensemble.effective_ai_probability < 0.10);
+
+    let auth_overlay = render_neural_local_overlay(&img, &auth_ensemble);
+    let safe_border = auth_overlay.get_pixel(120, 44).expect("safe face border");
+    assert!(
+        safe_border[1] > 150 && safe_border[0] < 90,
+        "expected teal/green border for authentic face (< 0.40), got {safe_border:?}"
+    );
 }

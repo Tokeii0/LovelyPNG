@@ -1,3 +1,4 @@
+use crate::ai_detect::NeuralEnsembleReport;
 use crate::similarity::{
     compute_image_similarity, render_similarity_diff_image, resize_rgba_bilinear,
     SimilarityAlignMode, SimilarityDiffVisualMode,
@@ -6,7 +7,7 @@ use crate::types::{CoreError, RgbaImageBuffer};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageFormat};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::PI;
 
 /// Default JPEG re-compression quality for Error Level Analysis (`50..=98`).
@@ -730,13 +731,24 @@ pub fn analyze_ela(img: &RgbaImageBuffer, quality: u8, scale: f32) -> ElaReport 
                     let xp = (x + 1).min(w - 1);
                     let idx = y * w + x;
 
-                    let gx_lum = (lum[y * w + xp] - lum[y * w + xm]).abs();
-                    let gy_lum = (lum[yp * w + x] - lum[ym * w + x]).abs();
-                    let grad = gx_lum + gy_lum;
+                    let o_xm = (y * w + xm) * 3;
+                    let o_xp = (y * w + xp) * 3;
+                    let o_ym = (ym * w + x) * 3;
+                    let o_yp = (yp * w + x) * 3;
+                    let gx_rgb = (orig_rgb[o_xp].abs_diff(orig_rgb[o_xm]) as f32
+                        + orig_rgb[o_xp + 1].abs_diff(orig_rgb[o_xm + 1]) as f32
+                        + orig_rgb[o_xp + 2].abs_diff(orig_rgb[o_xm + 2]) as f32)
+                        / 3.0;
+                    let gy_rgb = (orig_rgb[o_yp].abs_diff(orig_rgb[o_ym]) as f32
+                        + orig_rgb[o_yp + 1].abs_diff(orig_rgb[o_ym + 1]) as f32
+                        + orig_rgb[o_yp + 2].abs_diff(orig_rgb[o_ym + 2]) as f32)
+                        / 3.0;
+                    let grad = gx_rgb + gy_rgb;
 
                     let e = err_plane[idx];
-                    // Dampen pure high-contrast natural edges/text so they do not masquerade as splices
-                    let edge_weight = 1.0 / (1.0 + (grad / 48.0).min(3.5));
+                    // Dampen pure high-contrast natural/colored edges and UI text so chroma subsampling
+                    // artifacts do not masquerade as local splices
+                    let edge_weight = 1.0 / (1.0 + (grad / 34.0).min(4.0));
                     s_err += e as f64;
                     s_werr += (e * edge_weight) as f64;
 
@@ -758,11 +770,13 @@ pub fn analyze_ela(img: &RgbaImageBuffer, quality: u8, scale: f32) -> ElaReport 
         }
     }
 
-    // Build baseline from non-flat cells (ignoring pure solid borders), falling back to all cells
+    // Build baseline from non-flat cells (ignoring pure solid borders), falling back to all cells.
+    // On mostly-flat synthetic UI screenshots or logos over solid canvas, suppress false ELA splice alarms.
     let non_flat_vals: Vec<f32> = (0..cell_count)
         .filter(|&i| cell_lum_var[i] >= 12.0 || cell_mean_err[i] >= 0.4)
         .map(|i| cell_weighted_err[i])
         .collect();
+    let active_cell_ratio = non_flat_vals.len() as f32 / cell_count.max(1) as f32;
     let baseline_slice: &[f32] = if non_flat_vals.len() >= 4 {
         &non_flat_vals
     } else {
@@ -770,7 +784,7 @@ pub fn analyze_ela(img: &RgbaImageBuffer, quality: u8, scale: f32) -> ElaReport 
     };
 
     let (median_werr, mad_werr) = median_and_mad(baseline_slice);
-    let robust_sigma = (1.4826 * mad_werr).max(0.30);
+    let robust_sigma = (1.4826 * mad_werr).max(0.55);
 
     let mut grid_z_scores = vec![0.0_f32; cell_count];
     let mut normalized_hotspot_grid = vec![0.0_f32; cell_count];
@@ -778,27 +792,29 @@ pub fn analyze_ela(img: &RgbaImageBuffer, quality: u8, scale: f32) -> ElaReport 
     let mut max_z = 0.0_f32;
     let mut max_ratio = 1.0_f32;
 
-    for i in 0..cell_count {
-        // Ignore pure flat borders with virtually zero ELA residual
-        if cell_mean_err[i] < 1.15 || cell_lum_var[i] < 8.0 {
-            continue;
-        }
-        let delta = (cell_weighted_err[i] - median_werr).max(0.0);
-        let abs_gate = (delta / 1.1).clamp(0.0, 1.0);
-        let z = (delta / robust_sigma) * abs_gate;
-        grid_z_scores[i] = z;
+    if active_cell_ratio >= 0.30 && non_flat_vals.len() >= 6 {
+        for i in 0..cell_count {
+            // Ignore pure flat borders with virtually zero ELA residual
+            if cell_mean_err[i] < 1.8 || cell_lum_var[i] < 10.0 {
+                continue;
+            }
+            let delta = (cell_weighted_err[i] - median_werr).max(0.0);
+            let abs_gate = (delta / 2.2).clamp(0.0, 1.0);
+            let z = (delta / robust_sigma) * abs_gate;
+            grid_z_scores[i] = z;
 
-        let ratio = cell_weighted_err[i] / median_werr.max(0.25);
-        if z > max_z {
-            max_z = z;
-        }
-        if ratio > max_ratio {
-            max_ratio = ratio;
-        }
+            let ratio = cell_weighted_err[i] / median_werr.max(0.85);
+            if z > max_z {
+                max_z = z;
+            }
+            if ratio > max_ratio {
+                max_ratio = ratio;
+            }
 
-        if z >= 2.8 && ratio >= 1.45 && cell_mean_err[i] >= 1.6 {
-            hotspot_cell_count += 1;
-            normalized_hotspot_grid[i] = ((z - 2.0) / 6.0).clamp(0.25, 1.0);
+            if z >= 3.2 && ratio >= 1.70 && cell_mean_err[i] >= 2.8 {
+                hotspot_cell_count += 1;
+                normalized_hotspot_grid[i] = ((z - 2.4) / 6.0).clamp(0.25, 1.0);
+            }
         }
     }
 
@@ -962,6 +978,10 @@ struct PhaseStats {
     v_ratio: f32,
     h_peak: f32,
     v_peak: f32,
+    h_consistency: f32,
+    v_consistency: f32,
+    h_winning_lines: usize,
+    v_winning_lines: usize,
 }
 
 /// Computes 8-phase 2nd-order cross-boundary discontinuity statistics over a sub-rectangle
@@ -986,6 +1006,8 @@ fn compute_phase_stats_rect(
     // Horizontal cross-boundary discontinuity between x and x+1 (requires x-1 and x+2)
     let hx0 = x0.max(1);
     let hx1 = x1.min(w.saturating_sub(2));
+    let mut col_sum = vec![0.0_f64; hx1.saturating_sub(hx0)];
+    let mut col_cnt = vec![0u64; hx1.saturating_sub(hx0)];
     for y in y0..y1.min(h) {
         let row = y * w;
         for x in hx0..hx1 {
@@ -1006,18 +1028,24 @@ fn compute_phase_stats_rect(
             let phase = (8 - ((x + 1) % 8)) % 8;
             h_sum[phase] += excess as f64;
             h_cnt[phase] += 1;
+            let ci = x - hx0;
+            col_sum[ci] += excess as f64;
+            col_cnt[ci] += 1;
         }
     }
 
     // Vertical cross-boundary discontinuity between y and y+1 (requires y-1 and y+2)
     let vy0 = y0.max(1);
     let vy1 = y1.min(h.saturating_sub(2));
+    let mut row_sum = vec![0.0_f64; vy1.saturating_sub(vy0)];
+    let mut row_cnt = vec![0u64; vy1.saturating_sub(vy0)];
     for y in vy0..vy1 {
         let phase = (8 - ((y + 1) % 8)) % 8;
         let row_m1 = (y - 1) * w;
         let row_0 = y * w;
         let row_1 = (y + 1) * w;
         let row_2 = (y + 2) * w;
+        let ri = y - vy0;
         for x in x0..x1.min(w) {
             let ym1 = lum[row_m1 + x];
             let y0v = lum[row_0 + x];
@@ -1034,6 +1062,8 @@ fn compute_phase_stats_rect(
             let excess = (d_cross - 0.5 * (d_top + d_bot)).clamp(0.0, 24.0);
             v_sum[phase] += excess as f64;
             v_cnt[phase] += 1;
+            row_sum[ri] += excess as f64;
+            row_cnt[ri] += 1;
         }
     }
 
@@ -1051,6 +1081,13 @@ fn compute_phase_stats_rect(
     let (ox, h_peak, h_ratio) = best_phase_and_ratio(&h_mean);
     let (oy, v_peak, v_ratio) = best_phase_and_ratio(&v_mean);
 
+    // Measure line-by-line spatial periodicity consistency so isolated UI borders / graphic edges
+    // on a flat canvas never masquerade as a repeating 8x8 JPEG block grid.
+    let (h_consistency, h_winning_lines) =
+        phase_line_consistency(&col_sum, &col_cnt, hx0, ox as usize);
+    let (v_consistency, v_winning_lines) =
+        phase_line_consistency(&row_sum, &row_cnt, vy0, oy as usize);
+
     PhaseStats {
         h_mean,
         v_mean,
@@ -1060,7 +1097,50 @@ fn compute_phase_stats_rect(
         v_ratio,
         h_peak,
         v_peak,
+        h_consistency,
+        v_consistency,
+        h_winning_lines,
+        v_winning_lines,
     }
+}
+
+fn phase_line_consistency(
+    line_sum: &[f64],
+    line_cnt: &[u64],
+    base_pos: usize,
+    target_phase: usize,
+) -> (f32, usize) {
+    let n = line_sum.len();
+    if n < 3 {
+        return (0.0, 0);
+    }
+    let mut means = vec![0.0_f32; n];
+    for i in 0..n {
+        if line_cnt[i] > 0 {
+            means[i] = (line_sum[i] / line_cnt[i] as f64) as f32;
+        }
+    }
+    let mut total_phase_lines = 0usize;
+    let mut winning_lines = 0usize;
+    for i in 1..(n - 1) {
+        let pos = base_pos + i;
+        let phase = (8 - ((pos + 1) % 8)) % 8;
+        if phase != target_phase {
+            continue;
+        }
+        total_phase_lines += 1;
+        let cur = means[i];
+        let nbr = 0.5 * (means[i - 1] + means[i + 1]);
+        if cur >= 0.04 && cur > nbr * 1.12 {
+            winning_lines += 1;
+        }
+    }
+    let consistency = if total_phase_lines > 0 {
+        winning_lines as f32 / total_phase_lines as f32
+    } else {
+        0.0
+    };
+    (consistency, winning_lines)
 }
 
 fn best_phase_and_ratio(means: &[f32; 8]) -> (u8, f32, f32) {
@@ -1079,10 +1159,12 @@ fn best_phase_and_ratio(means: &[f32; 8]) -> (u8, f32, f32) {
         .map(|(_, &v)| v)
         .sum();
     let other_mean = other_sum / 7.0;
-    let ratio = if best_v < 0.025 {
+    // Flat synthetic graphics / smooth quantized gradients have near-zero interior discontinuity
+    // across the 7 non-boundary phases; require real non-boundary texture activity before claiming JPEG blocking.
+    let ratio = if best_v < 0.08 || other_mean < 0.05 {
         1.0
     } else {
-        best_v / other_mean.max(0.015)
+        best_v / other_mean
     };
     (best_p as u8, best_v, ratio)
 }
@@ -1091,7 +1173,7 @@ fn best_phase_and_ratio(means: &[f32; 8]) -> (u8, f32, f32) {
 fn ratio_at_phase(means: &[f32; 8], phase: u8) -> f32 {
     let p = (phase as usize) % 8;
     let v = means[p];
-    if v < 0.02 {
+    if v < 0.05 {
         return 1.0;
     }
     let other_sum: f32 = means
@@ -1100,7 +1182,7 @@ fn ratio_at_phase(means: &[f32; 8], phase: u8) -> f32 {
         .filter(|&(idx, _)| idx != p)
         .map(|(_, &val)| val)
         .sum();
-    v / (other_sum / 7.0).max(0.015)
+    v / (other_sum / 7.0).max(0.055)
 }
 
 /// Runs multi-quality JPEG Ghost probing (`Q = [65, 75, 82, 88, 94]`) on a `<= 384px` copy
@@ -1209,12 +1291,12 @@ fn compute_jpeg_ghost_tiles(
         active_devs.push(spread);
     }
 
-    if active_devs.len() < 4 {
+    if active_devs.len() < 6 || (active_devs.len() as f32 / tile_count.max(1) as f32) < 0.35 {
         return (0.0, vec![0.0; tile_count]);
     }
 
     let (med_dev, mad_dev) = median_and_mad(&active_devs);
-    let sigma = (1.4826 * mad_dev).max(0.08);
+    let sigma = (1.4826 * mad_dev).max(0.14);
 
     let mut tile_ghost_scores = vec![0.0_f32; tile_count];
     let mut peak_z = 0.0_f32;
@@ -1234,20 +1316,20 @@ fn compute_jpeg_ghost_tiles(
         if dev > peak_spread {
             peak_spread = dev;
         }
-        if z >= 2.5 && dev >= 0.32 {
+        if z >= 3.2 && dev >= 0.45 {
             high_tiles += 1;
-            tile_ghost_scores[t] = ((z - 1.8) / 5.5).clamp(0.25, 1.0);
-        } else if z >= 1.6 && dev >= 0.24 {
-            tile_ghost_scores[t] = ((z - 1.4) / 6.0).clamp(0.0, 0.45);
+            tile_ghost_scores[t] = ((z - 2.4) / 5.5).clamp(0.25, 1.0);
+        } else if z >= 2.2 && dev >= 0.34 {
+            tile_ghost_scores[t] = ((z - 1.8) / 6.0).clamp(0.0, 0.42);
         }
     }
 
     let ghost_variance_score = if high_tiles == 0 {
-        ((peak_z - 1.5).max(0.0) * 8.0).clamp(0.0, 22.0)
+        ((peak_z - 1.8).max(0.0) * 6.5).clamp(0.0, 20.0)
     } else {
-        let z_part = ((peak_z - 2.0) * 14.0).clamp(0.0, 60.0);
-        let spread_part = ((peak_spread - 0.25) * 45.0).clamp(0.0, 35.0);
-        (20.0 + z_part + spread_part).clamp(0.0, 98.0)
+        let z_part = ((peak_z - 2.6) * 13.0).clamp(0.0, 56.0);
+        let spread_part = ((peak_spread - 0.35) * 42.0).clamp(0.0, 32.0);
+        (18.0 + z_part + spread_part).clamp(0.0, 96.0)
     };
 
     (ghost_variance_score, tile_ghost_scores)
@@ -1285,26 +1367,36 @@ pub fn analyze_jpeg_block_grid(img: &RgbaImageBuffer) -> BlockGridReport {
 
     let global = compute_phase_stats_rect(&lum, w, h, 0, 0, w, h);
 
-    // Only accept a non-zero phase offset on an axis that actually exhibits clear 8x8 blocking
-    let strong_h = global.h_ratio >= 1.18 && global.h_peak >= 0.05;
-    let strong_v = global.v_ratio >= 1.18 && global.v_peak >= 0.05;
-    let ox = if strong_h { global.ox } else { 0 };
-    let oy = if strong_v { global.oy } else { 0 };
+    // Only accept a JPEG 8x8 grid when periodic boundaries repeat consistently across lines
+    // on BOTH axes (real 8x8 DCT blocks always exhibit horizontal & vertical boundaries,
+    // unlike 1D UI borders, list dividers, or isolated vector shapes).
+    let strong_h = global.h_ratio >= 1.22
+        && global.h_peak >= 0.08
+        && global.h_consistency >= 0.45
+        && global.h_winning_lines >= 3;
+    let strong_v = global.v_ratio >= 1.22
+        && global.v_peak >= 0.08
+        && global.v_consistency >= 0.45
+        && global.v_winning_lines >= 3;
+    let has_2d_jpeg_grid = strong_h && strong_v;
+
+    let ox = if has_2d_jpeg_grid && strong_h { global.ox } else { 0 };
+    let oy = if has_2d_jpeg_grid && strong_v { global.oy } else { 0 };
     let dominant_offset = (ox, oy);
 
-    let blockiness_ratio = if strong_h && strong_v {
+    let blockiness_ratio = if has_2d_jpeg_grid {
         0.5 * (global.h_ratio + global.v_ratio)
     } else {
-        global.h_ratio.max(global.v_ratio)
+        1.0
     };
-    let peak_energy = global.h_peak.max(global.v_peak);
-    let blockiness_score = if peak_energy < 0.04 {
+    let peak_energy = global.h_peak.min(global.v_peak);
+    let blockiness_score = if !has_2d_jpeg_grid || peak_energy < 0.05 {
         0.0
     } else {
-        ((blockiness_ratio - 1.06) * 58.0).clamp(0.0, 100.0)
+        ((blockiness_ratio - 1.08) * 58.0).clamp(0.0, 100.0)
     };
 
-    let is_cropped_grid = blockiness_score >= 12.0 && dominant_offset != (0, 0);
+    let is_cropped_grid = has_2d_jpeg_grid && blockiness_score >= 14.0 && dominant_offset != (0, 0);
 
     // Tile grid for local phase mismatch & ghost probing
     let tile_size = if w.min(h) >= 256 { 64 } else { 32 };
@@ -1707,7 +1799,7 @@ fn refine_patch_alignment(
     }
 
     // Quick early-out before full 16x16 RMSE (16 pixels * 3 channels = 48 samples)
-    if (best_sad as f32) / 48.0 > 18.0 {
+    if (best_sad as f32) / 48.0 > 10.0 {
         return (best_x, best_y, 99.0);
     }
 
@@ -1743,6 +1835,46 @@ fn patch_rgb_rmse(
 }
 
 #[inline]
+fn patch_luma_zncc(
+    y_plane: &[f32],
+    w: usize,
+    x1: usize,
+    y1: usize,
+    x2: usize,
+    y2: usize,
+    block_size: usize,
+) -> f32 {
+    let n = (block_size * block_size) as f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s11 = 0.0_f64;
+    let mut s22 = 0.0_f64;
+    let mut s12 = 0.0_f64;
+    for dy in 0..block_size {
+        let r1 = (y1 + dy) * w + x1;
+        let r2 = (y2 + dy) * w + x2;
+        for dx in 0..block_size {
+            let a = y_plane[r1 + dx] as f64;
+            let b = y_plane[r2 + dx] as f64;
+            s1 += a;
+            s2 += b;
+            s11 += a * a;
+            s22 += b * b;
+            s12 += a * b;
+        }
+    }
+    let m1 = s1 / n;
+    let m2 = s2 / n;
+    let v1 = (s11 / n - m1 * m1).max(0.0);
+    let v2 = (s22 / n - m2 * m2).max(0.0);
+    if v1 < 1e-3 || v2 < 1e-3 {
+        return 0.0;
+    }
+    let cov = s12 / n - m1 * m2;
+    (cov / (v1 * v2).sqrt()).clamp(-1.0, 1.0) as f32
+}
+
+#[inline]
 fn rect_iou(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> f32 {
     let (ax, ay, aw, ah) = a;
     let (bx, by, bw, bh) = b;
@@ -1760,12 +1892,444 @@ fn rect_iou(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> f32 {
     (inter / union) as f32
 }
 
+#[inline]
+fn rect_overlap_ratio(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> f32 {
+    let (ax, ay, aw, ah) = a;
+    let (bx, by, bw, bh) = b;
+    let x0 = ax.max(bx);
+    let y0 = ay.max(by);
+    let x1 = ax.saturating_add(aw).min(bx.saturating_add(bw));
+    let y1 = ay.saturating_add(ah).min(by.saturating_add(bh));
+    if x1 <= x0 || y1 <= y0 {
+        return 0.0;
+    }
+    let inter = (x1 - x0) as f64 * (y1 - y0) as f64;
+    let min_area = (aw as f64 * ah as f64).min(bw as f64 * bh as f64).max(1.0);
+    (inter / min_area) as f32
+}
+
+#[inline]
+fn expand_rect(r: (u32, u32, u32, u32), pad: u32) -> (u32, u32, u32, u32) {
+    let nx = r.0.saturating_sub(pad);
+    let ny = r.1.saturating_sub(pad);
+    let dx = r.0 - nx;
+    let dy = r.1 - ny;
+    (nx, ny, r.2.saturating_add(dx + pad), r.3.saturating_add(dy + pad))
+}
+
+/// Evaluates whether a lattice-shifted probe rectangle matches `ref_x, ref_y` over `block_mask`
+/// within a tiny `[-1, +1]` alignment window, catching periodic textures (bricks, tiles, UI lists).
+#[allow(clippy::too_many_arguments)]
+fn lattice_probe_matches(
+    work: &RgbaImageBuffer,
+    y_plane: &[f32],
+    block_mask: &[bool],
+    box_w: usize,
+    box_h: usize,
+    ref_x: usize,
+    ref_y: usize,
+    probe_x: i32,
+    probe_y: i32,
+) -> bool {
+    let w = work.width as i32;
+    let h = work.height as i32;
+    let wu = work.width as usize;
+
+    let mask_total = block_mask.iter().filter(|&&b| b).count();
+    if mask_total < 64 {
+        return false;
+    }
+    let step = if box_w * box_h > 4096 { 2usize } else { 1usize };
+
+    for oy in -1..=1 {
+        for ox in -1..=1 {
+            let px0 = probe_x + ox;
+            let py0 = probe_y + oy;
+
+            let mut cnt = 0usize;
+            let mut sum_rgb_sq = 0u64;
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            let mut s11 = 0.0_f64;
+            let mut s22 = 0.0_f64;
+            let mut s12 = 0.0_f64;
+
+            let mut ly = 0usize;
+            while ly < box_h {
+                let py = py0 + ly as i32;
+                if py >= 0 && py < h {
+                    let ry = ref_y + ly;
+                    let mut lx = 0usize;
+                    while lx < box_w {
+                        if block_mask[ly * box_w + lx] {
+                            let px = px0 + lx as i32;
+                            if px >= 0 && px < w {
+                                let rx = ref_x + lx;
+                                let o1 = (ry * wu + rx) * 4;
+                                let o2 = (py as usize * wu + px as usize) * 4;
+                                let dr = work.pixels[o1].abs_diff(work.pixels[o2]) as u64;
+                                let dg = work.pixels[o1 + 1].abs_diff(work.pixels[o2 + 1]) as u64;
+                                let db = work.pixels[o1 + 2].abs_diff(work.pixels[o2 + 2]) as u64;
+                                sum_rgb_sq += dr * dr + dg * dg + db * db;
+
+                                let a = y_plane[ry * wu + rx] as f64;
+                                let b = y_plane[py as usize * wu + px as usize] as f64;
+                                s1 += a;
+                                s2 += b;
+                                s11 += a * a;
+                                s22 += b * b;
+                                s12 += a * b;
+                                cnt += 1;
+                            }
+                        }
+                        lx += step;
+                    }
+                }
+                ly += step;
+            }
+
+            let expected = (mask_total / (step * step)).max(1);
+            if cnt * 10 < expected * 6 || cnt < 48 {
+                continue;
+            }
+
+            let rmse = ((sum_rgb_sq as f64) / (cnt as f64 * 3.0)).sqrt() as f32;
+            let cf = cnt as f64;
+            let m1 = s1 / cf;
+            let m2 = s2 / cf;
+            let v1 = (s11 / cf - m1 * m1).max(0.0);
+            let v2 = (s22 / cf - m2 * m2).max(0.0);
+            let zncc = if v1 >= 1e-3 && v2 >= 1e-3 {
+                ((s12 / cf - m1 * m2) / (v1 * v2).sqrt()).clamp(-1.0, 1.0) as f32
+            } else {
+                0.0
+            };
+
+            if rmse <= 10.0 || zncc >= 0.85 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct FullResVerifyResult {
+    aligned_dst_x: u32,
+    aligned_dst_y: u32,
+    full_rmse: f32,
+    full_zncc: f32,
+}
+
+/// Verifies a candidate copy-move match directly on original full-resolution pixels:
+/// 1. Refines alignment within a small pixel window to absorb downscale rounding.
+/// 2. Rejects low-color / flat-span synthetic UI graphics & icons.
+/// 3. Validates full-res RGB RMSE, full-res luminance ZNCC, and 3x3 high-pass micro-texture ZNCC.
+#[allow(clippy::too_many_arguments)]
+fn verify_fullres_clone_pair(
+    img: &RgbaImageBuffer,
+    block_mask: &[bool],
+    box_w: usize,
+    box_h: usize,
+    scale_x: f32,
+    scale_y: f32,
+    orig_src_x: u32,
+    orig_src_y: u32,
+    orig_dst_x: u32,
+    orig_dst_y: u32,
+    orig_w: u32,
+    orig_h: u32,
+) -> Option<FullResVerifyResult> {
+    if orig_w < 16 || orig_h < 16 {
+        return None;
+    }
+    let iw = img.width as usize;
+    let ih = img.height as usize;
+    let inv_sx = 1.0 / scale_x.max(1e-6);
+    let inv_sy = 1.0 / scale_y.max(1e-6);
+
+    let is_masked = |lx: u32, ly: u32| -> bool {
+        let wx = (((lx as f32) + 0.5) * inv_sx).floor() as usize;
+        let wy = (((ly as f32) + 0.5) * inv_sy).floor() as usize;
+        let wx = wx.min(box_w.saturating_sub(1));
+        let wy = wy.min(box_h.saturating_sub(1));
+        block_mask[wy * box_w + wx]
+    };
+
+    // 1. Collect up to ~196 subsampled interior coordinates for fast alignment refinement
+    let align_step = (((orig_w as f32 * orig_h as f32) / 196.0).sqrt().floor() as u32).max(1);
+    let mut probe_pts: Vec<(u32, u32)> = Vec::with_capacity(256);
+    let mut ly = 1u32;
+    while ly + 1 < orig_h {
+        let mut lx = 1u32;
+        while lx + 1 < orig_w {
+            if is_masked(lx, ly) {
+                probe_pts.push((lx, ly));
+            }
+            lx += align_step;
+        }
+        ly += align_step;
+    }
+    if probe_pts.len() < 16 {
+        return None;
+    }
+
+    let sad_at = |dx_base: i32, dy_base: i32| -> Option<u64> {
+        if dx_base < 0
+            || dy_base < 0
+            || (dx_base as u32).saturating_add(orig_w) > img.width
+            || (dy_base as u32).saturating_add(orig_h) > img.height
+        {
+            return None;
+        }
+        let dxb = dx_base as usize;
+        let dyb = dy_base as usize;
+        let sxb = orig_src_x as usize;
+        let syb = orig_src_y as usize;
+        let mut sad = 0u64;
+        for &(lx, ly) in &probe_pts {
+            let lxu = lx as usize;
+            let lyu = ly as usize;
+            let o1 = ((syb + lyu) * iw + (sxb + lxu)) * 4;
+            let o2 = ((dyb + lyu) * iw + (dxb + lxu)) * 4;
+            sad += img.pixels[o1].abs_diff(img.pixels[o2]) as u64
+                + img.pixels[o1 + 1].abs_diff(img.pixels[o2 + 1]) as u64
+                + img.pixels[o1 + 2].abs_diff(img.pixels[o2 + 2]) as u64;
+        }
+        Some(sad)
+    };
+
+    let rad = (scale_x.max(scale_y).ceil() as i32).clamp(2, 5);
+    let mut best_dx = orig_dst_x as i32;
+    let mut best_dy = orig_dst_y as i32;
+    let mut best_sad = sad_at(best_dx, best_dy).unwrap_or(u64::MAX);
+
+    if rad > 2 {
+        let mut oy = -rad;
+        while oy <= rad {
+            let mut ox = -rad;
+            while ox <= rad {
+                if let Some(s) = sad_at(orig_dst_x as i32 + ox, orig_dst_y as i32 + oy) {
+                    if s < best_sad {
+                        best_sad = s;
+                        best_dx = orig_dst_x as i32 + ox;
+                        best_dy = orig_dst_y as i32 + oy;
+                    }
+                }
+                ox += 2;
+            }
+            oy += 2;
+        }
+    }
+
+    let center_dx = best_dx;
+    let center_dy = best_dy;
+    for oy in -2..=2 {
+        for ox in -2..=2 {
+            if let Some(s) = sad_at(center_dx + ox, center_dy + oy) {
+                if s < best_sad {
+                    best_sad = s;
+                    best_dx = center_dx + ox;
+                    best_dy = center_dy + oy;
+                }
+            }
+        }
+    }
+
+    if best_sad == u64::MAX {
+        return None;
+    }
+    let aligned_dst_x = best_dx as u32;
+    let aligned_dst_y = best_dy as u32;
+
+    // Re-verify non-overlap after original-resolution alignment refinement
+    let src_rect = (orig_src_x, orig_src_y, orig_w, orig_h);
+    let dst_rect = (aligned_dst_x, aligned_dst_y, orig_w, orig_h);
+    if rect_iou(src_rect, dst_rect) > 0.02 {
+        return None;
+    }
+
+    // 2. Full-resolution pixel verification:
+    //    - Color diversity & exact-zero-gradient flat-span ratio (reject synthetic UI graphics/text)
+    //    - Full-res RGB RMSE & Luminance ZNCC
+    //    - 3x3 high-pass micro-texture residual ZNCC & residual energy floor
+    let area = (orig_w as u64).saturating_mul(orig_h as u64);
+    let sample_step = if area <= 36_000 {
+        1u32
+    } else if area <= 144_000 {
+        2u32
+    } else {
+        3u32
+    };
+
+    let mut unique_colors: HashSet<u32> = HashSet::with_capacity(32);
+    let mut zero_grad_count = 0usize;
+    let mut sample_count = 0usize;
+
+    let mut sum_rgb_sq = 0u64;
+    let mut sum_ys = 0.0_f64;
+    let mut sum_yd = 0.0_f64;
+    let mut sum_ys2 = 0.0_f64;
+    let mut sum_yd2 = 0.0_f64;
+    let mut sum_ysd = 0.0_f64;
+
+    let mut sum_hps = 0.0_f64;
+    let mut sum_hpd = 0.0_f64;
+    let mut sum_hps2 = 0.0_f64;
+    let mut sum_hpd2 = 0.0_f64;
+    let mut sum_hpsd = 0.0_f64;
+
+    let px_luma = |x: usize, y: usize| -> f64 {
+        let o = (y * iw + x) * 4;
+        0.299 * (img.pixels[o] as f64)
+            + 0.587 * (img.pixels[o + 1] as f64)
+            + 0.114 * (img.pixels[o + 2] as f64)
+    };
+
+    let mut ly = 0u32;
+    while ly < orig_h {
+        let sy = (orig_src_y + ly) as usize;
+        let dy = (aligned_dst_y + ly) as usize;
+        if sy >= 1 && sy + 1 < ih && dy >= 1 && dy + 1 < ih {
+            let mut lx = 0u32;
+            while lx < orig_w {
+                if is_masked(lx, ly) {
+                    let sx = (orig_src_x + lx) as usize;
+                    let dx = (aligned_dst_x + lx) as usize;
+                    if sx >= 1 && sx + 1 < iw && dx >= 1 && dx + 1 < iw {
+                        let os = (sy * iw + sx) * 4;
+                        let od = (dy * iw + dx) * 4;
+
+                        let sr = img.pixels[os];
+                        let sg = img.pixels[os + 1];
+                        let sb = img.pixels[os + 2];
+                        let dr_c = img.pixels[od];
+                        let dg_c = img.pixels[od + 1];
+                        let db_c = img.pixels[od + 2];
+
+                        if unique_colors.len() < 24 {
+                            let q = (((sr as u32) >> 2) << 12)
+                                | (((sg as u32) >> 2) << 6)
+                                | ((sb as u32) >> 2);
+                            unique_colors.insert(q);
+                        }
+
+                        // Compute 3x3 local luminance mean + exact-flat check on src, and 3x3 mean on dst
+                        let mut src_luma_sum = 0.0_f64;
+                        let mut dst_luma_sum = 0.0_f64;
+                        let mut is_exact_flat = true;
+                        for ky in 0..3usize {
+                            let sy_k = sy + ky - 1;
+                            let dy_k = dy + ky - 1;
+                            let row_s = sy_k * iw;
+                            for kx in 0..3usize {
+                                let sx_k = sx + kx - 1;
+                                let dx_k = dx + kx - 1;
+                                let osk = (row_s + sx_k) * 4;
+                                let r_k = img.pixels[osk];
+                                let g_k = img.pixels[osk + 1];
+                                let b_k = img.pixels[osk + 2];
+                                if r_k != sr || g_k != sg || b_k != sb {
+                                    is_exact_flat = false;
+                                }
+                                src_luma_sum += 0.299 * (r_k as f64)
+                                    + 0.587 * (g_k as f64)
+                                    + 0.114 * (b_k as f64);
+                                dst_luma_sum += px_luma(dx_k, dy_k);
+                            }
+                        }
+                        if is_exact_flat {
+                            zero_grad_count += 1;
+                        }
+
+                        let dr = sr.abs_diff(dr_c) as u64;
+                        let dg = sg.abs_diff(dg_c) as u64;
+                        let db = sb.abs_diff(db_c) as u64;
+                        sum_rgb_sq += dr * dr + dg * dg + db * db;
+
+                        let ys = 0.299 * (sr as f64) + 0.587 * (sg as f64) + 0.114 * (sb as f64);
+                        let yd =
+                            0.299 * (dr_c as f64) + 0.587 * (dg_c as f64) + 0.114 * (db_c as f64);
+                        sum_ys += ys;
+                        sum_yd += yd;
+                        sum_ys2 += ys * ys;
+                        sum_yd2 += yd * yd;
+                        sum_ysd += ys * yd;
+
+                        let hps = ys - src_luma_sum / 9.0;
+                        let hpd = yd - dst_luma_sum / 9.0;
+                        sum_hps += hps;
+                        sum_hpd += hpd;
+                        sum_hps2 += hps * hps;
+                        sum_hpd2 += hpd * hpd;
+                        sum_hpsd += hps * hpd;
+
+                        sample_count += 1;
+                    }
+                }
+                lx += sample_step;
+            }
+        }
+        ly += sample_step;
+    }
+
+    if sample_count < 120 {
+        return None;
+    }
+
+    // Gate 1: Reject crisp synthetic UI graphics / icons / flat-shaded illustrations
+    let flat_ratio = zero_grad_count as f32 / sample_count as f32;
+    if unique_colors.len() < 20 || flat_ratio > 0.72 {
+        return None;
+    }
+
+    let nf = sample_count as f64;
+
+    // Gate 2 & 3: Full-res RGB RMSE and Full-res Luminance ZNCC
+    let full_rmse = ((sum_rgb_sq as f64) / (nf * 3.0)).sqrt() as f32;
+    let m_ys = sum_ys / nf;
+    let m_yd = sum_yd / nf;
+    let v_ys = (sum_ys2 / nf - m_ys * m_ys).max(0.0);
+    let v_yd = (sum_yd2 / nf - m_yd * m_yd).max(0.0);
+    if v_ys < 60.0 || v_yd < 60.0 {
+        return None;
+    }
+    let full_zncc = ((sum_ysd / nf - m_ys * m_yd) / (v_ys * v_yd).sqrt()).clamp(-1.0, 1.0) as f32;
+    if full_zncc < 0.965 {
+        return None;
+    }
+    if !(full_rmse <= 6.5 || (full_rmse <= 8.0 && full_zncc >= 0.975)) {
+        return None;
+    }
+
+    // Gate 4: High-Pass Micro-Texture Residual ZNCC & energy above noise floor
+    let m_hps = sum_hps / nf;
+    let m_hpd = sum_hpd / nf;
+    let v_hps = (sum_hps2 / nf - m_hps * m_hps).max(0.0);
+    let v_hpd = (sum_hpd2 / nf - m_hpd * m_hpd).max(0.0);
+    if v_hps < 2.5 || v_hpd < 2.5 {
+        return None;
+    }
+    let hp_zncc =
+        ((sum_hpsd / nf - m_hps * m_hpd) / (v_hps * v_hpd).sqrt()).clamp(-1.0, 1.0) as f32;
+    if hp_zncc < 0.72 {
+        return None;
+    }
+
+    Some(FullResVerifyResult {
+        aligned_dst_x,
+        aligned_dst_y,
+        full_rmse,
+        full_zncc,
+    })
+}
+
 /// Detects cloned (copy-move) textured regions within an RGBA8 image.
 ///
 /// Automatically downscales inputs larger than `384px` longest edge for `<150ms` execution,
-/// rejects flat/gradient blocks via variance, detrended variance, and edge-energy thresholds,
-/// matches compact quantized 2D DCT + chroma block descriptors in lexicographical neighborhoods,
-/// and validates coherent shift clusters (`>= 4` spatially connected blocks, RGB RMSE `< 12.0`).
+/// rejects flat/gradient blocks and 1D edges via variance, detrended variance, edge energy,
+/// and 2D gradient structure-tensor eigenvalues, matches quantized 2D DCT + chroma descriptors
+/// with strict working-space RMSE/ZNCC, guards against overlap and periodic lattices, and
+/// confirms every candidate directly on original full-resolution pixels and high-pass micro-texture.
 pub fn detect_copy_move(img: &RgbaImageBuffer) -> CopyMoveReport {
     if !is_valid_buffer(img) || img.width < 40 || img.height < 40 {
         return CopyMoveReport {
@@ -1782,8 +2346,10 @@ pub fn detect_copy_move(img: &RgbaImageBuffer) -> CopyMoveReport {
     const STRIDE: usize = 5;
     const NEIGHBOR_K: usize = 12;
     const MIN_SPATIAL_DIST_SQ: i32 = 24 * 24;
-    const MAX_PATCH_RMSE: f32 = 12.0;
-    const MIN_CLUSTER_BLOCKS: usize = 4;
+    const MAX_PATCH_RMSE: f32 = 5.5;
+    const MIN_WORK_ZNCC: f32 = 0.955;
+    const MIN_CLUSTER_BLOCKS: usize = 6;
+    const MIN_CLUSTER_BBOX_DIM: u32 = 22;
 
     let (work_w, work_h) = cap_dims(img.width, img.height, MAX_COPY_MOVE_WORK_DIM);
     let owned;
@@ -1878,7 +2444,7 @@ pub fn detect_copy_move(img: &RgbaImageBuffer) -> CopyMoveReport {
             let var_y = (sum_y2 * inv_b2 - mean_y * mean_y).max(0.0);
             let edge_energy = edge_sum / (((BLOCK - 1) * (BLOCK - 1)) as f32);
 
-            if var_y >= 45.0 && edge_energy >= 3.5 {
+            if var_y >= 110.0 && edge_energy >= 6.0 {
                 // Reject smooth linear gradients by measuring plane-detrended residual variance
                 let slope_x = (right_sum - left_sum) / (128.0 * 8.0);
                 let slope_y = (bot_sum - top_sum) / (128.0 * 8.0);
@@ -1895,51 +2461,80 @@ pub fn detect_copy_move(img: &RgbaImageBuffer) -> CopyMoveReport {
                 }
                 let detrended_var = detrend_sq * inv_b2;
 
-                if detrended_var >= 25.0 {
-                    textured_grid[gy * grid_cols + gx] = true;
+                if detrended_var >= 60.0 {
+                    // 2D structure-tensor corner/texture gate over interior 14x14 pixels:
+                    // rejects 1D edges, straight contours, hairlines, stripes, and UI borders.
+                    let mut sxx = 0.0_f32;
+                    let mut syy = 0.0_f32;
+                    let mut sxy = 0.0_f32;
+                    for dy in 1..(BLOCK - 1) {
+                        let row_m1 = (by + dy - 1) * w + bx;
+                        let row_0 = (by + dy) * w + bx;
+                        let row_p1 = (by + dy + 1) * w + bx;
+                        for dx in 1..(BLOCK - 1) {
+                            let gx_val = 0.5 * (y_plane[row_0 + dx + 1] - y_plane[row_0 + dx - 1]);
+                            let gy_val = 0.5 * (y_plane[row_p1 + dx] - y_plane[row_m1 + dx]);
+                            sxx += gx_val * gx_val;
+                            syy += gy_val * gy_val;
+                            sxy += gx_val * gy_val;
+                        }
+                    }
+                    let inv_int = 1.0 / (((BLOCK - 2) * (BLOCK - 2)) as f32);
+                    sxx *= inv_int;
+                    syy *= inv_int;
+                    sxy *= inv_int;
+                    let trace = sxx + syy;
+                    let diff = sxx - syy;
+                    let disc = (diff * diff + 4.0 * sxy * sxy).sqrt();
+                    let lambda_max = 0.5 * (trace + disc);
+                    let lambda_min = (0.5 * (trace - disc)).max(0.0);
 
-                    // Separable 2D DCT-II low-frequency 4x4 projection
-                    for (dy, dct_row) in row_dct.iter_mut().enumerate() {
-                        let row_off = (by + dy) * w + bx;
-                        for (u, dst_coeff) in dct_row.iter_mut().enumerate() {
-                            let basis = &cos_tbl[u];
-                            let mut acc = 0.0_f32;
-                            for dx in 0..BLOCK {
-                                acc += y_plane[row_off + dx] * basis[dx];
+                    if lambda_min >= 18.0 && (lambda_min / lambda_max.max(1e-6)) >= 0.10 {
+                        textured_grid[gy * grid_cols + gx] = true;
+
+                        // Separable 2D DCT-II low-frequency 4x4 projection
+                        for (dy, dct_row) in row_dct.iter_mut().enumerate() {
+                            let row_off = (by + dy) * w + bx;
+                            for (u, dst_coeff) in dct_row.iter_mut().enumerate() {
+                                let basis = &cos_tbl[u];
+                                let mut acc = 0.0_f32;
+                                for dx in 0..BLOCK {
+                                    acc += y_plane[row_off + dx] * basis[dx];
+                                }
+                                *dst_coeff = acc;
                             }
-                            *dst_coeff = acc;
                         }
-                    }
 
-                    // 7 low-frequency AC zig-zag coefficients (DC = mean_y * 16)
-                    const AC_ZIGZAG: [(usize, usize); 7] = [
-                        (0, 1),
-                        (1, 0),
-                        (1, 1),
-                        (0, 2),
-                        (2, 0),
-                        (1, 2),
-                        (2, 1),
-                    ];
-                    let mut raw = [0.0_f32; 10];
-                    // Place the 3 most shift-invariant channels (Y mean, Cb mean, Cr mean) first
-                    raw[0] = mean_y;
-                    raw[1] = sum_cb * inv_b2;
-                    raw[2] = sum_cr * inv_b2;
-                    for (fi, &(v, u)) in AC_ZIGZAG.iter().enumerate() {
-                        let basis = &cos_tbl[v];
-                        let mut acc = 0.0_f32;
-                        for (dy, row) in row_dct.iter().enumerate() {
-                            acc += row[u] * basis[dy];
+                        // 7 low-frequency AC zig-zag coefficients (DC = mean_y * 16)
+                        const AC_ZIGZAG: [(usize, usize); 7] = [
+                            (0, 1),
+                            (1, 0),
+                            (1, 1),
+                            (0, 2),
+                            (2, 0),
+                            (1, 2),
+                            (2, 1),
+                        ];
+                        let mut raw = [0.0_f32; 10];
+                        // Place the 3 most shift-invariant channels (Y mean, Cb mean, Cr mean) first
+                        raw[0] = mean_y;
+                        raw[1] = sum_cb * inv_b2;
+                        raw[2] = sum_cr * inv_b2;
+                        for (fi, &(v, u)) in AC_ZIGZAG.iter().enumerate() {
+                            let basis = &cos_tbl[v];
+                            let mut acc = 0.0_f32;
+                            for (dy, row) in row_dct.iter().enumerate() {
+                                acc += row[u] * basis[dy];
+                            }
+                            raw[3 + fi] = acc;
                         }
-                        raw[3 + fi] = acc;
-                    }
 
-                    blocks.push(BlockFeatures {
-                        x: bx as u16,
-                        y: by as u16,
-                        raw,
-                    });
+                        blocks.push(BlockFeatures {
+                            x: bx as u16,
+                            y: by as u16,
+                            raw,
+                        });
+                    }
                 }
             }
 
@@ -2020,7 +2615,12 @@ pub fn detect_copy_move(img: &RgbaImageBuffer) -> CopyMoveReport {
                 );
                 let rdx = rx2 as i32 - x1 as i32;
                 let rdy = ry2 as i32 - y1 as i32;
-                if rdx * rdx + rdy * rdy < MIN_SPATIAL_DIST_SQ || rmse >= MAX_PATCH_RMSE {
+                if rdx * rdx + rdy * rdy < MIN_SPATIAL_DIST_SQ || rmse > MAX_PATCH_RMSE {
+                    continue;
+                }
+
+                let zncc = patch_luma_zncc(&y_plane, w, x1 as usize, y1 as usize, rx2, ry2, BLOCK);
+                if zncc < MIN_WORK_ZNCC {
                     continue;
                 }
 
@@ -2049,6 +2649,24 @@ pub fn detect_copy_move(img: &RgbaImageBuffer) -> CopyMoveReport {
             summary_zh: "未检出成片一致位移的复制移动克隆区域。".to_string(),
             summary_en: "No coherent copy-move cloned regions were detected.".to_string(),
         };
+    }
+
+    // Track how many distinct non-nearby partner locations each block matches across the image.
+    // On periodic textures (brick/tile walls, blinds, grids), blocks match >= 3 distinct distant
+    // copies, whereas a genuine copy-move clone matches only 1 (or at most 2) destinations.
+    let mut block_partners: HashMap<(u16, u16), Vec<(u16, u16)>> = HashMap::new();
+    let mut record_partner = |a: (u16, u16), b: (u16, u16)| {
+        let entry = block_partners.entry(a).or_default();
+        let near_existing = entry
+            .iter()
+            .any(|&(px, py)| (px as i32 - b.0 as i32).abs() <= 10 && (py as i32 - b.1 as i32).abs() <= 10);
+        if !near_existing {
+            entry.push(b);
+        }
+    };
+    for c in &candidates {
+        record_partner((c.x1, c.y1), (c.x2, c.y2));
+        record_partner((c.x2, c.y2), (c.x1, c.y1));
     }
 
     // Group candidate pairs into quantized shift buckets (bin size 2px) and merge +/-1 neighbor bins
@@ -2121,7 +2739,7 @@ pub fn detect_copy_move(img: &RgbaImageBuffer) -> CopyMoveReport {
             continue;
         }
 
-        // Partition source blocks into spatially connected components (within 2 * STRIDE = 12px)
+        // Partition source blocks into spatially connected components (within 2 * STRIDE = 10px)
         let nodes: Vec<usize> = unique_src.values().copied().collect();
         let mut visited = vec![false; nodes.len()];
         let mut queue = VecDeque::new();
@@ -2203,7 +2821,10 @@ pub fn detect_copy_move(img: &RgbaImageBuffer) -> CopyMoveReport {
                             continue;
                         }
                         let rmse = patch_rgb_rmse(work, sx, sy, tx as usize, ty as usize, BLOCK);
-                        if rmse < MAX_PATCH_RMSE {
+                        if rmse <= MAX_PATCH_RMSE
+                            && patch_luma_zncc(&y_plane, w, sx, sy, tx as usize, ty as usize, BLOCK)
+                                >= MIN_WORK_ZNCC
+                        {
                             grown_visited[nidx] = true;
                             grow_q.push_back((nx, ny));
                             grown_blocks.push((sx as u32, sy as u32, tx as u32, ty as u32, rmse));
@@ -2238,7 +2859,7 @@ pub fn detect_copy_move(img: &RgbaImageBuffer) -> CopyMoveReport {
 
             let block_count = grown_blocks.len();
             let mean_rmse = rmse_sum / block_count.max(1) as f32;
-            if block_count < MIN_CLUSTER_BLOCKS || mean_rmse >= MAX_PATCH_RMSE {
+            if block_count < MIN_CLUSTER_BLOCKS || mean_rmse > MAX_PATCH_RMSE {
                 continue;
             }
 
@@ -2246,40 +2867,182 @@ pub fn detect_copy_move(img: &RgbaImageBuffer) -> CopyMoveReport {
             let sw_h = max_sy.saturating_sub(min_sy);
             let dw_w = max_dx.saturating_sub(min_dx);
             let dw_h = max_dy.saturating_sub(min_dy);
-            let box_w = sw_w.max(dw_w);
-            let box_h = sw_h.max(dw_h);
-
-            // Reject self-overlapping periodic matches where source and destination largely coincide
-            if rect_iou((min_sx, min_sy, box_w, box_h), (min_dx, min_dy, box_w, box_h)) > 0.35 {
+            // Require genuinely 2D cluster bounding box (reject 1-block-thin strips/edges)
+            if sw_w < MIN_CLUSTER_BBOX_DIM
+                || sw_h < MIN_CLUSTER_BBOX_DIM
+                || dw_w < MIN_CLUSTER_BBOX_DIM
+                || dw_h < MIN_CLUSTER_BBOX_DIM
+            {
                 continue;
             }
+
+            let box_w = sw_w.min(dw_w);
+            let box_h = sw_h.min(dw_h);
+            let src_work_rect = (min_sx, min_sy, box_w, box_h);
+            let dst_work_rect = (min_dx, min_dy, box_w, box_h);
+
+            // Non-overlapping guard: reject self-overlapping or touching patches
+            if rect_iou(src_work_rect, dst_work_rect) > 0.02
+                || rect_overlap_ratio(expand_rect(src_work_rect, 2), expand_rect(dst_work_rect, 2))
+                    > 0.10
+            {
+                continue;
+            }
+
+            // Build boolean pixel coverage mask of grown_blocks within (box_w x box_h)
+            let bw_u = box_w as usize;
+            let bh_u = box_h as usize;
+            let mut block_mask = vec![false; bw_u * bh_u];
+            for &(sx, sy, _, _, _) in &grown_blocks {
+                let rel_x0 = (sx.saturating_sub(min_sx) as usize).min(bw_u);
+                let rel_y0 = (sy.saturating_sub(min_sy) as usize).min(bh_u);
+                let rel_x1 = (rel_x0 + BLOCK).min(bw_u);
+                let rel_y1 = (rel_y0 + BLOCK).min(bh_u);
+                for my in rel_y0..rel_y1 {
+                    let row = my * bw_u;
+                    for mx in rel_x0..rel_x1 {
+                        block_mask[row + mx] = true;
+                    }
+                }
+            }
+
+            // Anti-periodicity guard 1: reject clusters whose seed blocks match >= 3 distinct
+            // non-nearby locations across the image (periodic brick/tile walls, fences, UI grids).
+            let multi_copy_seeds = comp
+                .iter()
+                .filter(|&&ci| {
+                    let c = candidates[ci];
+                    let cnt1 = block_partners
+                        .get(&(c.x1, c.y1))
+                        .map_or(0, Vec::len);
+                    let cnt2 = block_partners
+                        .get(&(c.x2, c.y2))
+                        .map_or(0, Vec::len);
+                    cnt1.max(cnt2) >= 3
+                })
+                .count();
+            if multi_copy_seeds * 2 >= comp.len() {
+                for &ci in &comp {
+                    used_candidate[ci] = true;
+                }
+                continue;
+            }
+
+            // Anti-periodicity guard 2: reject if a third copy exists at dst + shift,
+            // src - shift, or a harmonic sub-shift src + shift / div (bricks, tiles, blinds, UI lists).
+            let shift_x = min_dx as i32 - min_sx as i32;
+            let shift_y = min_dy as i32 - min_sy as i32;
+            let periodic_fwd = lattice_probe_matches(
+                work,
+                &y_plane,
+                &block_mask,
+                bw_u,
+                bh_u,
+                min_sx as usize,
+                min_sy as usize,
+                min_dx as i32 + shift_x,
+                min_dy as i32 + shift_y,
+            );
+            if periodic_fwd {
+                for &ci in &comp {
+                    used_candidate[ci] = true;
+                }
+                continue;
+            }
+            let periodic_bwd = lattice_probe_matches(
+                work,
+                &y_plane,
+                &block_mask,
+                bw_u,
+                bh_u,
+                min_dx as usize,
+                min_dy as usize,
+                min_sx as i32 - shift_x,
+                min_sy as i32 - shift_y,
+            );
+            if periodic_bwd {
+                for &ci in &comp {
+                    used_candidate[ci] = true;
+                }
+                continue;
+            }
+            let mut periodic_harmonic = false;
+            for div in 2..=4i32 {
+                let sub_x = shift_x / div;
+                let sub_y = shift_y / div;
+                if sub_x.abs().max(sub_y.abs()) < 12 {
+                    continue;
+                }
+                if lattice_probe_matches(
+                    work,
+                    &y_plane,
+                    &block_mask,
+                    bw_u,
+                    bh_u,
+                    min_sx as usize,
+                    min_sy as usize,
+                    min_sx as i32 + sub_x,
+                    min_sy as i32 + sub_y,
+                ) {
+                    periodic_harmonic = true;
+                    break;
+                }
+            }
+            if periodic_harmonic {
+                for &ci in &comp {
+                    used_candidate[ci] = true;
+                }
+                continue;
+            }
+
+            // Map back to original full-resolution image and run strict full-res verification
+            let orig_src_x = ((min_sx as f32) * scale_x)
+                .round()
+                .clamp(0.0, img.width.saturating_sub(1) as f32) as u32;
+            let orig_src_y = ((min_sy as f32) * scale_y)
+                .round()
+                .clamp(0.0, img.height.saturating_sub(1) as f32) as u32;
+            let orig_dst_x = ((min_dx as f32) * scale_x)
+                .round()
+                .clamp(0.0, img.width.saturating_sub(1) as f32) as u32;
+            let orig_dst_y = ((min_dy as f32) * scale_y)
+                .round()
+                .clamp(0.0, img.height.saturating_sub(1) as f32) as u32;
+            let max_orig_w = img.width.saturating_sub(orig_src_x.max(orig_dst_x));
+            let max_orig_h = img.height.saturating_sub(orig_src_y.max(orig_dst_y));
+            let orig_w_box = ((box_w as f32) * scale_x).round().clamp(0.0, max_orig_w as f32) as u32;
+            let orig_h_box = ((box_h as f32) * scale_y).round().clamp(0.0, max_orig_h as f32) as u32;
+
+            let Some(vr) = verify_fullres_clone_pair(
+                img,
+                &block_mask,
+                bw_u,
+                bh_u,
+                scale_x,
+                scale_y,
+                orig_src_x,
+                orig_src_y,
+                orig_dst_x,
+                orig_dst_y,
+                orig_w_box,
+                orig_h_box,
+            ) else {
+                continue;
+            };
 
             for &ci in &comp {
                 used_candidate[ci] = true;
             }
 
-            let orig_src_x = ((min_sx as f32) * scale_x).round() as u32;
-            let orig_src_y = ((min_sy as f32) * scale_y).round() as u32;
-            let orig_dst_x = ((min_dx as f32) * scale_x).round() as u32;
-            let orig_dst_y = ((min_dy as f32) * scale_y).round() as u32;
-            let orig_w_box = ((box_w as f32) * scale_x)
-                .round()
-                .max(1.0)
-                .min(img.width.saturating_sub(orig_src_x.max(orig_dst_x)).max(1) as f32)
-                as u32;
-            let orig_h_box = ((box_h as f32) * scale_y)
-                .round()
-                .max(1.0)
-                .min(img.height.saturating_sub(orig_src_y.max(orig_dst_y)).max(1) as f32)
-                as u32;
-
-            let similarity = (100.0 * (1.0 - mean_rmse / 48.0)).clamp(0.0, 100.0);
+            let rmse_sim = (1.0 - vr.full_rmse / 32.0).clamp(0.0, 1.0);
+            let similarity =
+                (100.0 * (0.55 * rmse_sim + 0.45 * vr.full_zncc.clamp(0.0, 1.0))).clamp(0.0, 100.0);
 
             raw_matches.push(CopyMoveMatch {
                 src_x: orig_src_x,
                 src_y: orig_src_y,
-                dst_x: orig_dst_x,
-                dst_y: orig_dst_y,
+                dst_x: vr.aligned_dst_x,
+                dst_y: vr.aligned_dst_y,
                 width: orig_w_box,
                 height: orig_h_box,
                 block_count,
@@ -2329,13 +3092,21 @@ pub fn detect_copy_move(img: &RgbaImageBuffer) -> CopyMoveReport {
     let anomaly_score = if matches.is_empty() {
         0.0
     } else {
+        let img_area = ((img.width as f64) * (img.height as f64)).max(1.0);
+        let verified_area: f64 = matches
+            .iter()
+            .map(|m| (m.width as f64) * (m.height as f64))
+            .sum();
+        let verified_area_ratio = (verified_area / img_area).clamp(0.0, 0.5) as f32;
         let best_sim = matches
             .iter()
             .map(|m| m.similarity)
             .fold(0.0_f32, f32::max);
-        let block_factor = ((total_cloned_blocks as f32).sqrt() * 14.0).clamp(0.0, 50.0);
-        let sim_factor = ((best_sim - 70.0).max(0.0) * 1.1).clamp(0.0, 32.0);
-        (26.0 + block_factor + sim_factor).clamp(0.0, 99.0)
+        let block_term =
+            ((total_cloned_blocks.saturating_sub(4) as f32).sqrt() * 8.5).clamp(0.0, 42.0);
+        let area_term = ((verified_area_ratio / 0.04).sqrt() * 20.0).clamp(0.0, 26.0);
+        let sim_term = ((best_sim - 85.0).max(0.0) * 1.6).clamp(0.0, 24.0);
+        (10.0 + block_term + area_term + sim_term).clamp(0.0, 99.0)
     };
 
     let (summary_zh, summary_en) = if !matches.is_empty() {
@@ -2684,6 +3455,274 @@ pub fn compare_exif_thumbnail(
 }
 
 // ===========================================================================
+// 5. Neural Local & Face Heatmap Canvas Overlay Renderer
+// ===========================================================================
+
+/// Renders a dimmed copy of `base` overlaid with:
+/// - A smooth feathered amber-to-coral heatmap for suspicious local scan tiles (`fake_prob >= 0.35`),
+///   leaving authentic background regions clear.
+/// - Crisp thick bounding boxes around every detected face (teal `< 0.40`, amber `0.40..0.65`,
+///   bright coral-red double border `>= 0.65`) plus a compact top-left confidence gauge bar.
+pub fn render_neural_local_overlay(
+    base: &RgbaImageBuffer,
+    ensemble: &NeuralEnsembleReport,
+) -> RgbaImageBuffer {
+    if !is_valid_buffer(base) {
+        return RgbaImageBuffer::new_transparent(base.width, base.height);
+    }
+
+    let w = base.width as usize;
+    let h = base.height as usize;
+    let mut out = RgbaImageBuffer::new_transparent(base.width, base.height);
+
+    const SLATE_BG: [u8; 3] = [14, 20, 32];
+    const TEAL_SAFE: [u8; 3] = [16, 185, 129];
+    const AMBER_WARN: [u8; 3] = [245, 158, 11];
+    const CORAL_ALERT: [u8; 3] = [244, 63, 94];
+    const DARK_CASING: [u8; 3] = [10, 15, 28];
+
+    // 1. Dim original image gently toward dark forensic slate so overlays pop cleanly
+    for i in 0..(w * h) {
+        let off = i * 4;
+        let a = base.pixels[off + 3] as f32 / 255.0;
+        let inv_a = 1.0 - a;
+        let r = base.pixels[off] as f32 * a + SLATE_BG[0] as f32 * inv_a;
+        let g = base.pixels[off + 1] as f32 * a + SLATE_BG[1] as f32 * inv_a;
+        let b = base.pixels[off + 2] as f32 * a + SLATE_BG[2] as f32 * inv_a;
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        out.pixels[off] = (SLATE_BG[0] as f32 * 0.34 + r * 0.56 + lum * 0.08)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        out.pixels[off + 1] = (SLATE_BG[1] as f32 * 0.34 + g * 0.56 + lum * 0.08)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        out.pixels[off + 2] = (SLATE_BG[2] as f32 * 0.34 + b * 0.56 + lum * 0.09)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        out.pixels[off + 3] = 255;
+    }
+
+    // 2. Soft feathered tile heatmap for tiles with fake_prob >= 0.35 (leaving real background clear)
+    let mut heat_level = vec![0.0_f32; w * h];
+    let mut heat_alpha = vec![0.0_f32; w * h];
+    let mut any_hot_tile = false;
+
+    for tile in &ensemble.local_tiles {
+        let prob = if tile.fake_prob.is_finite() {
+            tile.fake_prob.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if prob < 0.35 || tile.width == 0 || tile.height == 0 {
+            continue;
+        }
+        let x0 = tile.x.min(base.width) as usize;
+        let y0 = tile.y.min(base.height) as usize;
+        let x1 = tile.x.saturating_add(tile.width).min(base.width) as usize;
+        let y1 = tile.y.saturating_add(tile.height).min(base.height) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        any_hot_tile = true;
+
+        let t = ((prob - 0.35) / 0.65).clamp(0.0, 1.0);
+        let max_tile_alpha = 0.14 + 0.44 * t;
+        let rw = (x1 - x0) as f32;
+        let rh = (y1 - y0) as f32;
+        let fx_margin = (rw * 0.14).clamp(1.0, 28.0);
+        let fy_margin = (rh * 0.14).clamp(1.0, 28.0);
+
+        for py in y0..y1 {
+            let dy_top = (py - y0) as f32 + 0.5;
+            let dy_bot = (y1 - py) as f32 - 0.5;
+            let wy = (dy_top.min(dy_bot) / fy_margin).clamp(0.0, 1.0);
+            // Smoothstep feathering for clean tile blending
+            let sy = wy * wy * (3.0 - 2.0 * wy);
+            for px in x0..x1 {
+                let dx_left = (px - x0) as f32 + 0.5;
+                let dx_right = (x1 - px) as f32 - 0.5;
+                let wx = (dx_left.min(dx_right) / fx_margin).clamp(0.0, 1.0);
+                let sx = wx * wx * (3.0 - 2.0 * wx);
+
+                let idx = py * w + px;
+                let a = max_tile_alpha * sx * sy;
+                if a > heat_alpha[idx] {
+                    heat_alpha[idx] = a;
+                }
+                if t > heat_level[idx] {
+                    heat_level[idx] = t;
+                }
+            }
+        }
+    }
+
+    if any_hot_tile {
+        for py in 0..h {
+            for px in 0..w {
+                let idx = py * w + px;
+                let a = heat_alpha[idx];
+                if a > 0.002 {
+                    let col = lerp_rgb(AMBER_WARN, CORAL_ALERT, heat_level[idx]);
+                    blend_pixel(&mut out, px as i32, py as i32, col, a);
+                }
+            }
+        }
+    }
+
+    let min_dim = base.width.min(base.height);
+    let tile_border_t = (min_dim / 300).clamp(1, 3);
+    for tile in &ensemble.local_tiles {
+        if !tile.is_face_region && tile.fake_prob >= 0.65 && tile.width > 0 && tile.height > 0 {
+            draw_rect_outline(
+                &mut out,
+                (tile.x, tile.y, tile.width, tile.height),
+                tile_border_t,
+                CORAL_ALERT,
+                0.78,
+            );
+        }
+    }
+
+    // 3. Crisp thick face bounding boxes + confidence indicator bar
+    let thickness = (min_dim / 160).clamp(2, 6);
+    for face in &ensemble.detected_faces {
+        if face.width == 0 || face.height == 0 {
+            continue;
+        }
+        let fx = face.x.min(base.width.saturating_sub(1));
+        let fy = face.y.min(base.height.saturating_sub(1));
+        let fw = face.width.min(base.width.saturating_sub(fx));
+        let fh = face.height.min(base.height.saturating_sub(fy));
+        if fw == 0 || fh == 0 {
+            continue;
+        }
+
+        let prob = if face.best_fake_prob.is_finite() {
+            face.best_fake_prob.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // Gently lift original pixel clarity inside the face box so details remain inspectable
+        for py in fy..fy.saturating_add(fh).min(base.height) {
+            for px in fx..fx.saturating_add(fw).min(base.width) {
+                let off = (py as usize * w + px as usize) * 4;
+                let orig = [base.pixels[off], base.pixels[off + 1], base.pixels[off + 2]];
+                blend_pixel(&mut out, px as i32, py as i32, orig, 0.28);
+            }
+        }
+
+        let (border_color, inner_tint_alpha, is_double_border) = if prob < 0.40 {
+            (TEAL_SAFE, 0.06_f32, false)
+        } else if prob < 0.65 {
+            (AMBER_WARN, 0.11_f32, false)
+        } else {
+            (CORAL_ALERT, 0.15_f32, true)
+        };
+
+        fill_rect_tint(&mut out, fx, fy, fw, fh, border_color, inner_tint_alpha);
+
+        // 1px dark outer casing for crisp readability against any background tone
+        if fx > 0 && fy > 0 {
+            draw_rect_outline(
+                &mut out,
+                (
+                    fx.saturating_sub(1),
+                    fy.saturating_sub(1),
+                    fw.saturating_add(2).min(base.width.saturating_sub(fx.saturating_sub(1))),
+                    fh.saturating_add(2).min(base.height.saturating_sub(fy.saturating_sub(1))),
+                ),
+                1,
+                DARK_CASING,
+                0.85,
+            );
+        }
+
+        // Primary thick border
+        draw_rect_outline(&mut out, (fx, fy, fw, fh), thickness, border_color, 0.96);
+
+        // High-risk (>= 0.65): double border (dark separator + inner bright coral-red border)
+        if is_double_border {
+            let inset = thickness.saturating_add(2);
+            if fw > inset.saturating_mul(2) + 4 && fh > inset.saturating_mul(2) + 4 {
+                let dark_inset = thickness;
+                draw_rect_outline(
+                    &mut out,
+                    (
+                        fx + dark_inset,
+                        fy + dark_inset,
+                        fw - dark_inset.saturating_mul(2),
+                        fh - dark_inset.saturating_mul(2),
+                    ),
+                    2,
+                    DARK_CASING,
+                    0.82,
+                );
+                let inner_t = (thickness / 2).max(2);
+                draw_rect_outline(
+                    &mut out,
+                    (
+                        fx + inset,
+                        fy + inset,
+                        fw - inset.saturating_mul(2),
+                        fh - inset.saturating_mul(2),
+                    ),
+                    inner_t,
+                    CORAL_ALERT,
+                    0.96,
+                );
+            }
+        }
+
+        // Compact top-left confidence badge indicator bar (above box if room, else inside top-left)
+        let bar_h = (min_dim / 44).clamp(6, 13);
+        let bar_w = (fw.saturating_mul(7) / 10)
+            .clamp(22, 132)
+            .min(base.width.saturating_sub(2));
+        if bar_w >= 8 && bar_h >= 4 {
+            let (bx, by) = if fy >= bar_h.saturating_add(4) {
+                (
+                    fx.min(base.width.saturating_sub(bar_w)),
+                    fy.saturating_sub(bar_h.saturating_add(3)),
+                )
+            } else {
+                let pad = if is_double_border {
+                    thickness.saturating_add(5)
+                } else {
+                    thickness.saturating_add(2)
+                };
+                (
+                    fx.saturating_add(pad).min(base.width.saturating_sub(bar_w)),
+                    fy.saturating_add(pad).min(base.height.saturating_sub(bar_h)),
+                )
+            };
+
+            // Dark badge track
+            fill_rect_tint(&mut out, bx, by, bar_w, bar_h, DARK_CASING, 0.88);
+            draw_rect_outline(&mut out, (bx, by, bar_w, bar_h), 1, border_color, 0.90);
+
+            // Confidence fill bar inside track (min 2px sliver so even low scores read cleanly)
+            let inner_w = bar_w.saturating_sub(4);
+            let inner_h = bar_h.saturating_sub(4).max(2);
+            if inner_w > 0 {
+                let fill_w = ((inner_w as f32) * prob).round().clamp(2.0, inner_w as f32) as u32;
+                fill_rect_tint(
+                    &mut out,
+                    bx.saturating_add(2),
+                    by.saturating_add(2),
+                    fill_w,
+                    inner_h,
+                    border_color,
+                    0.96,
+                );
+            }
+        }
+    }
+
+    out
+}
+
+// ===========================================================================
 // Unit Tests
 // ===========================================================================
 
@@ -2848,10 +3887,42 @@ mod tests {
         assert!(grad_rep.anomaly_score < 20.0);
     }
 
-    /// Builds a realistic non-repeating textured scene (distinct color/shape regions + unique noise)
-    /// so unmodified scenes have no globally repeating periodic wave artifacts.
+    /// Builds a realistic non-repeating photographic textured scene (distinct macro color/lighting,
+    /// multi-scale organic 2D value noise, and realistic luminance camera grain) so unmodified scenes
+    /// have no periodic wave artifacts while surviving both downscaling and JPEG Q=90 compression.
     fn make_non_periodic_scene(w: u32, h: u32, seed: u64) -> RgbaImageBuffer {
         let mut rng = XorShift64(seed);
+        // Coarse (8px) + fine (3px) non-repeating 2D value-noise grids for multi-scale photo texture
+        let make_grid = |cell: usize, amp: f32, rng: &mut XorShift64| -> (usize, usize, Vec<f32>) {
+            let gw = (w as usize / cell) + 3;
+            let gh = (h as usize / cell) + 3;
+            let mut data = vec![0.0_f32; gw * gh];
+            for v in &mut data {
+                *v = (rng.next_f32() - 0.5) * amp;
+            }
+            (gw, gh, data)
+        };
+        let (gw8, _gh8, c8_r) = make_grid(8, 84.0, &mut rng);
+        let (_, _, c8_g) = make_grid(8, 84.0, &mut rng);
+        let (_, _, c8_b) = make_grid(8, 84.0, &mut rng);
+        let (gw3, _gh3, c3_y) = make_grid(3, 72.0, &mut rng);
+
+        let sample_grid = |grid: &[f32], gw: usize, cell: f32, x: u32, y: u32| -> f32 {
+            let fx = (x as f32) / cell;
+            let fy = (y as f32) / cell;
+            let x0 = fx.floor() as usize;
+            let y0 = fy.floor() as usize;
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let v00 = grid[y0 * gw + x0];
+            let v10 = grid[y0 * gw + x0 + 1];
+            let v01 = grid[(y0 + 1) * gw + x0];
+            let v11 = grid[(y0 + 1) * gw + x0 + 1];
+            let top = v00 * (1.0 - tx) + v10 * tx;
+            let bot = v01 * (1.0 - tx) + v11 * tx;
+            top * (1.0 - ty) + bot * ty
+        };
+
         let mut buf = RgbaImageBuffer::new_transparent(w, h);
         let wf = w.max(1) as f32;
         let hf = h.max(1) as f32;
@@ -2859,21 +3930,28 @@ mod tests {
             let ny = y as f32 / hf;
             for x in 0..w {
                 let nx = x as f32 / wf;
-                // Spatially varying non-repeating macro lighting + multi-center organic blobs
                 let d1 = ((nx - 0.25).powi(2) + (ny - 0.30).powi(2)).sqrt();
                 let d2 = ((nx - 0.72).powi(2) + (ny - 0.65).powi(2)).sqrt();
                 let d3 = ((nx - 0.60).powi(2) + (ny - 0.22).powi(2)).sqrt();
-                let blob1 = (-d1 * d1 * 18.0).exp() * 95.0;
-                let blob2 = (-d2 * d2 * 14.0).exp() * 85.0;
-                let blob3 = (-d3 * d3 * 24.0).exp() * 75.0;
-                // Unique high-frequency non-repeating pixel texture
-                let n1 = (rng.next_f32() - 0.5) * 70.0;
-                let n2 = (rng.next_f32() - 0.5) * 70.0;
-                let n3 = (rng.next_f32() - 0.5) * 70.0;
+                let blob1 = (-d1 * d1 * 18.0).exp() * 76.0;
+                let blob2 = (-d2 * d2 * 14.0).exp() * 72.0;
+                let blob3 = (-d3 * d3 * 24.0).exp() * 62.0;
 
-                let r = (55.0 + nx * 110.0 + blob1 - blob2 * 0.4 + n1).clamp(0.0, 255.0) as u8;
-                let g = (50.0 + ny * 105.0 + blob2 + blob3 * 0.5 + n2).clamp(0.0, 255.0) as u8;
-                let b = (145.0 - nx * 70.0 + blob3 - blob1 * 0.3 + n3).clamp(0.0, 255.0) as u8;
+                let mr = sample_grid(&c8_r, gw8, 8.0, x, y);
+                let mg = sample_grid(&c8_g, gw8, 8.0, x, y);
+                let mb = sample_grid(&c8_b, gw8, 8.0, x, y);
+                let fine_y = sample_grid(&c3_y, gw3, 3.0, x, y);
+                // Realistic correlated luminance sensor grain + subtle chroma jitter
+                let luma_grain = (rng.next_f32() - 0.5) * 14.0;
+                let cr_jit = (rng.next_f32() - 0.5) * 4.0;
+                let cb_jit = (rng.next_f32() - 0.5) * 4.0;
+
+                let r = (72.0 + nx * 88.0 + blob1 - blob2 * 0.4 + mr + fine_y + luma_grain + cr_jit)
+                    .clamp(0.0, 255.0) as u8;
+                let g = (68.0 + ny * 84.0 + blob2 + blob3 * 0.5 + mg + fine_y + luma_grain)
+                    .clamp(0.0, 255.0) as u8;
+                let b = (138.0 - nx * 56.0 + blob3 - blob1 * 0.3 + mb + fine_y + luma_grain + cb_jit)
+                    .clamp(0.0, 255.0) as u8;
                 buf.set_pixel(x, y, [r, g, b, 255]);
             }
         }
@@ -3075,5 +4153,175 @@ mod tests {
 
         let overlay = render_copy_move_overlay(&big, &rep);
         assert_eq!((overlay.width, overlay.height), (640, 480));
+    }
+
+    #[test]
+    fn copy_move_zero_false_positives_on_periodic_wall_1d_anime_edges_and_ui_buttons() {
+        // 1. Synthetic periodic brick / tile wall (repeating 36x20 textured bricks on a lattice)
+        let mut brick_tile = RgbaImageBuffer::new_transparent(36, 20);
+        let mut rng = XorShift64(0xB1C4_2026_7788_99AA);
+        for y in 0..20u32 {
+            for x in 0..36u32 {
+                let is_mortar = y < 2 || x < 2;
+                let grain = (rng.next_f32() - 0.5) * 34.0;
+                let px = if is_mortar {
+                    [
+                        (185.0 + grain * 0.4).clamp(0.0, 255.0) as u8,
+                        (182.0 + grain * 0.4).clamp(0.0, 255.0) as u8,
+                        (176.0 + grain * 0.4).clamp(0.0, 255.0) as u8,
+                        255,
+                    ]
+                } else {
+                    let shade = ((x as f32 * 0.35).sin() * 14.0) + ((y as f32 * 0.5).cos() * 12.0);
+                    [
+                        (168.0 + shade + grain).clamp(0.0, 255.0) as u8,
+                        (78.0 + shade * 0.6 + grain * 0.8).clamp(0.0, 255.0) as u8,
+                        (56.0 + shade * 0.5 + grain * 0.7).clamp(0.0, 255.0) as u8,
+                        255,
+                    ]
+                };
+                brick_tile.set_pixel(x, y, px);
+            }
+        }
+        let mut wall = RgbaImageBuffer::new_transparent(288, 200);
+        for y in 0..200u32 {
+            let row_shift = if (y / 20) % 2 == 1 { 18 } else { 0 };
+            for x in 0..288u32 {
+                let px = brick_tile.get_pixel((x + row_shift) % 36, y % 20).unwrap();
+                wall.set_pixel(x, y, px);
+            }
+        }
+        let wall_rep = detect_copy_move(&wall);
+        assert!(
+            wall_rep.matches.is_empty(),
+            "periodic brick wall produced copy-move false positive: {wall_rep:?}"
+        );
+        assert_eq!(wall_rep.anomaly_score, 0.0);
+
+        // 2. Synthetic 1D edges / diagonal contours / anime-style flat-shaded scene with crisp outlines
+        let mut anime = RgbaImageBuffer::new_transparent(256, 256);
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                let fx = x as f32;
+                let fy = y as f32;
+                // Smooth pastel sky + flat-shaded character hair/shoulder planes + crisp dark 1D lineart
+                let mut col = [
+                    (235.0 - fy * 0.12) as u8,
+                    (218.0 - fy * 0.10) as u8,
+                    (242.0 - fx * 0.06) as u8,
+                    255,
+                ];
+                // Diagonal hair contour boundary (1D edge across image)
+                let d_diag1 = (fx * 0.7 - fy + 48.0).abs();
+                let d_diag2 = (fx * 0.7 - fy - 12.0).abs();
+                let d_diag3 = (fx * 0.7 - fy - 72.0).abs();
+                if fx * 0.7 - fy + 48.0 < 0.0 {
+                    col = [72, 64, 118, 255]; // flat-shaded hair shadow
+                } else if fx * 0.7 - fy - 12.0 < 0.0 {
+                    col = [252, 224, 205, 255]; // flat-shaded skin
+                }
+                if d_diag1 < 2.2 || d_diag2 < 2.2 || d_diag3 < 2.2 {
+                    col = [32, 24, 42, 255]; // crisp anime outline
+                }
+                anime.set_pixel(x, y, col);
+            }
+        }
+        let anime_rep = detect_copy_move(&anime);
+        assert!(
+            anime_rep.matches.is_empty(),
+            "1D diagonal contour / anime flat-shaded scene produced false positive: {anime_rep:?}"
+        );
+        assert_eq!(anime_rep.anomaly_score, 0.0);
+
+        // 3. Synthetic UI screenshot with 4 repeated identical cards/buttons & crisp glyph bars
+        let mut ui = RgbaImageBuffer::new_transparent(360, 220);
+        for px in ui.pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&[246, 247, 250, 255]);
+        }
+        for card_idx in 0..4u32 {
+            let cx = 16 + (card_idx % 2) * 172;
+            let cy = 18 + (card_idx / 2) * 98;
+            for dy in 0..76u32 {
+                for dx in 0..148u32 {
+                    let is_border = dx < 2 || dy < 2 || dx >= 146 || dy >= 74;
+                    let is_icon = (12..36).contains(&dx) && (20..44).contains(&dy);
+                    let is_text1 = (46..126).contains(&dx) && (24..30).contains(&dy) && (dx % 7 != 0);
+                    let is_text2 = (46..108).contains(&dx) && (38..43).contains(&dy) && (dx % 6 != 0);
+                    let is_btn = (92..136).contains(&dx) && (52..66).contains(&dy);
+                    let px = if is_border {
+                        [208, 214, 224, 255]
+                    } else if is_icon {
+                        if (dx + dy) % 5 == 0 {
+                            [255, 255, 255, 255]
+                        } else {
+                            [59, 130, 246, 255]
+                        }
+                    } else if is_text1 {
+                        [30, 41, 59, 255]
+                    } else if is_text2 {
+                        [100, 116, 139, 255]
+                    } else if is_btn {
+                        [16, 185, 129, 255]
+                    } else {
+                        [255, 255, 255, 255]
+                    };
+                    ui.set_pixel(cx + dx, cy + dy, px);
+                }
+            }
+        }
+        let ui_rep = detect_copy_move(&ui);
+        assert!(
+            ui_rep.matches.is_empty(),
+            "synthetic UI screenshot with repeated cards produced false positive: {ui_rep:?}"
+        );
+        assert_eq!(ui_rep.anomaly_score, 0.0);
+    }
+
+    #[test]
+    fn copy_move_detects_genuine_clone_in_lossless_png_and_jpeg_q90() {
+        let mut scene = make_non_periodic_scene(288, 288, 0x3141_5926_5358_9793);
+        let clean = detect_copy_move(&scene);
+        assert!(
+            clean.matches.is_empty(),
+            "clean photographic scene produced false positive: {clean:?}"
+        );
+
+        // Clone a 56x56 rich 2D patch from (32, 36) to non-aligned (173, 165)
+        let (src_x, src_y) = (32u32, 36u32);
+        let (dst_x, dst_y) = (173u32, 165u32);
+        let (pw, ph) = (56u32, 56u32);
+        for dy in 0..ph {
+            for dx in 0..pw {
+                let px = scene.get_pixel(src_x + dx, src_y + dy).unwrap();
+                scene.set_pixel(dst_x + dx, dst_y + dy, px);
+            }
+        }
+
+        // 1. Lossless PNG clone must be detected with high accuracy
+        let png_rep = detect_copy_move(&scene);
+        assert!(
+            !png_rep.matches.is_empty(),
+            "failed to detect genuine lossless copy-move clone: {png_rep:?}"
+        );
+        let top_png = &png_rep.matches[0];
+        assert!(top_png.similarity >= 98.5, "top_png={top_png:?}");
+        assert!((top_png.src_x as i32 - src_x as i32).abs() <= 14);
+        assert!((top_png.src_y as i32 - src_y as i32).abs() <= 14);
+        assert!((top_png.dst_x as i32 - dst_x as i32).abs() <= 14);
+        assert!((top_png.dst_y as i32 - dst_y as i32).abs() <= 14);
+
+        // 2. JPEG Q=90 re-compressed clone must STILL be detected accurately
+        let jpeg90 = jpeg_roundtrip_rgba(&scene, 90);
+        let jpg_rep = detect_copy_move(&jpeg90);
+        assert!(
+            !jpg_rep.matches.is_empty(),
+            "failed to detect genuine JPEG Q=90 re-compressed copy-move clone: {jpg_rep:?}"
+        );
+        let top_jpg = &jpg_rep.matches[0];
+        assert!(top_jpg.similarity >= 88.0, "top_jpg={top_jpg:?}");
+        assert!((top_jpg.src_x as i32 - src_x as i32).abs() <= 14);
+        assert!((top_jpg.src_y as i32 - src_y as i32).abs() <= 14);
+        assert!((top_jpg.dst_x as i32 - dst_x as i32).abs() <= 14);
+        assert!((top_jpg.dst_y as i32 - dst_y as i32).abs() <= 14);
     }
 }

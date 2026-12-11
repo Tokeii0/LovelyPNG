@@ -18,11 +18,12 @@ use lovely_png_core::similarity::{
 };
 use lovely_png_core::{
     AiCanvasVisualMode, AiDetectionReport, ChannelView, ChunkId, ChunkType, ColorType,
-    DecodeOutput, DeepSearchTarget, ImageSourceFormat, OrderEffectNote, PixelInspectorSample,
-    PixelStegoLocation, PngDocument, PresetBlockKind, PreviewOptions, RepairActionLog,
-    RepairDiagnosis, RgbaImageBuffer, StegoOverlayVisualMode, ValidationSeverity, ai_detect, apng,
-    apply_preset_block_to_doc, auto_repair_png, decode_document, decode_document_fast_preview,
-    diagnose_png_repair, forensics, inspect_pixel, list_preset_blocks, render_diff_heatmap, repair,
+    DecodeOutput, DeepSearchTarget, EnsembleRecommendationKind, ImageSourceFormat,
+    NeuralEnsembleReport, OrderEffectNote, PixelInspectorSample, PixelStegoLocation, PngDocument,
+    PresetBlockKind, PreviewOptions, RepairActionLog, RepairDiagnosis, RgbaImageBuffer,
+    StegoOverlayVisualMode, ValidationSeverity, ai_detect, apng, apply_preset_block_to_doc,
+    auto_repair_png, decode_document, decode_document_fast_preview, diagnose_png_repair, forensics,
+    inspect_pixel, list_preset_blocks, render_diff_heatmap, repair,
 };
 
 use crate::components::bento::{bento_vdivider, floating_pill_bar, pill_badge, status_dot};
@@ -36,8 +37,8 @@ use crate::i18n::{Lang, filter_short_name, format_bytes, tr};
 use crate::state::{
     ActiveStegoSpotlight, AppStore, CanvasOverlayMode, CompareMode, CompareSimilaritySummary,
     DocumentTab, DragInsertionTone, DraggedApngFrame, DraggedPresetBlock, ForensicCanvasOverlay,
-    HoverPreviewEffect, LIVE_ALIGN_MAX_DIM, LiveDimensionAlign, LiveDragPreview, ToolRailTab,
-    detect_image_format,
+    HoverPreviewEffect, LIVE_ALIGN_MAX_DIM, LiveDimensionAlign, LiveDragPreview, PendingAppAction,
+    ToolRailTab, detect_image_format,
 };
 use crate::theme::{
     RADIUS_CARD, RADIUS_PILL, ThemeColors, mono_font, ui_font_medium, ui_font_semibold,
@@ -122,6 +123,30 @@ impl HoverPreviewBuild {
     }
 }
 
+/// Compact snapshot of a completed `NeuralEnsembleReport` for the floating canvas HUD.
+#[derive(Debug, Clone, PartialEq)]
+struct NeuralLocalHudSummary {
+    recommendation: EnsembleRecommendationKind,
+    detected_face_count: usize,
+    face_consensus_prob: Option<f32>,
+    local_peak_prob: f32,
+    background_consensus_prob: f32,
+    model_count: usize,
+}
+
+impl NeuralLocalHudSummary {
+    fn from_report(ens: &NeuralEnsembleReport) -> Self {
+        Self {
+            recommendation: ens.recommendation,
+            detected_face_count: ens.detected_faces.len(),
+            face_consensus_prob: ens.face_consensus_prob,
+            local_peak_prob: ens.local_peak_prob,
+            background_consensus_prob: ens.background_consensus_prob,
+            model_count: ens.model_entries.len(),
+        }
+    }
+}
+
 /// Read-only frame snapshot extracted from the active `DocumentTab` during `CanvasView::render`.
 struct ActiveCanvasSnapshot {
     tab_id: u64,
@@ -134,6 +159,9 @@ struct ActiveCanvasSnapshot {
     ela_quality: u8,
     ela_scale: f32,
     copy_move_match_count: Option<usize>,
+    neural_local_summary: Option<NeuralLocalHudSummary>,
+    ensemble_running: bool,
+    ensemble_progress_text: Option<String>,
     hover_preview: HoverPreviewEffect,
     live_align: Option<LiveDimensionAlign>,
     live_align_rendering: bool,
@@ -214,7 +242,25 @@ type StegoOverlayCacheEntry = (
     (u32, u32),
 );
 type StegoCarvedCacheEntry = ((u64, u64, u64), Arc<RenderImage>, (u32, u32));
-type ForensicOverlayCacheKey = (u64, u64, ForensicCanvasOverlay, u8, u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct NeuralEnsembleCacheFingerprint {
+    model_count: usize,
+    total_inference_ms: u64,
+    effective_prob_milli: u32,
+    local_peak_milli: u32,
+    face_count: usize,
+    tile_count: usize,
+    digest: u64,
+}
+
+type ForensicOverlayCacheKey = (
+    u64,
+    u64,
+    ForensicCanvasOverlay,
+    u8,
+    u32,
+    Option<NeuralEnsembleCacheFingerprint>,
+);
 type ForensicOverlayCacheEntry = (ForensicOverlayCacheKey, Arc<RenderImage>, (u32, u32));
 type AlignedDiffCacheEntry = (
     (u64, u64, SimilarityAlignMode, (u32, u32), (u32, u32)),
@@ -641,7 +687,7 @@ impl CanvasView {
         };
 
         // Reconcile legacy `CanvasOverlayMode::AiVisual(_)` with `tab.forensic_overlay`
-        // so all 6 forensic pixel overlays flow through the single VRAM-safe cache slot.
+        // so all 7 forensic pixel overlays flow through the single VRAM-safe cache slot.
         let active_forensic_overlay =
             resolve_active_forensic_overlay(raw_forensic_overlay, overlay_mode);
         if active_forensic_overlay.is_active() && !raw_forensic_overlay.is_active() {
@@ -1107,15 +1153,21 @@ impl CanvasView {
             }
         }
 
-        // 5f. Synchronize VRAM-safe forensic pixel overlay GPU texture for all 6 active modes
-        //     (`Ela`, `BlockGrid`, `CopyMove`, `PatchHeatmap`, `NoiseResidual`, `FftSpectrum`).
+        // 5f. Synchronize VRAM-safe forensic pixel overlay GPU texture for all 7 active modes
+        //     (`NeuralLocal`, `Ela`, `BlockGrid`, `CopyMove`, `PatchHeatmap`, `NoiseResidual`, `FftSpectrum`).
         let desired_forensic_key = active_forensic_overlay.is_active().then(|| {
+            let store = self.store.read(cx);
+            let ensemble = store
+                .active_tab()
+                .and_then(|tab| tab.authenticity_cache.as_ref())
+                .and_then(|cache| cache.report.neural_ensemble.as_ref());
             forensic_overlay_cache_key(
                 tab_id,
                 content_rev,
                 active_forensic_overlay,
                 ela_quality,
                 ela_scale,
+                ensemble,
             )
         });
         if let Some(old_img) = sync_forensic_overlay_gpu_slot(
@@ -3367,13 +3419,26 @@ impl CanvasView {
         ela_quality: u8,
         ela_scale: f32,
         copy_move_match_count: Option<usize>,
+        neural_local_summary: Option<&NeuralLocalHudSummary>,
+        ensemble_running: bool,
+        ensemble_progress_text: Option<&str>,
         stage_w: f32,
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
         let teal: Hsla = rgb(0x14B8A6).into();
+        let neural_purple: Hsla = if theme.is_dark {
+            rgb(0xC084FC).into()
+        } else {
+            rgb(0x9333EA).into()
+        };
         let accent_dot = match mode {
+            ForensicCanvasOverlay::NeuralLocal => neural_local_summary
+                .map(|summary| {
+                    neural_ensemble_recommendation_palette(summary.recommendation, theme).1
+                })
+                .unwrap_or(neural_purple),
             ForensicCanvasOverlay::Ela => theme.warning,
             ForensicCanvasOverlay::BlockGrid => theme.indigo,
             ForensicCanvasOverlay::CopyMove => {
@@ -3395,7 +3460,7 @@ impl CanvasView {
         };
         let primary_fg = theme.text_primary;
         let ghost_hover = theme.surface_hover;
-        let pill_max_w = (stage_w - 24.0).clamp(280.0, 740.0);
+        let pill_max_w = (stage_w - 24.0).clamp(280.0, 780.0);
         let guide_max_w = (pill_max_w - 24.0).max(240.0);
 
         let mut mode_seg = div()
@@ -3434,7 +3499,7 @@ impl CanvasView {
                     .items_center()
                     .justify_center()
                     .h(px(22.0))
-                    .px(px(7.5))
+                    .px(px(6.5))
                     .rounded(px(6.0))
                     .bg(bg)
                     .border_1()
@@ -3546,6 +3611,237 @@ impl CanvasView {
         };
 
         let row_contextual: Option<Div> = match mode {
+            ForensicCanvasOverlay::NeuralLocal => {
+                if let Some(summary) = neural_local_summary {
+                    let (v_bg, v_fg, v_border, v_icon) =
+                        neural_ensemble_recommendation_palette(summary.recommendation, theme);
+                    let verdict_pill = div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.5))
+                        .px(px(8.5))
+                        .py(px(2.5))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(v_bg)
+                        .border_1()
+                        .border_color(v_border)
+                        .flex_shrink_0()
+                        .child(icon(v_icon, 11.5, v_fg))
+                        .child(
+                            div()
+                                .font(ui_font_semibold())
+                                .text_size(px(11.0))
+                                .line_height(px(15.0))
+                                .text_color(v_fg)
+                                .whitespace_nowrap()
+                                .child(tr(
+                                    lang,
+                                    summary.recommendation.label_zh(),
+                                    summary.recommendation.label_en(),
+                                )),
+                        );
+
+                    let face_pill = div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.0))
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(track_bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .flex_shrink_0()
+                        .child(icon(IconName::Scan, 11.0, theme.text_secondary))
+                        .child(
+                            div()
+                                .font(ui_font_medium())
+                                .text_size(px(11.0))
+                                .line_height(px(15.0))
+                                .text_color(theme.text_primary)
+                                .whitespace_nowrap()
+                                .child(format_neural_local_face_badge(
+                                    summary.detected_face_count,
+                                    lang,
+                                )),
+                        );
+
+                    let contrast_pill = div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(track_bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(11.0))
+                                .line_height(px(15.0))
+                                .text_color(theme.text_secondary)
+                                .whitespace_nowrap()
+                                .child(format_neural_local_contrast_summary(
+                                    summary.face_consensus_prob,
+                                    summary.local_peak_prob,
+                                    summary.background_consensus_prob,
+                                    summary.model_count,
+                                    lang,
+                                )),
+                        );
+
+                    let running_pill = ensemble_running.then(|| {
+                        let status_text = ensemble_progress_text
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                tr(
+                                    lang,
+                                    "正在更新多模型联合复核…",
+                                    "Updating multi-model ensemble...",
+                                )
+                            });
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(theme.accent_soft)
+                            .border_1()
+                            .border_color(theme.accent_border)
+                            .flex_shrink_0()
+                            .child(icon(IconName::RefreshCw, 11.0, theme.accent))
+                            .child(
+                                div()
+                                    .font(ui_font_medium())
+                                    .text_size(px(11.0))
+                                    .line_height(px(15.0))
+                                    .text_color(theme.accent)
+                                    .whitespace_nowrap()
+                                    .child(status_text.to_string()),
+                            )
+                    });
+
+                    Some(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .child(verdict_pill)
+                            .child(face_pill)
+                            .child(contrast_pill)
+                            .when_some(running_pill, |el, pill| el.child(pill)),
+                    )
+                } else if ensemble_running {
+                    let status_text = ensemble_progress_text
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            tr(
+                                lang,
+                                "正在运行多模型联合复核…",
+                                "Running multi-model ensemble...",
+                            )
+                        });
+                    Some(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.0))
+                                    .px(px(9.0))
+                                    .py(px(2.5))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(theme.accent_soft)
+                                    .border_1()
+                                    .border_color(theme.accent_border)
+                                    .flex_shrink_0()
+                                    .child(icon(IconName::RefreshCw, 11.5, theme.accent))
+                                    .child(
+                                        div()
+                                            .font(ui_font_semibold())
+                                            .text_size(px(11.0))
+                                            .line_height(px(15.0))
+                                            .text_color(theme.accent)
+                                            .whitespace_nowrap()
+                                            .child(status_text.to_string()),
+                                    ),
+                            ),
+                    )
+                } else {
+                    let hint_pill = div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.5))
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(track_bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .flex_shrink_0()
+                        .child(icon(IconName::Info, 11.0, theme.text_secondary))
+                        .child(
+                            div()
+                                .font(ui_font_medium())
+                                .text_size(px(11.0))
+                                .line_height(px(15.0))
+                                .text_color(theme.text_secondary)
+                                .whitespace_nowrap()
+                                .child(tr(
+                                    lang,
+                                    "尚未运行多模型联合复核，点击一键定位人脸与局部热区",
+                                    "Run multi-model ensemble to locate faces and local anomaly tiles",
+                                )),
+                        );
+
+                    let run_btn = compact_button_with_icon(
+                        "forensic-neural-run-ensemble",
+                        IconName::Cpu,
+                        tr(lang, "启动多模型联合复核", "Run Multi-Model Ensemble"),
+                        ButtonVariant::Primary,
+                        false,
+                        theme,
+                    )
+                    .h(px(23.0))
+                    .px(px(9.5))
+                    .rounded(px(RADIUS_PILL))
+                    .text_size(px(11.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |store, cx| {
+                            store.request_app_action(PendingAppAction::RunMultiModelEnsemble);
+                            cx.notify();
+                        });
+                    }));
+
+                    Some(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .child(hint_pill)
+                            .child(run_btn),
+                    )
+                }
+            }
             ForensicCanvasOverlay::Ela => {
                 let q_can_dec = ela_quality > ELA_HUD_QUALITY_MIN;
                 let q_can_inc = ela_quality < ELA_HUD_QUALITY_MAX;
@@ -6517,6 +6813,10 @@ impl Render for CanvasView {
 
                 let active_forensic =
                     resolve_active_forensic_overlay(tab.forensic_overlay, tab.overlay_mode);
+                let neural_ensemble = tab
+                    .authenticity_cache
+                    .as_ref()
+                    .and_then(|c| c.report.neural_ensemble.as_ref());
                 let forensic_overlay_preview = if !is_holding_tab && active_forensic.is_active() {
                     let expected_key = forensic_overlay_cache_key(
                         tab.id,
@@ -6524,6 +6824,7 @@ impl Render for CanvasView {
                         active_forensic,
                         tab.ela_quality,
                         tab.ela_scale,
+                        neural_ensemble,
                     );
                     self.forensic_overlay_cache
                         .as_ref()
@@ -6537,6 +6838,15 @@ impl Render for CanvasView {
                     .authenticity_cache
                     .as_ref()
                     .map(|c| c.report.copy_move.matches.len());
+                let neural_local_summary = neural_ensemble.map(NeuralLocalHudSummary::from_report);
+                let ensemble_running = tab
+                    .authenticity_cache
+                    .as_ref()
+                    .is_some_and(|c| c.ensemble_running);
+                let ensemble_progress_text = tab
+                    .authenticity_cache
+                    .as_ref()
+                    .and_then(|c| c.ensemble_progress_text.clone());
 
                 let (after_img, after_size) = if is_hover_preview {
                     let sz = self
@@ -6706,6 +7016,9 @@ impl Render for CanvasView {
                     ela_quality: tab.ela_quality,
                     ela_scale: tab.ela_scale,
                     copy_move_match_count,
+                    neural_local_summary,
+                    ensemble_running,
+                    ensemble_progress_text,
                     hover_preview: tab.hover_preview.clone(),
                     live_align: if is_png { resolved_live_align } else { None },
                     live_align_rendering: is_png && live_align_rendering,
@@ -7003,6 +7316,9 @@ impl Render for CanvasView {
                 snap.ela_quality,
                 snap.ela_scale,
                 snap.copy_move_match_count,
+                snap.neural_local_summary.as_ref(),
+                snap.ensemble_running,
+                snap.ensemble_progress_text.as_deref(),
                 stage_w,
                 lang,
                 &theme,
@@ -8962,17 +9278,97 @@ const fn resolve_active_forensic_overlay(
     }
 }
 
+fn prob_to_milli(prob: f32) -> u32 {
+    if prob.is_finite() {
+        (prob.clamp(0.0, 1.0) * 1000.0).round() as u32
+    } else {
+        0
+    }
+}
+
+fn prob_to_percent(prob: f32) -> u32 {
+    if prob.is_finite() {
+        (prob.clamp(0.0, 1.0) * 100.0).round() as u32
+    } else {
+        0
+    }
+}
+
+fn neural_ensemble_cache_fingerprint(
+    ens: &NeuralEnsembleReport,
+) -> NeuralEnsembleCacheFingerprint {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let effective_prob_milli = prob_to_milli(ens.effective_ai_probability);
+    let local_peak_milli = prob_to_milli(ens.local_peak_prob);
+    let mut hasher = DefaultHasher::new();
+    ens.recommendation.hash(&mut hasher);
+    ens.face_detector_used.hash(&mut hasher);
+    ens.total_inference_ms.hash(&mut hasher);
+    effective_prob_milli.hash(&mut hasher);
+    local_peak_milli.hash(&mut hasher);
+    prob_to_milli(ens.background_consensus_prob).hash(&mut hasher);
+    ens.face_consensus_prob.map(prob_to_milli).hash(&mut hasher);
+    ens.model_entries.len().hash(&mut hasher);
+    for entry in &ens.model_entries {
+        entry.model_id.hash(&mut hasher);
+        prob_to_milli(entry.effective_prob).hash(&mut hasher);
+        prob_to_milli(entry.local_max_prob).hash(&mut hasher);
+        entry.face_max_prob.map(prob_to_milli).hash(&mut hasher);
+    }
+    ens.detected_faces.len().hash(&mut hasher);
+    for face in &ens.detected_faces {
+        (
+            face.x,
+            face.y,
+            face.width,
+            face.height,
+            prob_to_milli(face.best_fake_prob),
+        )
+            .hash(&mut hasher);
+    }
+    ens.local_tiles.len().hash(&mut hasher);
+    for tile in &ens.local_tiles {
+        (
+            tile.x,
+            tile.y,
+            tile.width,
+            tile.height,
+            tile.is_face_region,
+            prob_to_milli(tile.fake_prob),
+        )
+            .hash(&mut hasher);
+    }
+
+    NeuralEnsembleCacheFingerprint {
+        model_count: ens.model_entries.len(),
+        total_inference_ms: ens.total_inference_ms,
+        effective_prob_milli,
+        local_peak_milli,
+        face_count: ens.detected_faces.len(),
+        tile_count: ens.local_tiles.len(),
+        digest: hasher.finish(),
+    }
+}
+
 fn forensic_overlay_cache_key(
     tab_id: u64,
     content_revision: u64,
     forensic_overlay: ForensicCanvasOverlay,
     ela_quality: u8,
     ela_scale: f32,
+    neural_ensemble: Option<&NeuralEnsembleReport>,
 ) -> ForensicOverlayCacheKey {
     let scale_tenths = if ela_scale.is_finite() && ela_scale > 0.0 {
         (ela_scale * 10.0).round() as u32
     } else {
         0
+    };
+    let ensemble_fp = if forensic_overlay == ForensicCanvasOverlay::NeuralLocal {
+        neural_ensemble.map(neural_ensemble_cache_fingerprint)
+    } else {
+        None
     };
     (
         tab_id,
@@ -8980,6 +9376,7 @@ fn forensic_overlay_cache_key(
         forensic_overlay,
         ela_quality,
         scale_tenths,
+        ensemble_fp,
     )
 }
 
@@ -8996,6 +9393,9 @@ where
 {
     match desired_key {
         Some(key) if key.2.is_active() => {
+            if key.2 == ForensicCanvasOverlay::NeuralLocal && key.5.is_none() {
+                return cache.take().map(|(_, old_img, _)| old_img);
+            }
             if cache
                 .as_ref()
                 .is_some_and(|(cur_key, _, _)| *cur_key == key)
@@ -9020,12 +9420,115 @@ where
 fn forensic_overlay_chip_label(mode: ForensicCanvasOverlay, lang: Lang) -> &'static str {
     match mode {
         ForensicCanvasOverlay::None => tr(lang, "原图", "Original"),
+        ForensicCanvasOverlay::NeuralLocal => tr(lang, "神经人脸", "Neural"),
         ForensicCanvasOverlay::Ela => "ELA",
         ForensicCanvasOverlay::BlockGrid => tr(lang, "块网格", "Grid"),
         ForensicCanvasOverlay::CopyMove => tr(lang, "克隆检测", "Clone"),
         ForensicCanvasOverlay::PatchHeatmap => tr(lang, "异常热图", "Patch"),
         ForensicCanvasOverlay::NoiseResidual => tr(lang, "噪声残差", "Noise"),
         ForensicCanvasOverlay::FftSpectrum => tr(lang, "2D 频谱", "2D FFT"),
+    }
+}
+
+fn neural_ensemble_recommendation_palette(
+    kind: EnsembleRecommendationKind,
+    theme: &ThemeColors,
+) -> (Hsla, Hsla, Hsla, IconName) {
+    let purple_fg: Hsla = if theme.is_dark {
+        rgb(0xC084FC).into()
+    } else {
+        rgb(0x9333EA).into()
+    };
+    let purple_bg: Hsla = if theme.is_dark {
+        rgb(0x2B193D).into()
+    } else {
+        rgb(0xF3E8FF).into()
+    };
+    match kind {
+        EnsembleRecommendationKind::LocalFaceSwapOrInpaint => (
+            theme.danger_soft,
+            theme.danger,
+            theme.danger.opacity(if theme.is_dark { 0.50 } else { 0.36 }),
+            IconName::AlertTriangle,
+        ),
+        EnsembleRecommendationKind::FullImageAiGenerated => (
+            purple_bg,
+            purple_fg,
+            purple_fg.opacity(if theme.is_dark { 0.50 } else { 0.36 }),
+            IconName::Cpu,
+        ),
+        EnsembleRecommendationKind::ModelDisagreementReview
+        | EnsembleRecommendationKind::SuspiciousSynthetic => (
+            theme.warning_soft,
+            theme.warning,
+            theme.warning.opacity(if theme.is_dark { 0.48 } else { 0.34 }),
+            IconName::AlertTriangle,
+        ),
+        EnsembleRecommendationKind::ConsistentAuthentic => (
+            theme.success_soft,
+            theme.success,
+            theme.success.opacity(if theme.is_dark { 0.45 } else { 0.32 }),
+            IconName::CheckCircle,
+        ),
+    }
+}
+
+fn format_neural_local_face_badge(face_count: usize, lang: Lang) -> String {
+    match lang {
+        Lang::Zh => {
+            if face_count > 0 {
+                format!("检出 {face_count} 张人脸")
+            } else {
+                "无明显人脸 · 网格局部扫描".to_string()
+            }
+        }
+        Lang::En => {
+            if face_count == 1 {
+                "1 face detected".to_string()
+            } else if face_count > 1 {
+                format!("{face_count} faces detected")
+            } else {
+                "No faces · Grid local scan".to_string()
+            }
+        }
+    }
+}
+
+fn format_neural_local_contrast_summary(
+    face_consensus_prob: Option<f32>,
+    local_peak_prob: f32,
+    background_consensus_prob: f32,
+    model_count: usize,
+    lang: Lang,
+) -> String {
+    let peak_pct = prob_to_percent(local_peak_prob);
+    let bg_pct = prob_to_percent(background_consensus_prob);
+    match lang {
+        Lang::Zh => {
+            if let Some(face_prob) = face_consensus_prob {
+                let face_pct = prob_to_percent(face_prob);
+                format!(
+                    "人脸 {face_pct}% · 局部峰值 {peak_pct}% · 背景 {bg_pct}% · 参与 {model_count} 模型"
+                )
+            } else {
+                format!("局部峰值 {peak_pct}% · 背景 {bg_pct}% · 参与 {model_count} 模型")
+            }
+        }
+        Lang::En => {
+            let models_label = if model_count == 1 {
+                "1 model".to_string()
+            } else {
+                format!("{model_count} models")
+            };
+            if let Some(face_prob) = face_consensus_prob {
+                let face_pct = prob_to_percent(face_prob);
+                format!(
+                    "Face {face_pct}% · Local peak {peak_pct}% · Bg {bg_pct}% · {models_label}"
+                )
+            } else {
+                format!("Local peak {peak_pct}% · Bg {bg_pct}% · {models_label}")
+            }
+        }
     }
 }
 
@@ -11559,8 +12062,96 @@ mod tests {
         }
     }
 
+    fn sample_neural_ensemble_report(
+        model_count: usize,
+        face_prob: f32,
+        bg_prob: f32,
+        inference_ms: u64,
+    ) -> NeuralEnsembleReport {
+        use lovely_png_core::{
+            DetectedFaceRegion, ModelSpecialty, NeuralTileScore, build_per_model_ensemble_entry,
+            summarize_neural_ensemble,
+        };
+
+        let mut entries = vec![build_per_model_ensemble_entry(
+            "deepfake_v2_int8",
+            "Deepfake v2",
+            ModelSpecialty::FaceDeepfake,
+            0.73,
+            Some(face_prob),
+            face_prob,
+            bg_prob,
+            None,
+            None,
+            1,
+            inference_ms,
+        )];
+        if model_count >= 2 {
+            entries.push(build_per_model_ensemble_entry(
+                "frontier_2026_fp16",
+                "Frontier 2026",
+                ModelSpecialty::FrontierModernAi,
+                0.86,
+                Some(face_prob),
+                face_prob,
+                bg_prob,
+                None,
+                None,
+                1,
+                inference_ms / 2,
+            ));
+        }
+        if model_count >= 3 {
+            entries.push(build_per_model_ensemble_entry(
+                "smogy_int8",
+                "SMOGY",
+                ModelSpecialty::LegacyDiffusion,
+                0.04,
+                Some(0.08),
+                0.10,
+                0.03,
+                None,
+                None,
+                1,
+                inference_ms / 3,
+            ));
+        }
+
+        let faces = vec![DetectedFaceRegion {
+            x: 24,
+            y: 16,
+            width: 48,
+            height: 48,
+            detect_score: 0.94,
+            best_fake_prob: face_prob,
+            mean_fake_prob: face_prob,
+            top_model_name: "Deepfake v2".to_string(),
+        }];
+        let tiles = vec![
+            NeuralTileScore {
+                x: 16,
+                y: 8,
+                width: 64,
+                height: 64,
+                is_face_region: true,
+                fake_prob: face_prob,
+                top_model_name: "Deepfake v2".to_string(),
+            },
+            NeuralTileScore {
+                x: 64,
+                y: 32,
+                width: 64,
+                height: 64,
+                is_face_region: false,
+                fake_prob: bg_prob,
+                top_model_name: "Deepfake v2".to_string(),
+            },
+        ];
+        summarize_neural_ensemble(entries, faces, tiles, true)
+    }
+
     #[test]
-    fn forensic_overlay_gpu_slot_caches_reuploads_and_evicts_all_six_modes() {
+    fn forensic_overlay_gpu_slot_caches_reuploads_and_evicts_all_seven_modes() {
         use image::{ImageEncoder, RgbImage, codecs::jpeg::JpegEncoder};
 
         let (w, h) = (128u32, 96u32);
@@ -11592,19 +12183,36 @@ mod tests {
             )
             .expect("open JPEG tab");
         let tab_id = store.tabs[tab_idx].id;
+        let _ = store.ensure_authenticity_report();
+        let auth_rev = store
+            .active_tab()
+            .and_then(|t| t.authenticity_cache.as_ref())
+            .expect("authenticity cache initialized")
+            .revision;
+        store.apply_authenticity_ensemble_result(
+            tab_id,
+            auth_rev,
+            sample_neural_ensemble_report(2, 0.92, 0.04, 180),
+        );
 
         let mut slot: Option<ForensicOverlayCacheEntry> = None;
         let mut prev_ptr: Option<usize> = None;
 
+        assert_eq!(ForensicCanvasOverlay::ACTIVE_MODES.len(), 7);
         for &mode in ForensicCanvasOverlay::ACTIVE_MODES {
             store.set_forensic_overlay(mode);
             let tab = store.active_tab().expect("active tab");
+            let ens = tab
+                .authenticity_cache
+                .as_ref()
+                .and_then(|c| c.report.neural_ensemble.as_ref());
             let key = forensic_overlay_cache_key(
                 tab_id,
                 tab.content_revision,
                 tab.forensic_overlay,
                 tab.ela_quality,
                 tab.ela_scale,
+                ens,
             );
             let displaced = sync_forensic_overlay_gpu_slot(&mut slot, Some(key), || {
                 store.active_forensic_overlay_rgba()
@@ -11639,12 +12247,17 @@ mod tests {
         // Adjusting ELA quality/scale re-uploads and immediately returns the old GPU handle
         store.set_forensic_overlay(ForensicCanvasOverlay::Ela);
         let tab = store.active_tab().expect("active tab");
+        let ens = tab
+            .authenticity_cache
+            .as_ref()
+            .and_then(|c| c.report.neural_ensemble.as_ref());
         let ela_key_1 = forensic_overlay_cache_key(
             tab_id,
             tab.content_revision,
             tab.forensic_overlay,
             tab.ela_quality,
             tab.ela_scale,
+            ens,
         );
         let displaced_to_ela = sync_forensic_overlay_gpu_slot(&mut slot, Some(ela_key_1), || {
             store.active_forensic_overlay_rgba()
@@ -11654,12 +12267,17 @@ mod tests {
 
         store.set_ela_params(80, 25.0);
         let tab = store.active_tab().expect("active tab");
+        let ens = tab
+            .authenticity_cache
+            .as_ref()
+            .and_then(|c| c.report.neural_ensemble.as_ref());
         let ela_key_2 = forensic_overlay_cache_key(
             tab_id,
             tab.content_revision,
             tab.forensic_overlay,
             tab.ela_quality,
             tab.ela_scale,
+            ens,
         );
         assert_ne!(ela_key_1, ela_key_2);
         let displaced_ela = sync_forensic_overlay_gpu_slot(&mut slot, Some(ela_key_2), || {
@@ -11675,6 +12293,143 @@ mod tests {
         });
         assert!(evicted_on_close.is_some());
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn neural_local_overlay_cache_key_invalidates_on_ensemble_completion() {
+        use image::{ImageEncoder, RgbImage, codecs::jpeg::JpegEncoder};
+
+        let (w, h) = (128u32, 96u32);
+        let mut rgb_img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                rgb_img.put_pixel(x, y, image::Rgb([(x * 2) as u8, (y * 2) as u8, 128]));
+            }
+        }
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg_bytes, 90)
+            .write_image(rgb_img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+            .expect("encode neural overlay test JPEG");
+
+        let mut store = AppStore::new();
+        let tab_idx = store
+            .open_any_image_bytes(
+                "neural_local_test.jpg",
+                Some(PathBuf::from("neural_local_test.jpg")),
+                &jpeg_bytes,
+            )
+            .expect("open JPEG tab");
+        let tab_id = store.tabs[tab_idx].id;
+
+        // Prime slot with ELA first so we verify switching to pre-ensemble NeuralLocal evicts it.
+        let mut slot: Option<ForensicOverlayCacheEntry> = None;
+        store.set_forensic_overlay(ForensicCanvasOverlay::Ela);
+        let tab = store.active_tab().expect("active tab");
+        let ela_key_before = forensic_overlay_cache_key(
+            tab_id,
+            tab.content_revision,
+            tab.forensic_overlay,
+            tab.ela_quality,
+            tab.ela_scale,
+            None,
+        );
+        let _ = sync_forensic_overlay_gpu_slot(&mut slot, Some(ela_key_before), || {
+            store.active_forensic_overlay_rgba()
+        });
+        let ela_ptr = Arc::as_ptr(&slot.as_ref().expect("ELA cached").1) as usize;
+
+        // Enable NeuralLocal BEFORE ensemble runs: old ELA texture must be evicted and slot stays empty.
+        store.set_forensic_overlay(ForensicCanvasOverlay::NeuralLocal);
+        let tab = store.active_tab().expect("active tab");
+        let key_before_ensemble = forensic_overlay_cache_key(
+            tab_id,
+            tab.content_revision,
+            tab.forensic_overlay,
+            tab.ela_quality,
+            tab.ela_scale,
+            tab.authenticity_cache
+                .as_ref()
+                .and_then(|c| c.report.neural_ensemble.as_ref()),
+        );
+        let evicted_ela =
+            sync_forensic_overlay_gpu_slot(&mut slot, Some(key_before_ensemble), || {
+                panic!("pre-ensemble NeuralLocal must not clone/render RGBA")
+            })
+            .expect("switching to pre-ensemble NeuralLocal must evict previous overlay texture");
+        assert_eq!(Arc::as_ptr(&evicted_ela) as usize, ela_ptr);
+        assert!(slot.is_none());
+
+        // Ensemble completes: cache key MUST change (even though content_revision is unchanged)
+        // and GPU slot MUST immediately populate with the rendered NeuralLocal heatmap texture.
+        let _ = store.ensure_authenticity_report();
+        let auth_rev = store
+            .active_tab()
+            .and_then(|t| t.authenticity_cache.as_ref())
+            .expect("authenticity cache")
+            .revision;
+        let content_rev_before = store.active_tab().expect("active tab").content_revision;
+        let ens1 = sample_neural_ensemble_report(2, 0.92, 0.04, 210);
+        store.apply_authenticity_ensemble_result(tab_id, auth_rev, ens1);
+
+        let tab = store.active_tab().expect("active tab");
+        assert_eq!(tab.content_revision, content_rev_before);
+        let key_after_ens1 = forensic_overlay_cache_key(
+            tab_id,
+            tab.content_revision,
+            tab.forensic_overlay,
+            tab.ela_quality,
+            tab.ela_scale,
+            tab.authenticity_cache
+                .as_ref()
+                .and_then(|c| c.report.neural_ensemble.as_ref()),
+        );
+        assert_ne!(key_before_ensemble, key_after_ens1);
+
+        let displaced_1 = sync_forensic_overlay_gpu_slot(&mut slot, Some(key_after_ens1), || {
+            store.active_forensic_overlay_rgba()
+        });
+        assert!(displaced_1.is_none());
+        let (cached_key_1, cached_img_1, cached_sz_1) =
+            slot.as_ref().expect("NeuralLocal slot populated after ensemble");
+        assert_eq!(*cached_key_1, key_after_ens1);
+        assert_eq!(*cached_sz_1, (w, h));
+        let ptr_1 = Arc::as_ptr(cached_img_1) as usize;
+
+        // Re-running ensemble with updated model set invalidates key and evicts old NeuralLocal GPU handle.
+        let ens2 = sample_neural_ensemble_report(3, 0.88, 0.05, 340);
+        store.apply_authenticity_ensemble_result(tab_id, auth_rev, ens2);
+        let tab = store.active_tab().expect("active tab");
+        let ens2_ref = tab
+            .authenticity_cache
+            .as_ref()
+            .and_then(|c| c.report.neural_ensemble.as_ref());
+        let key_after_ens2 = forensic_overlay_cache_key(
+            tab_id,
+            tab.content_revision,
+            tab.forensic_overlay,
+            tab.ela_quality,
+            tab.ela_scale,
+            ens2_ref,
+        );
+        assert_ne!(key_after_ens1, key_after_ens2);
+
+        // Non-NeuralLocal keys stay invariant across ensemble updates so ELA isn't rebuilt unnecessarily.
+        let ela_key_after = forensic_overlay_cache_key(
+            tab_id,
+            tab.content_revision,
+            ForensicCanvasOverlay::Ela,
+            tab.ela_quality,
+            tab.ela_scale,
+            ens2_ref,
+        );
+        assert_eq!(ela_key_before, ela_key_after);
+
+        let displaced_2 = sync_forensic_overlay_gpu_slot(&mut slot, Some(key_after_ens2), || {
+            store.active_forensic_overlay_rgba()
+        })
+        .expect("updated ensemble must evict previous NeuralLocal GPU texture");
+        assert_eq!(Arc::as_ptr(&displaced_2) as usize, ptr_1);
+        assert_eq!(slot.as_ref().expect("updated slot").0, key_after_ens2);
     }
 
     #[test]
@@ -11704,7 +12459,16 @@ mod tests {
             assert!(!text.contains('！'));
         }
 
-        // Verify all 6 quick-switcher chips and legacy AiVisual reconciliation
+        // Verify NeuralLocal chip label and all 7 quick-switcher chips + legacy AiVisual reconciliation
+        assert_eq!(ForensicCanvasOverlay::ACTIVE_MODES.len(), 7);
+        assert_eq!(
+            forensic_overlay_chip_label(ForensicCanvasOverlay::NeuralLocal, Lang::Zh),
+            "神经人脸"
+        );
+        assert_eq!(
+            forensic_overlay_chip_label(ForensicCanvasOverlay::NeuralLocal, Lang::En),
+            "Neural"
+        );
         for &mode in ForensicCanvasOverlay::ACTIVE_MODES {
             for lang in [Lang::Zh, Lang::En] {
                 let chip = forensic_overlay_chip_label(mode, lang);
@@ -11731,5 +12495,69 @@ mod tests {
             ),
             ForensicCanvasOverlay::FftSpectrum
         );
+
+        // Verify NeuralLocal HUD face badge, contrast summary, and recommendation palettes
+        let face_zh_0 = format_neural_local_face_badge(0, Lang::Zh);
+        let face_zh_2 = format_neural_local_face_badge(2, Lang::Zh);
+        let face_en_0 = format_neural_local_face_badge(0, Lang::En);
+        let face_en_1 = format_neural_local_face_badge(1, Lang::En);
+        let face_en_3 = format_neural_local_face_badge(3, Lang::En);
+        assert_eq!(face_zh_0, "无明显人脸 · 网格局部扫描");
+        assert_eq!(face_zh_2, "检出 2 张人脸");
+        assert_eq!(face_en_0, "No faces · Grid local scan");
+        assert_eq!(face_en_1, "1 face detected");
+        assert_eq!(face_en_3, "3 faces detected");
+
+        let contrast_zh_face =
+            format_neural_local_contrast_summary(Some(0.92), 0.92, 0.04, 2, Lang::Zh);
+        let contrast_zh_grid =
+            format_neural_local_contrast_summary(None, 0.87, 0.06, 3, Lang::Zh);
+        let contrast_en_face =
+            format_neural_local_contrast_summary(Some(0.92), 0.92, 0.04, 1, Lang::En);
+        let contrast_en_grid =
+            format_neural_local_contrast_summary(None, 0.87, 0.06, 2, Lang::En);
+        assert_eq!(
+            contrast_zh_face,
+            "人脸 92% · 局部峰值 92% · 背景 4% · 参与 2 模型"
+        );
+        assert_eq!(contrast_zh_grid, "局部峰值 87% · 背景 6% · 参与 3 模型");
+        assert_eq!(
+            contrast_en_face,
+            "Face 92% · Local peak 92% · Bg 4% · 1 model"
+        );
+        assert_eq!(
+            contrast_en_grid,
+            "Local peak 87% · Bg 6% · 2 models"
+        );
+
+        for text in [
+            &face_zh_0,
+            &face_zh_2,
+            &face_en_0,
+            &face_en_1,
+            &face_en_3,
+            &contrast_zh_face,
+            &contrast_zh_grid,
+            &contrast_en_face,
+            &contrast_en_grid,
+        ] {
+            assert!(!text.contains('!'));
+            assert!(!text.contains('！'));
+        }
+
+        let light = ThemeColors::light();
+        let dark = ThemeColors::dark();
+        for kind in [
+            EnsembleRecommendationKind::LocalFaceSwapOrInpaint,
+            EnsembleRecommendationKind::FullImageAiGenerated,
+            EnsembleRecommendationKind::ModelDisagreementReview,
+            EnsembleRecommendationKind::SuspiciousSynthetic,
+            EnsembleRecommendationKind::ConsistentAuthentic,
+        ] {
+            let _ = neural_ensemble_recommendation_palette(kind, &light);
+            let _ = neural_ensemble_recommendation_palette(kind, &dark);
+            assert!(!kind.label_zh().contains('!'));
+            assert!(!kind.label_zh().contains('！'));
+        }
     }
 }

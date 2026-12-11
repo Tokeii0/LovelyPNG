@@ -10,21 +10,24 @@ use lovely_png_core::similarity::{SimilarityAlignMode, SimilarityReport, Similar
 use lovely_png_core::{
     AuthenticityReport, CandidateSource, ChannelView, ChunkCategory, ChunkId, ChunkType,
     ColorType, CoreError, DEFAULT_ELA_QUALITY, DEFAULT_ELA_SCALE, DecodeOutput, DeepSearchFinding,
-    DeepSearchTarget, DimensionCandidate, EditSafetyMode, FileContextHint, IhdrInfo,
-    ImageSourceFormat, NeuralModelResult, PixelInspectorSample, PngChunk, PngDocument,
+    DeepSearchTarget, DetectedFaceRegion, DimensionCandidate, EditSafetyMode, FileContextHint,
+    IhdrInfo, ImageSourceFormat, ModelSpecialty, NeuralEnsembleReport, NeuralModelResult,
+    NeuralTileScore, PerModelEnsembleEntry, PixelInspectorSample, PngChunk, PngDocument,
     PresetBlockKind, PreviewOptions, RepairActionLog, RgbaImageBuffer, StegoOverlayVisualMode,
-    analyze_authenticity_generic, analyze_authenticity_png, apply_dimension_candidate,
-    apply_preset_block_to_doc, compute_crc, decode_document, diagnose_png_repair,
-    encode_rgba_to_png_bytes, fuse_authenticity_neural, fuse_neural_result, generate_sample_png,
+    ThreeClassProbs, analyze_authenticity_generic, analyze_authenticity_png,
+    apply_dimension_candidate, apply_preset_block_to_doc, build_per_model_ensemble_entry,
+    compute_crc, decode_document, diagnose_png_repair, encode_rgba_to_png_bytes,
+    fuse_authenticity_ensemble, fuse_authenticity_neural, fuse_neural_result, generate_sample_png,
     list_preset_blocks, list_sample_presets, refresh_authenticity_ela, render_ai_visual_overlay,
     render_block_grid_overlay, render_copy_move_overlay, render_diff_heatmap, render_ela_overlay,
-    scanline_stride_bytes, transfer_chunk_to_doc,
+    render_neural_local_overlay, scanline_stride_bytes, summarize_neural_ensemble,
+    transfer_chunk_to_doc,
 };
 
 use crate::components::thumbnail::rgba_to_render_image;
 use crate::components::toast::{ToastLevel, ToastMessage};
 use crate::i18n::{Lang, tr};
-use crate::onnx_ai::{AiModelPreset, DownloadStage};
+use crate::onnx_ai::{self, AiModelPreset, DownloadStage};
 use crate::theme::{ThemeColors, ThemeMode};
 use crate::updater::{
     PersistedSettings, ReleaseInfo, load_persisted_settings, save_persisted_settings,
@@ -246,6 +249,7 @@ impl AuthenticityModalTab {
 pub enum ForensicCanvasOverlay {
     #[default]
     None,
+    NeuralLocal,
     Ela,
     BlockGrid,
     CopyMove,
@@ -257,6 +261,7 @@ pub enum ForensicCanvasOverlay {
 #[allow(dead_code)]
 impl ForensicCanvasOverlay {
     pub const ACTIVE_MODES: &'static [ForensicCanvasOverlay] = &[
+        ForensicCanvasOverlay::NeuralLocal,
         ForensicCanvasOverlay::Ela,
         ForensicCanvasOverlay::BlockGrid,
         ForensicCanvasOverlay::CopyMove,
@@ -274,7 +279,7 @@ impl ForensicCanvasOverlay {
             Self::PatchHeatmap => Some(AiCanvasVisualMode::PatchHeatmap),
             Self::NoiseResidual => Some(AiCanvasVisualMode::NoiseResidual),
             Self::FftSpectrum => Some(AiCanvasVisualMode::FftSpectrum),
-            Self::None | Self::Ela | Self::BlockGrid | Self::CopyMove => None,
+            Self::None | Self::NeuralLocal | Self::Ela | Self::BlockGrid | Self::CopyMove => None,
         }
     }
 
@@ -289,6 +294,7 @@ impl ForensicCanvasOverlay {
     pub const fn label_zh(self) -> &'static str {
         match self {
             Self::None => "原图",
+            Self::NeuralLocal => "神经人脸/局部热图",
             Self::Ela => "ELA 误差热图",
             Self::BlockGrid => "8×8 网格与幽灵",
             Self::CopyMove => "复制移动克隆",
@@ -301,6 +307,7 @@ impl ForensicCanvasOverlay {
     pub const fn label_en(self) -> &'static str {
         match self {
             Self::None => "Original",
+            Self::NeuralLocal => "Neural Face/Local Map",
             Self::Ela => "ELA Error Map",
             Self::BlockGrid => "8x8 Grid & Ghost",
             Self::CopyMove => "Copy-Move Clones",
@@ -313,6 +320,9 @@ impl ForensicCanvasOverlay {
     pub const fn guide_zh(self) -> &'static str {
         match self {
             Self::None => "显示原始图像画面，不叠加取证热力图。",
+            Self::NeuralLocal => {
+                "青绿框表示偏向实拍人脸，琥珀/珊瑚红框与暖色区块标出多模型定位的疑似换脸或局部 AI 重绘区域。"
+            }
             Self::Ela => {
                 "高亮亮斑表示该区域与周围压缩误差等级不一致，常见于局部拼接、涂改或后贴文字。"
             }
@@ -337,6 +347,9 @@ impl ForensicCanvasOverlay {
     pub const fn guide_en(self) -> &'static str {
         match self {
             Self::None => "Displays the original image without a forensic overlay.",
+            Self::NeuralLocal => {
+                "Teal boxes mark likely real faces; amber/coral boxes and warm tiles highlight suspected face-swap or local AI inpainting regions."
+            }
             Self::Ela => {
                 "Bright spots reveal regions with different JPEG recompression error levels, indicating local splicing or retouching."
             }
@@ -369,6 +382,8 @@ pub enum PendingAppAction {
     RunAuthenticityOnnxInference,
     DownloadAuthenticityOnnxModel,
     PickCustomOnnxModel,
+    RunMultiModelEnsemble,
+    DownloadRecommendedEnsembleBundle,
 }
 
 /// Active editor tab inside the Dedicated Chunk Editor Modal.
@@ -865,12 +880,16 @@ pub struct AuthenticityTabCache {
     pub neural_config_key: String,
     pub neural_running: bool,
     pub neural_error: Option<String>,
+    pub ensemble_running: bool,
+    pub ensemble_progress_text: Option<String>,
+    pub ensemble_error: Option<String>,
     pub ela_quality: u8,
     pub ela_scale: f32,
     pub report: AuthenticityReport,
     pub cached_ela_rgba: Option<RgbaImageBuffer>,
     pub cached_block_grid_rgba: Option<RgbaImageBuffer>,
     pub cached_copy_move_rgba: Option<RgbaImageBuffer>,
+    pub cached_neural_local_rgba: Option<RgbaImageBuffer>,
 }
 
 /// Per-tab cached AI detection report and drawer UI state (persists across tab switches).
@@ -1674,8 +1693,49 @@ pub enum AiModelDownloadState {
         stage: DownloadStage,
         downloaded_bytes: u64,
         total_bytes: Option<u64>,
+        /// Optional localized stage override label (used for multi-model ensemble bundle downloads).
+        stage_label_zh: Option<String>,
+        stage_label_en: Option<String>,
+        /// `true` when downloading the recommended multi-model ensemble bundle rather than a single preset.
+        is_ensemble_bundle: bool,
     },
     Error(String),
+}
+
+#[allow(dead_code)]
+impl AiModelDownloadState {
+    pub const fn is_downloading(&self) -> bool {
+        matches!(self, Self::Downloading { .. })
+    }
+
+    pub const fn is_downloading_bundle(&self) -> bool {
+        matches!(
+            self,
+            Self::Downloading {
+                is_ensemble_bundle: true,
+                ..
+            }
+        )
+    }
+
+    pub fn display_stage_label(&self, lang: Lang) -> Option<&str> {
+        match self {
+            Self::Downloading {
+                stage,
+                stage_label_zh,
+                stage_label_en,
+                ..
+            } => Some(match lang {
+                Lang::Zh => stage_label_zh
+                    .as_deref()
+                    .unwrap_or_else(|| stage.label_zh()),
+                Lang::En => stage_label_en
+                    .as_deref()
+                    .unwrap_or_else(|| stage.label_en()),
+            }),
+            Self::Idle | Self::Error(_) => None,
+        }
+    }
 }
 
 /// Global UI preferences shared across all open document tabs.
@@ -1834,6 +1894,10 @@ impl GlobalUiPrefs {
             .to_ascii_lowercase()
             .as_str()
         {
+            "frontier_2026_fp16" | "frontier_2026" | "frontier" => AiModelPreset::Frontier2026Fp16,
+            "ai_deepfake_real_3class" | "3class" | "deepfake_3class" => {
+                AiModelPreset::AiDeepfakeReal3Class
+            }
             "smogy_int8" | "smogy" => AiModelPreset::SmogyInt8,
             "deepfake_v2_int8" | "deepfake_v2" | "deepfake" => AiModelPreset::DeepfakeV2Int8,
             "community_forensics_vit" | "community_forensics" | "commfor" => {
@@ -1872,6 +1936,8 @@ impl GlobalUiPrefs {
             auto_check_updates: self.auto_check_updates,
             check_prereleases: self.check_prereleases,
             ai_model_preset: match self.ai_model_preset {
+                AiModelPreset::Frontier2026Fp16 => "frontier_2026_fp16".to_string(),
+                AiModelPreset::AiDeepfakeReal3Class => "ai_deepfake_real_3class".to_string(),
                 AiModelPreset::DistilledInt8 => "distilled_int8".to_string(),
                 AiModelPreset::SmogyInt8 => "smogy_int8".to_string(),
                 AiModelPreset::DeepfakeV2Int8 => "deepfake_v2_int8".to_string(),
@@ -1893,6 +1959,8 @@ impl GlobalUiPrefs {
     #[allow(dead_code)]
     pub fn ai_neural_config_key(&self) -> String {
         let preset_id = match self.ai_model_preset {
+            AiModelPreset::Frontier2026Fp16 => "frontier_2026_fp16",
+            AiModelPreset::AiDeepfakeReal3Class => "ai_deepfake_real_3class",
             AiModelPreset::DistilledInt8 => "distilled_int8",
             AiModelPreset::SmogyInt8 => "smogy_int8",
             AiModelPreset::DeepfakeV2Int8 => "deepfake_v2_int8",
@@ -2566,12 +2634,16 @@ impl AppStore {
                 neural_config_key: applied_neural_key,
                 neural_running: false,
                 neural_error: None,
+                ensemble_running: false,
+                ensemble_progress_text: None,
+                ensemble_error: None,
                 ela_quality: ela_q,
                 ela_scale: ela_s,
                 report,
                 cached_ela_rgba: None,
                 cached_block_grid_rgba: None,
                 cached_copy_move_rgba: None,
+                cached_neural_local_rgba: None,
             });
         }
 
@@ -2642,7 +2714,8 @@ impl AppStore {
                     tab.compare_mode = CompareMode::SingleModified;
                 }
             }
-            ForensicCanvasOverlay::Ela
+            ForensicCanvasOverlay::NeuralLocal
+            | ForensicCanvasOverlay::Ela
             | ForensicCanvasOverlay::BlockGrid
             | ForensicCanvasOverlay::CopyMove => {
                 tab.clear_stego_spotlight();
@@ -2659,6 +2732,14 @@ impl AppStore {
                     (decoded_opt.as_ref(), tab.authenticity_cache.as_mut())
                 {
                     match mode {
+                        ForensicCanvasOverlay::NeuralLocal => {
+                            if cache.cached_neural_local_rgba.is_none() {
+                                if let Some(ensemble) = cache.report.neural_ensemble.as_ref() {
+                                    cache.cached_neural_local_rgba =
+                                        Some(render_neural_local_overlay(decoded, ensemble));
+                                }
+                            }
+                        }
                         ForensicCanvasOverlay::Ela => {
                             let stale = cache.cached_ela_rgba.is_none()
                                 || cache.ela_quality != tab.ela_quality
@@ -2794,6 +2875,14 @@ impl AppStore {
 
         match mode {
             ForensicCanvasOverlay::None => None,
+            ForensicCanvasOverlay::NeuralLocal => {
+                let ensemble = cache.report.neural_ensemble.as_ref()?;
+                if cache.cached_neural_local_rgba.is_none() {
+                    cache.cached_neural_local_rgba =
+                        Some(render_neural_local_overlay(&decoded, ensemble));
+                }
+                cache.cached_neural_local_rgba.clone()
+            }
             ForensicCanvasOverlay::Ela => {
                 let stale = cache.cached_ela_rgba.is_none()
                     || cache.ela_quality != tab.ela_quality
@@ -2854,6 +2943,7 @@ impl AppStore {
         if let Some(cache) = tab.authenticity_cache.as_mut() {
             if cache.revision == revision {
                 fuse_authenticity_neural(&mut cache.report, neural.clone());
+                cache.cached_neural_local_rgba = None;
                 cache.neural_config_key = config_key.clone();
                 cache.neural_running = false;
                 cache.neural_error = None;
@@ -2912,6 +3002,82 @@ impl AppStore {
                 ai_cache.neural_config_key = Some(config_key);
                 ai_cache.neural_error = Some(error);
             }
+        }
+    }
+
+    /// Fuses a completed multi-model `NeuralEnsembleReport` into the matching tab's
+    /// `authenticity_cache` (via `fuse_authenticity_ensemble`), clears stale neural overlay
+    /// cache and ensemble progress/error fields, and synchronizes `ai_detect_cache`.
+    #[allow(dead_code)]
+    pub fn apply_authenticity_ensemble_result(
+        &mut self,
+        tab_id: u64,
+        revision: u64,
+        ensemble: NeuralEnsembleReport,
+    ) {
+        let current_key = self.prefs.ai_neural_config_key();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if let Some(cache) = tab.authenticity_cache.as_mut() {
+            if cache.revision == revision {
+                fuse_authenticity_ensemble(&mut cache.report, ensemble);
+                cache.cached_neural_local_rgba = None;
+                cache.ensemble_running = false;
+                cache.ensemble_progress_text = None;
+                cache.ensemble_error = None;
+                cache.neural_running = false;
+                cache.neural_error = None;
+                cache.neural_config_key = current_key.clone();
+
+                let synced_ai_report = cache.report.ai_report.clone();
+                let doc_fp = cache.doc_fingerprint;
+                let has_decoded = cache.has_decoded_image;
+                if let Some(ai_cache) = tab.ai_detect_cache.as_mut() {
+                    ai_cache.report = synced_ai_report;
+                    ai_cache.neural_config_key = Some(current_key);
+                    ai_cache.neural_running = false;
+                    ai_cache.neural_error = None;
+                } else {
+                    let mut ai_cache =
+                        AiDetectTabCache::new(doc_fp, has_decoded, synced_ai_report, false, false);
+                    ai_cache.neural_config_key = Some(current_key);
+                    tab.ai_detect_cache = Some(ai_cache);
+                }
+                tab.mark_dirty_render();
+            }
+        }
+    }
+
+    /// Records a background multi-model ensemble inference error on the matching tab's
+    /// `authenticity_cache` so the UI clears its running indicator cleanly.
+    #[allow(dead_code)]
+    pub fn apply_authenticity_ensemble_error(
+        &mut self,
+        tab_id: u64,
+        revision: u64,
+        error: String,
+    ) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if let Some(cache) = tab.authenticity_cache.as_mut() {
+            if cache.revision == revision {
+                cache.ensemble_running = false;
+                cache.ensemble_progress_text = None;
+                cache.ensemble_error = Some(error);
+            }
+        }
+    }
+
+    /// Updates live progress text for an in-flight multi-model ensemble scan on the matching tab.
+    #[allow(dead_code)]
+    pub fn set_authenticity_ensemble_progress(&mut self, tab_id: u64, text: Option<String>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if let Some(cache) = tab.authenticity_cache.as_mut() {
+            cache.ensemble_progress_text = text;
         }
     }
 
@@ -3646,6 +3812,296 @@ impl AppStore {
 
         tab.cached_render_revision = tab.render_revision;
     }
+}
+
+/// Maps an ONNX `AiModelPreset` to its core forensic `ModelSpecialty`.
+#[allow(dead_code)]
+pub const fn preset_to_model_specialty(preset: AiModelPreset) -> ModelSpecialty {
+    match preset {
+        AiModelPreset::Frontier2026Fp16 => ModelSpecialty::FrontierModernAi,
+        AiModelPreset::DeepfakeV2Int8 => ModelSpecialty::FaceDeepfake,
+        AiModelPreset::AiDeepfakeReal3Class => ModelSpecialty::ThreeClassSynthetic,
+        AiModelPreset::CommunityForensicsViT => ModelSpecialty::CrossGeneratorForensics,
+        AiModelPreset::DistilledInt8 => ModelSpecialty::GeneralLightweight,
+        AiModelPreset::SmogyInt8 => ModelSpecialty::LegacyDiffusion,
+        AiModelPreset::Custom => ModelSpecialty::Custom,
+    }
+}
+
+fn clean_unit_prob(p: f32) -> f32 {
+    if p.is_finite() {
+        p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn raw_three_class_to_core(tc: onnx_ai::RawThreeClassProbs) -> ThreeClassProbs {
+    ThreeClassProbs {
+        artificial: clean_unit_prob(tc.artificial),
+        deepfake: clean_unit_prob(tc.deepfake),
+        real: clean_unit_prob(tc.real),
+    }
+}
+
+/// Converts raw multi-model ONNX inference output (`onnx_ai::RawEnsembleRunOutput`) into a
+/// specialist-weighted, disagreement-aware `lovely_png_core::NeuralEnsembleReport`.
+#[allow(dead_code)]
+pub fn raw_ensemble_to_core_report(raw: &onnx_ai::RawEnsembleRunOutput) -> NeuralEnsembleReport {
+    let model_entries: Vec<PerModelEnsembleEntry> = raw
+        .model_runs
+        .iter()
+        .map(|run| {
+            let specialty = preset_to_model_specialty(run.preset);
+            build_per_model_ensemble_entry(
+                &run.model_id,
+                &run.model_name,
+                specialty,
+                run.global_ai_prob,
+                run.face_max_prob,
+                run.local_max_prob,
+                run.background_median_prob,
+                run.three_class_global.map(raw_three_class_to_core),
+                run.three_class_face.map(raw_three_class_to_core),
+                run.tta_views,
+                run.inference_ms,
+            )
+        })
+        .collect();
+
+    let has_non_legacy = raw
+        .model_runs
+        .iter()
+        .any(|r| preset_to_model_specialty(r.preset) != ModelSpecialty::LegacyDiffusion);
+
+    // Aggregate per-face scores across all models for each detected YuNet face bounding box.
+    // `mean_fake_prob` uses specialist `face_weight()`, while `best_fake_prob` and
+    // `top_model_name` restrict to non-legacy models whenever `has_non_legacy == true`.
+    let face_boxes: Vec<onnx_ai::YunetFaceBox> = if !raw.detected_faces.is_empty() {
+        raw.detected_faces.clone()
+    } else {
+        raw.model_runs
+            .iter()
+            .find(|r| !r.face_predictions.is_empty())
+            .map(|r| {
+                r.face_predictions
+                    .iter()
+                    .map(|fp| onnx_ai::YunetFaceBox {
+                        x: fp.x,
+                        y: fp.y,
+                        width: fp.width,
+                        height: fp.height,
+                        score: fp.detect_score,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let mut detected_faces: Vec<DetectedFaceRegion> = Vec::with_capacity(face_boxes.len());
+    for (face_idx, face_box) in face_boxes.iter().enumerate() {
+        let mut weighted_prob_sum = 0.0_f64;
+        let mut weight_total = 0.0_f64;
+
+        let mut non_legacy_best_prob = 0.0_f32;
+        let mut non_legacy_best_weight = -1.0_f32;
+        let mut non_legacy_top_model = String::new();
+        let mut non_legacy_count = 0usize;
+
+        let mut all_best_prob = 0.0_f32;
+        let mut all_best_weight = -1.0_f32;
+        let mut all_top_model = String::new();
+        let mut all_count = 0usize;
+
+        for run in &raw.model_runs {
+            let pred = run
+                .face_predictions
+                .get(face_idx)
+                .filter(|fp| {
+                    fp.x == face_box.x
+                        && fp.y == face_box.y
+                        && fp.width == face_box.width
+                        && fp.height == face_box.height
+                })
+                .or_else(|| {
+                    run.face_predictions.iter().find(|fp| {
+                        fp.x == face_box.x
+                            && fp.y == face_box.y
+                            && fp.width == face_box.width
+                            && fp.height == face_box.height
+                    })
+                });
+
+            if let Some(fp) = pred {
+                let p = clean_unit_prob(fp.fake_prob);
+                let specialty = preset_to_model_specialty(run.preset);
+                let w = specialty.face_weight();
+                weighted_prob_sum += f64::from(p) * f64::from(w);
+                weight_total += f64::from(w);
+                all_count += 1;
+
+                let is_better_all = all_count == 1
+                    || p > all_best_prob + 1e-6
+                    || ((p - all_best_prob).abs() <= 1e-6 && w > all_best_weight);
+                if is_better_all {
+                    all_best_prob = p;
+                    all_best_weight = w;
+                    all_top_model = run.model_name.clone();
+                }
+
+                if specialty != ModelSpecialty::LegacyDiffusion {
+                    non_legacy_count += 1;
+                    let is_better_nl = non_legacy_count == 1
+                        || p > non_legacy_best_prob + 1e-6
+                        || ((p - non_legacy_best_prob).abs() <= 1e-6
+                            && w > non_legacy_best_weight);
+                    if is_better_nl {
+                        non_legacy_best_prob = p;
+                        non_legacy_best_weight = w;
+                        non_legacy_top_model = run.model_name.clone();
+                    }
+                }
+            }
+        }
+
+        let (best_fake_prob, top_model_name) = if has_non_legacy && non_legacy_count > 0 {
+            (non_legacy_best_prob, non_legacy_top_model)
+        } else {
+            (all_best_prob, all_top_model)
+        };
+
+        let mean_fake_prob = if weight_total > 0.0 {
+            (weighted_prob_sum / weight_total).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+
+        detected_faces.push(DetectedFaceRegion {
+            x: face_box.x,
+            y: face_box.y,
+            width: face_box.width,
+            height: face_box.height,
+            detect_score: clean_unit_prob(face_box.score),
+            best_fake_prob,
+            mean_fake_prob,
+            top_model_name,
+        });
+    }
+
+    // Aggregate per-tile spatial predictions across all models using specialist-weighted fusion:
+    // restrict to non-legacy models whenever `has_non_legacy == true`, blending
+    // `0.65 * weighted_mean + 0.35 * non_legacy_max` so a single noisy tile never paints the
+    // whole image solid red while real localized face-swaps remain bright coral-red.
+    let mut canonical_tiles: Vec<(u32, u32, u32, u32, bool)> = Vec::new();
+    for run in &raw.model_runs {
+        for tile in &run.local_tiles {
+            if let Some(existing) = canonical_tiles.iter_mut().find(|t| {
+                t.0 == tile.x && t.1 == tile.y && t.2 == tile.width && t.3 == tile.height
+            }) {
+                existing.4 |= tile.is_face;
+            } else {
+                canonical_tiles.push((tile.x, tile.y, tile.width, tile.height, tile.is_face));
+            }
+        }
+    }
+
+    let mut local_tiles: Vec<NeuralTileScore> = Vec::with_capacity(canonical_tiles.len());
+    for (tile_idx, &(tx, ty, tw, th, is_face_region)) in canonical_tiles.iter().enumerate() {
+        let mut non_legacy_weighted_sum = 0.0_f64;
+        let mut non_legacy_weight_total = 0.0_f64;
+        let mut non_legacy_max = 0.0_f32;
+        let mut non_legacy_best_weight = -1.0_f32;
+        let mut non_legacy_top_model = String::new();
+        let mut non_legacy_count = 0usize;
+
+        let mut all_weighted_sum = 0.0_f64;
+        let mut all_weight_total = 0.0_f64;
+        let mut all_max = 0.0_f32;
+        let mut all_best_weight = -1.0_f32;
+        let mut all_top_model = String::new();
+        let mut all_count = 0usize;
+
+        for run in &raw.model_runs {
+            let pred = run
+                .local_tiles
+                .get(tile_idx)
+                .filter(|t| t.x == tx && t.y == ty && t.width == tw && t.height == th)
+                .or_else(|| {
+                    run.local_tiles
+                        .iter()
+                        .find(|t| t.x == tx && t.y == ty && t.width == tw && t.height == th)
+                });
+
+            if let Some(tp) = pred {
+                let p = clean_unit_prob(tp.fake_prob);
+                let specialty = preset_to_model_specialty(run.preset);
+                let w = specialty.local_weight();
+
+                all_weighted_sum += f64::from(p) * f64::from(w);
+                all_weight_total += f64::from(w);
+                all_count += 1;
+                if all_count == 1
+                    || p > all_max + 1e-6
+                    || ((p - all_max).abs() <= 1e-6 && w > all_best_weight)
+                {
+                    all_max = p;
+                    all_best_weight = w;
+                    all_top_model = run.model_name.clone();
+                }
+
+                if specialty != ModelSpecialty::LegacyDiffusion {
+                    non_legacy_weighted_sum += f64::from(p) * f64::from(w);
+                    non_legacy_weight_total += f64::from(w);
+                    non_legacy_count += 1;
+                    if non_legacy_count == 1
+                        || p > non_legacy_max + 1e-6
+                        || ((p - non_legacy_max).abs() <= 1e-6 && w > non_legacy_best_weight)
+                    {
+                        non_legacy_max = p;
+                        non_legacy_best_weight = w;
+                        non_legacy_top_model = run.model_name.clone();
+                    }
+                }
+            }
+        }
+
+        let (fake_prob, top_model_name) = if has_non_legacy && non_legacy_count > 0 {
+            let weighted_mean = if non_legacy_weight_total > 0.0 {
+                (non_legacy_weighted_sum / non_legacy_weight_total).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let blended = (0.65 * weighted_mean + 0.35 * non_legacy_max).clamp(0.0, 1.0);
+            (blended, non_legacy_top_model)
+        } else {
+            let weighted_mean = if all_weight_total > 0.0 {
+                (all_weighted_sum / all_weight_total).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let blended = (0.65 * weighted_mean + 0.35 * all_max).clamp(0.0, 1.0);
+            (blended, all_top_model)
+        };
+
+        local_tiles.push(NeuralTileScore {
+            x: tx,
+            y: ty,
+            width: tw,
+            height: th,
+            is_face_region,
+            fake_prob: clean_unit_prob(fake_prob),
+            top_model_name,
+        });
+    }
+
+    let mut report = summarize_neural_ensemble(
+        model_entries,
+        detected_faces,
+        local_tiles,
+        raw.face_detector_used,
+    );
+    report.total_inference_ms = raw.total_inference_ms;
+    report
 }
 
 #[cfg(test)]
@@ -5377,8 +5833,10 @@ mod tests {
     }
 
     #[test]
-    fn ai_model_preset_persisted_settings_roundtrip_all_five_presets() {
+    fn ai_model_preset_persisted_settings_roundtrip_all_seven_presets() {
         let cases = [
+            (AiModelPreset::Frontier2026Fp16, "frontier_2026_fp16"),
+            (AiModelPreset::AiDeepfakeReal3Class, "ai_deepfake_real_3class"),
             (AiModelPreset::DistilledInt8, "distilled_int8"),
             (AiModelPreset::SmogyInt8, "smogy_int8"),
             (AiModelPreset::DeepfakeV2Int8, "deepfake_v2_int8"),
@@ -5416,6 +5874,395 @@ mod tests {
     }
 
     #[test]
+    fn raw_ensemble_to_core_report_faceswap_and_neural_local_overlay() {
+        use lovely_png_core::EnsembleRecommendationKind;
+
+        let face_box = onnx_ai::YunetFaceBox {
+            x: 16,
+            y: 12,
+            width: 32,
+            height: 32,
+            score: 0.94,
+        };
+        let raw = onnx_ai::RawEnsembleRunOutput {
+            face_detector_used: true,
+            detected_faces: vec![face_box],
+            model_runs: vec![
+                onnx_ai::RawBalancedModelRun {
+                    preset: AiModelPreset::SmogyInt8,
+                    model_id: "smogy_int8".to_string(),
+                    model_name: "SMOGY AI Detector (INT8)".to_string(),
+                    global_ai_prob: 0.0,
+                    face_predictions: vec![onnx_ai::RawFacePrediction {
+                        x: face_box.x,
+                        y: face_box.y,
+                        width: face_box.width,
+                        height: face_box.height,
+                        detect_score: face_box.score,
+                        fake_prob: 0.0,
+                        three_class: None,
+                    }],
+                    local_tiles: vec![
+                        onnx_ai::RawTilePrediction {
+                            x: 0,
+                            y: 0,
+                            width: 64,
+                            height: 64,
+                            is_face: true,
+                            fake_prob: 0.0,
+                            three_class: None,
+                        },
+                        onnx_ai::RawTilePrediction {
+                            x: 64,
+                            y: 0,
+                            width: 64,
+                            height: 64,
+                            is_face: false,
+                            fake_prob: 0.0,
+                            three_class: None,
+                        },
+                    ],
+                    face_max_prob: Some(0.0),
+                    local_max_prob: 0.0,
+                    background_median_prob: 0.0,
+                    three_class_global: None,
+                    three_class_face: None,
+                    tta_views: 5,
+                    inference_ms: 68,
+                },
+                onnx_ai::RawBalancedModelRun {
+                    preset: AiModelPreset::DeepfakeV2Int8,
+                    model_id: "deepfake_v2_int8".to_string(),
+                    model_name: "Deepfake Detector v2 (INT8 · 83 MB)".to_string(),
+                    global_ai_prob: 0.73,
+                    face_predictions: vec![onnx_ai::RawFacePrediction {
+                        x: face_box.x,
+                        y: face_box.y,
+                        width: face_box.width,
+                        height: face_box.height,
+                        detect_score: face_box.score,
+                        fake_prob: 0.92,
+                        three_class: None,
+                    }],
+                    local_tiles: vec![
+                        onnx_ai::RawTilePrediction {
+                            x: 0,
+                            y: 0,
+                            width: 64,
+                            height: 64,
+                            is_face: true,
+                            fake_prob: 0.92,
+                            three_class: None,
+                        },
+                        onnx_ai::RawTilePrediction {
+                            x: 64,
+                            y: 0,
+                            width: 64,
+                            height: 64,
+                            is_face: false,
+                            fake_prob: 0.05,
+                            three_class: None,
+                        },
+                    ],
+                    face_max_prob: Some(0.92),
+                    local_max_prob: 0.92,
+                    background_median_prob: 0.05,
+                    three_class_global: None,
+                    three_class_face: None,
+                    tta_views: 5,
+                    inference_ms: 84,
+                },
+            ],
+            total_inference_ms: 175,
+        };
+
+        let ensemble = raw_ensemble_to_core_report(&raw);
+        assert_eq!(
+            ensemble.recommendation,
+            EnsembleRecommendationKind::LocalFaceSwapOrInpaint
+        );
+        assert_eq!(ensemble.total_inference_ms, 175);
+        assert_eq!(ensemble.model_entries.len(), 2);
+        assert_eq!(ensemble.detected_faces.len(), 1);
+        assert!((ensemble.detected_faces[0].best_fake_prob - 0.92).abs() < 1e-4);
+        // Specialist-weighted face mean: (0.0 * 0.60 + 0.92 * 1.45) / (0.60 + 1.45)
+        let expected_face_mean = (0.0 * ModelSpecialty::LegacyDiffusion.face_weight()
+            + 0.92 * ModelSpecialty::FaceDeepfake.face_weight())
+            / (ModelSpecialty::LegacyDiffusion.face_weight()
+                + ModelSpecialty::FaceDeepfake.face_weight());
+        assert!((ensemble.detected_faces[0].mean_fake_prob - expected_face_mean).abs() < 1e-4);
+        assert_eq!(
+            ensemble.detected_faces[0].top_model_name,
+            "Deepfake Detector v2 (INT8 · 83 MB)"
+        );
+        assert_eq!(ensemble.local_tiles.len(), 2);
+        assert!((ensemble.local_tiles[0].fake_prob - 0.92).abs() < 1e-4);
+        assert!(ensemble.local_tiles[1].fake_prob <= 0.10);
+
+        // Verify store fusion, progress/error helpers, and NeuralLocal canvas overlay rendering
+        let mut store = AppStore::new();
+        let tab0 = store.open_sample("ai_artwork").unwrap();
+        store.ensure_active_base_textures();
+        let tab0_id = store.tabs[tab0].id;
+        let rev0 = store.tabs[tab0].content_revision;
+        let _ = store.ensure_authenticity_report().unwrap();
+
+        // Before ensemble runs, NeuralLocal cleanly returns None
+        store.set_forensic_overlay(ForensicCanvasOverlay::NeuralLocal);
+        assert!(store.active_forensic_overlay_rgba().is_none());
+
+        store.set_authenticity_ensemble_progress(
+            tab0_id,
+            Some("正在复核 (1/2)：Deepfake Detector v2…".to_string()),
+        );
+        assert!(
+            store.tabs[tab0]
+                .authenticity_cache
+                .as_ref()
+                .unwrap()
+                .ensemble_progress_text
+                .is_some()
+        );
+
+        store.apply_authenticity_ensemble_result(tab0_id, rev0, ensemble);
+        {
+            let cache = store.tabs[tab0].authenticity_cache.as_ref().unwrap();
+            assert!(!cache.ensemble_running);
+            assert!(cache.ensemble_progress_text.is_none());
+            assert!(cache.ensemble_error.is_none());
+            assert!(cache.report.neural_ensemble.is_some());
+            assert!(cache.report.ai_report.neural_result.is_some());
+            let ai_cache = store.tabs[tab0].ai_detect_cache.as_ref().unwrap();
+            assert!(ai_cache.report.neural_result.is_some());
+        }
+
+        // Now ForensicCanvasOverlay::NeuralLocal renders & caches a valid RGBA buffer
+        store.set_forensic_overlay(ForensicCanvasOverlay::NeuralLocal);
+        let overlay = store
+            .active_forensic_overlay_rgba()
+            .expect("NeuralLocal overlay should render once neural_ensemble is populated");
+        assert!(overlay.width > 0 && overlay.height > 0);
+        assert_eq!(
+            overlay.pixels.len(),
+            (overlay.width as usize) * (overlay.height as usize) * 4
+        );
+        assert!(
+            store.tabs[tab0]
+                .authenticity_cache
+                .as_ref()
+                .unwrap()
+                .cached_neural_local_rgba
+                .is_some()
+        );
+
+        // Error helper clears running & records message
+        store.tabs[tab0].authenticity_cache.as_mut().unwrap().ensemble_running = true;
+        store.apply_authenticity_ensemble_error(tab0_id, rev0, "simulated error".to_string());
+        let cache = store.tabs[tab0].authenticity_cache.as_ref().unwrap();
+        assert!(!cache.ensemble_running);
+        assert_eq!(cache.ensemble_error.as_deref(), Some("simulated error"));
+    }
+
+    #[test]
+    fn raw_ensemble_to_core_report_ignores_flat_100_smogy_outlier_on_faces_tiles_and_delta() {
+        use lovely_png_core::EnsembleRecommendationKind;
+
+        let face_box = onnx_ai::YunetFaceBox {
+            x: 227,
+            y: 93,
+            width: 30,
+            height: 39,
+            score: 0.92,
+        };
+        let raw = onnx_ai::RawEnsembleRunOutput {
+            face_detector_used: true,
+            detected_faces: vec![face_box],
+            model_runs: vec![
+                onnx_ai::RawBalancedModelRun {
+                    preset: AiModelPreset::Frontier2026Fp16,
+                    model_id: "frontier_2026_fp16".to_string(),
+                    model_name: "Frontier 2026 FLUX.2 (FP16 · 42 MB)".to_string(),
+                    global_ai_prob: 0.0,
+                    face_predictions: vec![onnx_ai::RawFacePrediction {
+                        x: face_box.x,
+                        y: face_box.y,
+                        width: face_box.width,
+                        height: face_box.height,
+                        detect_score: face_box.score,
+                        fake_prob: 0.0,
+                        three_class: None,
+                    }],
+                    local_tiles: vec![
+                        onnx_ai::RawTilePrediction {
+                            x: 0,
+                            y: 0,
+                            width: 128,
+                            height: 128,
+                            is_face: true,
+                            fake_prob: 0.0,
+                            three_class: None,
+                        },
+                        onnx_ai::RawTilePrediction {
+                            x: 128,
+                            y: 0,
+                            width: 128,
+                            height: 128,
+                            is_face: false,
+                            fake_prob: 0.0,
+                            three_class: None,
+                        },
+                    ],
+                    face_max_prob: Some(0.0),
+                    local_max_prob: 0.0,
+                    background_median_prob: 0.0,
+                    three_class_global: None,
+                    three_class_face: None,
+                    tta_views: 6,
+                    inference_ms: 420,
+                },
+                onnx_ai::RawBalancedModelRun {
+                    preset: AiModelPreset::DeepfakeV2Int8,
+                    model_id: "deepfake_v2_int8".to_string(),
+                    model_name: "Deepfake Detector v2 (INT8 · 83 MB)".to_string(),
+                    global_ai_prob: 0.56,
+                    face_predictions: vec![onnx_ai::RawFacePrediction {
+                        x: face_box.x,
+                        y: face_box.y,
+                        width: face_box.width,
+                        height: face_box.height,
+                        detect_score: face_box.score,
+                        fake_prob: 0.60,
+                        three_class: None,
+                    }],
+                    local_tiles: vec![
+                        onnx_ai::RawTilePrediction {
+                            x: 0,
+                            y: 0,
+                            width: 128,
+                            height: 128,
+                            is_face: true,
+                            fake_prob: 0.60,
+                            three_class: None,
+                        },
+                        onnx_ai::RawTilePrediction {
+                            x: 128,
+                            y: 0,
+                            width: 128,
+                            height: 128,
+                            is_face: false,
+                            fake_prob: 0.55,
+                            three_class: None,
+                        },
+                    ],
+                    face_max_prob: Some(0.60),
+                    local_max_prob: 0.60,
+                    background_median_prob: 0.55,
+                    three_class_global: None,
+                    three_class_face: None,
+                    tta_views: 6,
+                    inference_ms: 210,
+                },
+                onnx_ai::RawBalancedModelRun {
+                    preset: AiModelPreset::SmogyInt8,
+                    model_id: "smogy_int8".to_string(),
+                    model_name: "SMOGY AI Detector (INT8)".to_string(),
+                    global_ai_prob: 1.0,
+                    face_predictions: vec![onnx_ai::RawFacePrediction {
+                        x: face_box.x,
+                        y: face_box.y,
+                        width: face_box.width,
+                        height: face_box.height,
+                        detect_score: face_box.score,
+                        fake_prob: 1.0,
+                        three_class: None,
+                    }],
+                    local_tiles: vec![
+                        onnx_ai::RawTilePrediction {
+                            x: 0,
+                            y: 0,
+                            width: 128,
+                            height: 128,
+                            is_face: true,
+                            fake_prob: 1.0,
+                            three_class: None,
+                        },
+                        onnx_ai::RawTilePrediction {
+                            x: 128,
+                            y: 0,
+                            width: 128,
+                            height: 128,
+                            is_face: false,
+                            fake_prob: 1.0,
+                            three_class: None,
+                        },
+                    ],
+                    face_max_prob: Some(1.0),
+                    local_max_prob: 1.0,
+                    background_median_prob: 1.0,
+                    three_class_global: None,
+                    three_class_face: None,
+                    tta_views: 6,
+                    inference_ms: 910,
+                },
+            ],
+            total_inference_ms: 1540,
+        };
+
+        let ensemble = raw_ensemble_to_core_report(&raw);
+        assert_eq!(ensemble.detected_faces.len(), 1);
+        assert!(
+            (ensemble.detected_faces[0].best_fake_prob - 0.60).abs() < 1e-4,
+            "flat-100% SmogyInt8 outlier must NOT override face best_fake_prob to 1.0, got {}",
+            ensemble.detected_faces[0].best_fake_prob
+        );
+        assert_eq!(
+            ensemble.detected_faces[0].top_model_name,
+            "Deepfake Detector v2 (INT8 · 83 MB)"
+        );
+        let expected_face_mean = (0.0 * ModelSpecialty::FrontierModernAi.face_weight()
+            + 0.60 * ModelSpecialty::FaceDeepfake.face_weight()
+            + 1.0 * ModelSpecialty::LegacyDiffusion.face_weight())
+            / (ModelSpecialty::FrontierModernAi.face_weight()
+                + ModelSpecialty::FaceDeepfake.face_weight()
+                + ModelSpecialty::LegacyDiffusion.face_weight());
+        assert!((ensemble.detected_faces[0].mean_fake_prob - expected_face_mean).abs() < 1e-4);
+
+        // Tile scores use non-legacy specialist-weighted blend: 0.65 * weighted_mean + 0.35 * max
+        assert_eq!(ensemble.local_tiles.len(), 2);
+        assert!(
+            ensemble.local_tiles[0].fake_prob < 0.55,
+            "face tile must not be painted solid red by flat-100% SMOGY, got {}",
+            ensemble.local_tiles[0].fake_prob
+        );
+        assert!(
+            ensemble.local_tiles[1].fake_prob < 0.50,
+            "background tile must not be painted solid red by flat-100% SMOGY, got {}",
+            ensemble.local_tiles[1].fake_prob
+        );
+        assert_eq!(
+            ensemble.local_tiles[0].top_model_name,
+            "Deepfake Detector v2 (INT8 · 83 MB)"
+        );
+        assert_eq!(
+            ensemble.local_tiles[1].top_model_name,
+            "Deepfake Detector v2 (INT8 · 83 MB)"
+        );
+
+        // Same-model local_vs_bg_delta <= 0.15 (actual is 0.60 - 0.55 = 0.05) and no false face-swap
+        assert!(
+            ensemble.local_vs_bg_delta <= 0.15,
+            "flat-100% SMOGY must NOT create phantom local_vs_bg_delta > 0.15, got {}",
+            ensemble.local_vs_bg_delta
+        );
+        assert!((ensemble.local_vs_bg_delta - 0.05).abs() < 1e-4);
+        assert!((ensemble.local_peak_prob - 0.60).abs() < 1e-4);
+        assert_ne!(
+            ensemble.recommendation,
+            EnsembleRecommendationKind::LocalFaceSwapOrInpaint
+        );
+    }
+
+    #[test]
     fn authenticity_tab_cache_lifecycle_overlays_ela_neural_and_modal_exclusion() {
         let mut store = AppStore::new();
         let tab0 = store.open_sample("ai_artwork").unwrap();
@@ -5435,15 +6282,23 @@ mod tests {
         assert!(store.tabs[tab0].authenticity_cache.is_some());
         assert!(store.tabs[tab0].ai_detect_cache.is_some());
 
-        // 2. Forensics overlays render valid RGBA buffers for all 6 active modes without invalidating report
+        // 2. Forensics overlays render valid RGBA buffers for active modes without invalidating report
+        //    (`NeuralLocal` cleanly returns `None` until multi-model ensemble has run)
         for mode in ForensicCanvasOverlay::ACTIVE_MODES {
             store.set_forensic_overlay(*mode);
             assert_eq!(store.tabs[tab0].forensic_overlay, *mode);
-            let rgba = store
-                .active_forensic_overlay_rgba()
-                .expect("active forensic overlay should render RGBA");
-            assert!(rgba.width > 0 && rgba.height > 0);
-            assert_eq!(rgba.pixels.len(), (rgba.width as usize) * (rgba.height as usize) * 4);
+            if *mode == ForensicCanvasOverlay::NeuralLocal {
+                assert!(
+                    store.active_forensic_overlay_rgba().is_none(),
+                    "NeuralLocal must return None before ensemble inference"
+                );
+            } else {
+                let rgba = store
+                    .active_forensic_overlay_rgba()
+                    .expect("active forensic overlay should render RGBA");
+                assert!(rgba.width > 0 && rgba.height > 0);
+                assert_eq!(rgba.pixels.len(), (rgba.width as usize) * (rgba.height as usize) * 4);
+            }
         }
         assert!(store.tabs[tab0].authenticity_cache.as_ref().unwrap().cached_ela_rgba.is_some());
         assert!(store.tabs[tab0].authenticity_cache.as_ref().unwrap().cached_block_grid_rgba.is_some());

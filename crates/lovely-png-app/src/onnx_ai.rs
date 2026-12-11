@@ -30,10 +30,30 @@ pub const HF_CN_MIRROR_BASE: &str = "https://hf-mirror.com";
 const DEFAULT_INPUT_IMAGE_SIZE: u32 = 224;
 const COMMUNITY_FORENSICS_INPUT_SIZE: u32 = 384;
 const COMMUNITY_FORENSICS_SHORTEST_EDGE: u32 = 440;
+const FRONTIER_2026_LOGIT_BIAS: f32 = -0.740_335_8_f32;
 const TTA_MULTI_CROP_MIN_DIM: u32 = 320;
 const MIN_VALID_DLL_BYTES: u64 = 100 * 1024;
 const MIN_VALID_MODEL_BYTES: u64 = 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+// Ultra-Lightweight OpenCV YuNet Face Detector (227.1 KB, MIT)
+pub const YUNET_REPO: &str = "opencv/face_detection_yunet";
+pub const YUNET_REMOTE_FILE: &str = "face_detection_yunet_2023mar.onnx";
+pub const YUNET_LOCAL_FILENAME: &str = "yunet_face_2023mar.onnx";
+pub const YUNET_SIZE_BYTES: u64 = 232_589;
+pub const YUNET_GITHUB_FALLBACK_URL: &str =
+    "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx";
+const MIN_VALID_YUNET_BYTES: u64 = 100 * 1024;
+const YUNET_INPUT_SIZE: u32 = 640;
+const YUNET_SCORE_THRESHOLD: f32 = 0.60;
+const YUNET_NMS_IOU_THRESHOLD: f32 = 0.30;
+const YUNET_TOP_K_BEFORE_NMS: usize = 5000;
+const YUNET_MAX_FACES: usize = 5;
+const YUNET_MIN_FACE_DIM_PX: u32 = 24;
+const MAX_ENSEMBLE_FACES: usize = 3;
+const FACE_CONTEXT_EXPANSION_RATIO: f32 = 1.55;
+const LOCAL_GRID_LARGE_DIM_THRESHOLD: u32 = 900;
+const FACE_TILE_OVERLAP_IOU_THRESHOLD: f32 = 0.15;
 
 // ---------------------------------------------------------------------------
 // Public Model Presets, Metadata, Progress & Inference Output Types
@@ -41,6 +61,8 @@ const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum AiModelPreset {
+    Frontier2026Fp16,
+    AiDeepfakeReal3Class,
     SmogyInt8,
     DeepfakeV2Int8,
     CommunityForensicsViT,
@@ -49,6 +71,20 @@ pub enum AiModelPreset {
     #[serde(other)]
     DistilledInt8,
 }
+
+pub const BUILTIN_PRESETS: [AiModelPreset; 6] = [
+    AiModelPreset::Frontier2026Fp16,
+    AiModelPreset::DeepfakeV2Int8,
+    AiModelPreset::AiDeepfakeReal3Class,
+    AiModelPreset::CommunityForensicsViT,
+    AiModelPreset::DistilledInt8,
+    AiModelPreset::SmogyInt8,
+];
+
+pub const RECOMMENDED_ENSEMBLE_PRESETS: [AiModelPreset; 2] = [
+    AiModelPreset::Frontier2026Fp16,
+    AiModelPreset::DeepfakeV2Int8,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AiModelMeta {
@@ -119,8 +155,108 @@ impl From<OnnxInferenceOutput> for lovely_png_core::NeuralModelResult {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct YunetFaceBox {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RawThreeClassProbs {
+    pub artificial: f32,
+    pub deepfake: f32,
+    pub real: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RawTilePrediction {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub is_face: bool,
+    pub fake_prob: f32,
+    pub three_class: Option<RawThreeClassProbs>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RawFacePrediction {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub detect_score: f32,
+    pub fake_prob: f32,
+    pub three_class: Option<RawThreeClassProbs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawBalancedModelRun {
+    pub preset: AiModelPreset,
+    pub model_id: String,
+    pub model_name: String,
+    pub global_ai_prob: f32,
+    pub face_predictions: Vec<RawFacePrediction>,
+    pub local_tiles: Vec<RawTilePrediction>,
+    pub face_max_prob: Option<f32>,
+    pub local_max_prob: f32,
+    pub background_median_prob: f32,
+    pub three_class_global: Option<RawThreeClassProbs>,
+    pub three_class_face: Option<RawThreeClassProbs>,
+    pub tta_views: usize,
+    pub inference_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawEnsembleRunOutput {
+    pub face_detector_used: bool,
+    pub detected_faces: Vec<YunetFaceBox>,
+    pub model_runs: Vec<RawBalancedModelRun>,
+    pub total_inference_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnsembleBundleProgress {
+    pub step_index: usize,
+    pub total_steps: usize,
+    pub item_label_zh: &'static str,
+    pub item_label_en: &'static str,
+    pub stage: DownloadStage,
+    pub item_downloaded_bytes: u64,
+    pub item_total_bytes: Option<u64>,
+}
+
 pub fn preset_meta(preset: AiModelPreset) -> AiModelMeta {
     match preset {
+        AiModelPreset::Frontier2026Fp16 => AiModelMeta {
+            id: "frontier_2026_fp16",
+            name: "Frontier 2026 FLUX.2 (FP16 · 42 MB)",
+            approx_mb: 41.8,
+            size_bytes: 43_778_110,
+            license: "MIT",
+            desc_zh: "2026 前沿模型取证（专克 FLUX.2 / Seedream / MJ7 / 抗压缩，MIT）",
+            desc_en: "2026 frontier AI forensics (FLUX.2 / Seedream / MJ7, compression-robust, MIT).",
+            repo: Some("Thermostatic/community-forensics-frontier-detector-2026-08"),
+            remote_file: Some("community_forensics_frontier_fp16.onnx"),
+            local_filename: Some("community_forensics_frontier_fp16.onnx"),
+            ai_logit_index: 0,
+        },
+        AiModelPreset::AiDeepfakeReal3Class => AiModelMeta {
+            id: "ai_deepfake_real_3class",
+            name: "AI / 换脸 / 实拍 三分类 (INT8 · 83 MB)",
+            approx_mb: 83.3,
+            size_bytes: 87_346_871,
+            license: "Apache-2.0",
+            desc_zh: "三分类区分纯 AI 生成、局部换脸 Deepfake 与真实实拍（Apache-2.0）",
+            desc_en: "3-class classifier separating AI-generated, Deepfake face-swap, and real photos (Apache-2.0).",
+            repo: Some("prithivMLmods/AI-vs-Deepfake-vs-Real-ONNX"),
+            remote_file: Some("onnx/model_int8.onnx"),
+            local_filename: Some("ai_deepfake_real_3class_int8.onnx"),
+            ai_logit_index: 0,
+        },
         AiModelPreset::DistilledInt8 => AiModelMeta {
             id: "distilled_int8",
             name: "AI Image Detect Distilled (INT8)",
@@ -201,6 +337,15 @@ pub fn model_download_url(preset: AiModelPreset, use_cn_mirror: bool) -> Option<
     Some(format!("{base}/{repo}/resolve/main/{file}"))
 }
 
+pub fn yunet_download_url(use_cn_mirror: bool) -> String {
+    let base = if use_cn_mirror {
+        HF_CN_MIRROR_BASE
+    } else {
+        HF_OFFICIAL_BASE
+    };
+    format!("{base}/{YUNET_REPO}/resolve/main/{YUNET_REMOTE_FILE}")
+}
+
 // ---------------------------------------------------------------------------
 // Local Storage Paths & Installation Checks
 // ---------------------------------------------------------------------------
@@ -225,12 +370,26 @@ pub fn runtime_dll_path() -> PathBuf {
     models_dir().join("onnxruntime.dll")
 }
 
+pub fn yunet_model_path() -> PathBuf {
+    models_dir().join(YUNET_LOCAL_FILENAME)
+}
+
+pub fn is_yunet_cached() -> bool {
+    let path = yunet_model_path();
+    let Ok(meta) = fs::metadata(&path) else {
+        return false;
+    };
+    meta.is_file() && meta.len() >= MIN_VALID_YUNET_BYTES
+}
+
 pub fn model_file_path(preset: AiModelPreset, custom_path: Option<&Path>) -> Option<PathBuf> {
     match preset {
         AiModelPreset::Custom => custom_path
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf),
-        AiModelPreset::DistilledInt8
+        AiModelPreset::Frontier2026Fp16
+        | AiModelPreset::AiDeepfakeReal3Class
+        | AiModelPreset::DistilledInt8
         | AiModelPreset::SmogyInt8
         | AiModelPreset::DeepfakeV2Int8
         | AiModelPreset::CommunityForensicsViT => {
@@ -266,13 +425,33 @@ pub fn is_model_installed(preset: AiModelPreset, custom_path: Option<&Path>) -> 
     }
     match preset {
         AiModelPreset::Custom => meta.len() > 0,
-        AiModelPreset::DistilledInt8
+        AiModelPreset::Frontier2026Fp16
+        | AiModelPreset::AiDeepfakeReal3Class
+        | AiModelPreset::DistilledInt8
         | AiModelPreset::SmogyInt8
         | AiModelPreset::DeepfakeV2Int8
-        | AiModelPreset::CommunityForensicsViT => {
-            meta.len() >= MIN_VALID_MODEL_BYTES
-        }
+        | AiModelPreset::CommunityForensicsViT => meta.len() >= MIN_VALID_MODEL_BYTES,
     }
+}
+
+pub fn cached_runnable_presets(custom_path: Option<&Path>) -> Vec<AiModelPreset> {
+    let mut runnable: Vec<AiModelPreset> = BUILTIN_PRESETS
+        .iter()
+        .copied()
+        .filter(|&preset| is_model_installed(preset, None))
+        .collect();
+    if custom_path.is_some() && is_model_installed(AiModelPreset::Custom, custom_path) {
+        runnable.push(AiModelPreset::Custom);
+    }
+    runnable
+}
+
+pub fn is_recommended_ensemble_ready() -> bool {
+    is_runtime_installed()
+        && is_yunet_cached()
+        && RECOMMENDED_ENSEMBLE_PRESETS
+            .iter()
+            .all(|&preset| is_model_installed(preset, None))
 }
 
 pub fn delete_cached_model(preset: AiModelPreset) -> Result<(), String> {
@@ -304,16 +483,30 @@ struct PreprocessConfig {
     resize_filter: FilterType,
     mean: [f32; 3],
     std: [f32; 3],
+    /// Optional additive logit calibration bias applied to single-logit sigmoid heads
+    /// (`p_ai = sigmoid(raw_logit + logit_bias)`). Zero for uncalibrated/softmax models.
+    logit_bias: f32,
 }
 
 fn preprocess_config(preset: AiModelPreset) -> PreprocessConfig {
     match preset {
-        AiModelPreset::DistilledInt8 | AiModelPreset::DeepfakeV2Int8 => PreprocessConfig {
+        AiModelPreset::Frontier2026Fp16 => PreprocessConfig {
+            input_size: COMMUNITY_FORENSICS_INPUT_SIZE,
+            resize_shortest_edge: Some(COMMUNITY_FORENSICS_SHORTEST_EDGE),
+            resize_filter: FilterType::CatmullRom,
+            mean: [0.485, 0.456, 0.406],
+            std: [0.229, 0.224, 0.225],
+            logit_bias: FRONTIER_2026_LOGIT_BIAS,
+        },
+        AiModelPreset::DistilledInt8
+        | AiModelPreset::DeepfakeV2Int8
+        | AiModelPreset::AiDeepfakeReal3Class => PreprocessConfig {
             input_size: DEFAULT_INPUT_IMAGE_SIZE,
             resize_shortest_edge: None,
             resize_filter: FilterType::Triangle,
             mean: [0.5, 0.5, 0.5],
             std: [0.5, 0.5, 0.5],
+            logit_bias: 0.0,
         },
         AiModelPreset::SmogyInt8 | AiModelPreset::Custom => PreprocessConfig {
             input_size: DEFAULT_INPUT_IMAGE_SIZE,
@@ -321,6 +514,7 @@ fn preprocess_config(preset: AiModelPreset) -> PreprocessConfig {
             resize_filter: FilterType::CatmullRom,
             mean: [0.485, 0.456, 0.406],
             std: [0.229, 0.224, 0.225],
+            logit_bias: 0.0,
         },
         AiModelPreset::CommunityForensicsViT => PreprocessConfig {
             input_size: COMMUNITY_FORENSICS_INPUT_SIZE,
@@ -328,6 +522,7 @@ fn preprocess_config(preset: AiModelPreset) -> PreprocessConfig {
             resize_filter: FilterType::CatmullRom,
             mean: [0.48145466, 0.4578275, 0.40821073],
             std: [0.26862954, 0.261_302_6, 0.275_777_1],
+            logit_bias: 0.0,
         },
     }
 }
@@ -539,6 +734,14 @@ fn softmax(logits: &[f32]) -> Result<Vec<f32>, String> {
 }
 
 fn extract_ai_real_probs(logits: &[f32], ai_logit_index: usize) -> Result<(f32, f32), String> {
+    extract_ai_real_probs_with_bias(logits, ai_logit_index, 0.0)
+}
+
+fn extract_ai_real_probs_with_bias(
+    logits: &[f32],
+    ai_logit_index: usize,
+    logit_bias: f32,
+) -> Result<(f32, f32), String> {
     if logits.is_empty() {
         return Err("Model returned empty output logits.".to_string());
     }
@@ -548,7 +751,7 @@ fn extract_ai_real_probs(logits: &[f32], ai_logit_index: usize) -> Result<(f32, 
                 "Configured AI logit index {ai_logit_index} is out of bounds for 1-logit output."
             ));
         }
-        let x = f64::from(logits[0]);
+        let x = f64::from(logits[0]) + f64::from(logit_bias);
         if !x.is_finite() {
             return Err("Model produced non-finite single logit.".to_string());
         }
@@ -579,80 +782,505 @@ fn extract_ai_real_probs(logits: &[f32], ai_logit_index: usize) -> Result<(f32, 
     Ok((ai_prob, real_prob))
 }
 
+fn decode_model_logits(
+    logits: &[f32],
+    preset: AiModelPreset,
+    custom_ai_logit_index: usize,
+) -> Result<(f32, f32, Option<RawThreeClassProbs>), String> {
+    if preset == AiModelPreset::AiDeepfakeReal3Class {
+        if logits.len() != 3 {
+            return Err(format!(
+                "AI/Deepfake/Real 3-class model expected 3 logits, got {}.",
+                logits.len()
+            ));
+        }
+        let probs = softmax(logits)?;
+        let artificial = probs[0].clamp(0.0, 1.0);
+        let deepfake = probs[1].clamp(0.0, 1.0);
+        let real = probs[2].clamp(0.0, 1.0);
+        let ai_prob = (artificial + deepfake).clamp(0.0, 1.0);
+        return Ok((
+            ai_prob,
+            real,
+            Some(RawThreeClassProbs {
+                artificial,
+                deepfake,
+                real,
+            }),
+        ));
+    }
+
+    let cfg = preprocess_config(preset);
+    let ai_logit_index = match preset {
+        AiModelPreset::Custom => custom_ai_logit_index,
+        _ => preset_meta(preset).ai_logit_index,
+    };
+    let (ai_prob, real_prob) =
+        extract_ai_real_probs_with_bias(logits, ai_logit_index, cfg.logit_bias)?;
+    Ok((ai_prob, real_prob, None))
+}
+
 // ---------------------------------------------------------------------------
-// Cached ONNX Runtime Environment & Session (ort 2.0.0-rc.15 load-dynamic)
+// OpenCV YuNet Face Detector Preprocessing, 12-Output Decoding & Ensemble Geometry
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CropRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawYunetCandidate {
+    x1: f32,
+    y1: f32,
+    bw: f32,
+    bh: f32,
+    score: f32,
+}
+
+struct YunetStrideOutputs<'a> {
+    stride: usize,
+    cls: &'a [f32],
+    obj: &'a [f32],
+    bbox: &'a [f32],
+}
+
+/// Builds YuNet's exact static `[1, 3, 640, 640]` input tensor:
+/// aspect-ratio-preserving resize (`scale = min(640/w, 640/h)`), bottom/right zero-padding,
+/// NCHW **BGR** channel order (`ch0=B, ch1=G, ch2=R`), raw `0.0..=255.0` `f32`.
+fn build_yunet_bgr_tensor(rgb: &RgbImage) -> (Vec<f32>, f32, u32, u32) {
+    let (orig_w, orig_h) = rgb.dimensions();
+    let side = YUNET_INPUT_SIZE;
+    let scale = (side as f32 / orig_w.max(1) as f32).min(side as f32 / orig_h.max(1) as f32);
+    let rw = ((orig_w as f32 * scale).round() as u32).clamp(1, side);
+    let rh = ((orig_h as f32 * scale).round() as u32).clamp(1, side);
+
+    let resized = imageops::resize(rgb, rw, rh, FilterType::Triangle);
+
+    let side_usize = side as usize;
+    let plane_len = side_usize * side_usize;
+    let mut tensor = vec![0.0f32; 3 * plane_len];
+    let (plane_b, rest) = tensor.split_at_mut(plane_len);
+    let (plane_g, plane_r) = rest.split_at_mut(plane_len);
+
+    for y in 0..rh {
+        let row_off = (y as usize) * side_usize;
+        for x in 0..rw {
+            let px = resized.get_pixel(x, y);
+            let idx = row_off + (x as usize);
+            plane_b[idx] = f32::from(px[2]);
+            plane_g[idx] = f32::from(px[1]);
+            plane_r[idx] = f32::from(px[0]);
+        }
+    }
+
+    (tensor, scale, rw, rh)
+}
+
+fn candidate_iou_f32(a: &RawYunetCandidate, b: &RawYunetCandidate) -> f32 {
+    let ax2 = a.x1 + a.bw;
+    let ay2 = a.y1 + a.bh;
+    let bx2 = b.x1 + b.bw;
+    let by2 = b.y1 + b.bh;
+    let ix1 = a.x1.max(b.x1);
+    let iy1 = a.y1.max(b.y1);
+    let ix2 = ax2.min(bx2);
+    let iy2 = ay2.min(by2);
+    let iw = (ix2 - ix1).max(0.0);
+    let ih = (iy2 - iy1).max(0.0);
+    let inter = iw * ih;
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let area_a = a.bw.max(0.0) * a.bh.max(0.0);
+    let area_b = b.bw.max(0.0) * b.bh.max(0.0);
+    let union = area_a + area_b - inter;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+/// Decodes OpenCV YuNet multi-stride outputs (`strides = [8, 16, 32]`), runs greedy NMS,
+/// maps surviving detections back to original pixel coordinates via `/ scale`, filters
+/// out tiny boxes (`< 24px`), and keeps the top 5 largest/highest-confidence faces.
+fn decode_yunet_outputs(
+    stride_outputs: &[YunetStrideOutputs<'_>],
+    orig_w: u32,
+    orig_h: u32,
+    scale: f32,
+    score_threshold: f32,
+    nms_iou_threshold: f32,
+) -> Result<Vec<YunetFaceBox>, String> {
+    if orig_w == 0 || orig_h == 0 || !scale.is_finite() || scale <= 0.0 {
+        return Err("Invalid image dimensions or scale for YuNet decoding.".to_string());
+    }
+
+    let side = YUNET_INPUT_SIZE as usize;
+    let mut candidates = Vec::new();
+
+    for layer in stride_outputs {
+        if layer.stride == 0 || !side.is_multiple_of(layer.stride) {
+            return Err(format!("Unsupported YuNet feature-map stride {}.", layer.stride));
+        }
+        let cols = side / layer.stride;
+        let rows = cols;
+        let cells = rows * cols;
+        if layer.cls.len() < cells || layer.obj.len() < cells || layer.bbox.len() < cells * 4 {
+            return Err(format!(
+                "YuNet stride-{} outputs truncated: expected at least {} cells.",
+                layer.stride, cells
+            ));
+        }
+
+        let s = layer.stride as f32;
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                let cls_raw = layer.cls[idx];
+                let obj_raw = layer.obj[idx];
+                if !cls_raw.is_finite() || !obj_raw.is_finite() {
+                    continue;
+                }
+                let score = (cls_raw.clamp(0.0, 1.0) * obj_raw.clamp(0.0, 1.0)).sqrt();
+                if !score.is_finite() || score < score_threshold {
+                    continue;
+                }
+
+                let b_off = idx * 4;
+                let dx = layer.bbox[b_off];
+                let dy = layer.bbox[b_off + 1];
+                let dw = layer.bbox[b_off + 2];
+                let dh = layer.bbox[b_off + 3];
+                if !dx.is_finite() || !dy.is_finite() || !dw.is_finite() || !dh.is_finite() {
+                    continue;
+                }
+
+                let cx = (c as f32 + dx) * s;
+                let cy = (r as f32 + dy) * s;
+                let bw = dw.clamp(-10.0, 10.0).exp() * s;
+                let bh = dh.clamp(-10.0, 10.0).exp() * s;
+                let x1 = cx - bw * 0.5;
+                let y1 = cy - bh * 0.5;
+                if bw <= 0.0 || bh <= 0.0 {
+                    continue;
+                }
+
+                candidates.push(RawYunetCandidate {
+                    x1,
+                    y1,
+                    bw,
+                    bh,
+                    score,
+                });
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+    if candidates.len() > YUNET_TOP_K_BEFORE_NMS {
+        candidates.truncate(YUNET_TOP_K_BEFORE_NMS);
+    }
+
+    let mut kept: Vec<RawYunetCandidate> = Vec::new();
+    'outer: for cand in candidates {
+        for prev in &kept {
+            if candidate_iou_f32(prev, &cand) > nms_iou_threshold {
+                continue 'outer;
+            }
+        }
+        kept.push(cand);
+    }
+
+    let max_w_f = orig_w as f32;
+    let max_h_f = orig_h as f32;
+    let mut faces: Vec<YunetFaceBox> = Vec::new();
+    for cand in kept {
+        let x1 = (cand.x1 / scale).clamp(0.0, max_w_f);
+        let y1 = (cand.y1 / scale).clamp(0.0, max_h_f);
+        let x2 = ((cand.x1 + cand.bw) / scale).clamp(0.0, max_w_f);
+        let y2 = ((cand.y1 + cand.bh) / scale).clamp(0.0, max_h_f);
+
+        let x_u32 = (x1.round() as u32).min(orig_w.saturating_sub(1));
+        let y_u32 = (y1.round() as u32).min(orig_h.saturating_sub(1));
+        let x2_u32 = (x2.round() as u32).min(orig_w);
+        let y2_u32 = (y2.round() as u32).min(orig_h);
+        let width = x2_u32.saturating_sub(x_u32);
+        let height = y2_u32.saturating_sub(y_u32);
+
+        if width < YUNET_MIN_FACE_DIM_PX || height < YUNET_MIN_FACE_DIM_PX {
+            continue;
+        }
+        faces.push(YunetFaceBox {
+            x: x_u32,
+            y: y_u32,
+            width,
+            height,
+            score: cand.score.clamp(0.0, 1.0),
+        });
+    }
+
+    // Prioritize prominent foreground faces (size * confidence) so background bystanders do not
+    // crowd out the primary subject in group photos.
+    faces.sort_by(|a, b| {
+        let rank_a = a.score * ((a.width as f32) * (a.height as f32)).sqrt();
+        let rank_b = b.score * ((b.width as f32) * (b.height as f32)).sqrt();
+        rank_b
+            .total_cmp(&rank_a)
+            .then_with(|| b.score.total_cmp(&a.score))
+    });
+    if faces.len() > YUNET_MAX_FACES {
+        faces.truncate(YUNET_MAX_FACES);
+    }
+
+    Ok(faces)
+}
+
+/// Computes an expanded 1.55x squared context crop centered on `face`, clamped cleanly inside
+/// `(0..img_w, 0..img_h)` so the detector inspects both the face and the hairline/jawline seam.
+fn compute_expanded_face_crop(face: &YunetFaceBox, img_w: u32, img_h: u32) -> CropRect {
+    if img_w == 0 || img_h == 0 {
+        return CropRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+
+    let base_side = (face.width.max(face.height) as f32).max(1.0);
+    let expanded = (base_side * FACE_CONTEXT_EXPANSION_RATIO).round() as u32;
+    let side = expanded.clamp(1, img_w.min(img_h));
+
+    let cx = face.x as f32 + face.width as f32 * 0.5;
+    let cy = face.y as f32 + face.height as f32 * 0.5;
+    let half = side as f32 * 0.5;
+
+    let max_x = img_w.saturating_sub(side);
+    let max_y = img_h.saturating_sub(side);
+    let x = ((cx - half).round().max(0.0) as u32).min(max_x);
+    let y = ((cy - half).round().max(0.0) as u32).min(max_y);
+
+    CropRect {
+        x,
+        y,
+        width: side,
+        height: side,
+    }
+}
+
+fn rect_iou_u32(a: CropRect, b: CropRect) -> f32 {
+    let ax2 = a.x.saturating_add(a.width);
+    let ay2 = a.y.saturating_add(a.height);
+    let bx2 = b.x.saturating_add(b.width);
+    let by2 = b.y.saturating_add(b.height);
+    let ix1 = a.x.max(b.x);
+    let iy1 = a.y.max(b.y);
+    let ix2 = ax2.min(bx2);
+    let iy2 = ay2.min(by2);
+    let iw = ix2.saturating_sub(ix1) as f64;
+    let ih = iy2.saturating_sub(iy1) as f64;
+    let inter = iw * ih;
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let area_a = (a.width as f64) * (a.height as f64);
+    let area_b = (b.width as f64) * (b.height as f64);
+    let union = area_a + area_b - inter;
+    if union <= 0.0 {
+        0.0
+    } else {
+        (inter / union) as f32
+    }
+}
+
+fn tile_overlaps_face(tile: CropRect, face: &YunetFaceBox) -> bool {
+    let face_rect = CropRect {
+        x: face.x,
+        y: face.y,
+        width: face.width,
+        height: face.height,
+    };
+    if rect_iou_u32(tile, face_rect) > FACE_TILE_OVERLAP_IOU_THRESHOLD {
+        return true;
+    }
+    let fcx = face.x as f32 + face.width as f32 * 0.5;
+    let fcy = face.y as f32 + face.height as f32 * 0.5;
+    let tx1 = tile.x as f32;
+    let ty1 = tile.y as f32;
+    let tx2 = tile.x.saturating_add(tile.width) as f32;
+    let ty2 = tile.y.saturating_add(tile.height) as f32;
+    fcx >= tx1 && fcx <= tx2 && fcy >= ty1 && fcy <= ty2
+}
+
+/// Builds the fast local scan grid:
+/// - `2x2` overlapping 55% tiles for normal images (`max(w, h) < 900`)
+/// - 6 strategic tiles from a `3x3` overlapping grid (`40%` width/height) when `w >= 900 || h >= 900`:
+///   top-left, top-center (portrait zone), top-right, center, bottom-left, bottom-right.
+///
+/// Each tile is tagged `is_face = true` if it overlaps any detected face (`IoU > 0.15` or contains
+/// the face center).
+fn build_local_scan_tiles(
+    img_w: u32,
+    img_h: u32,
+    faces: &[YunetFaceBox],
+) -> Vec<(CropRect, bool)> {
+    if img_w == 0 || img_h == 0 {
+        return Vec::new();
+    }
+
+    let raw_rects: Vec<CropRect> =
+        if img_w >= LOCAL_GRID_LARGE_DIM_THRESHOLD || img_h >= LOCAL_GRID_LARGE_DIM_THRESHOLD {
+            let tw = ((img_w as f32 * 0.40).round() as u32).clamp(1, img_w);
+            let th = ((img_h as f32 * 0.40).round() as u32).clamp(1, img_h);
+            let x_mid = img_w.saturating_sub(tw) / 2;
+            let x_end = img_w.saturating_sub(tw);
+            let y_mid = img_h.saturating_sub(th) / 2;
+            let y_end = img_h.saturating_sub(th);
+            vec![
+                CropRect { x: 0, y: 0, width: tw, height: th },
+                CropRect { x: x_mid, y: 0, width: tw, height: th },
+                CropRect { x: x_end, y: 0, width: tw, height: th },
+                CropRect { x: x_mid, y: y_mid, width: tw, height: th },
+                CropRect { x: 0, y: y_end, width: tw, height: th },
+                CropRect { x: x_end, y: y_end, width: tw, height: th },
+            ]
+        } else {
+            let tw = ((img_w as f32 * 0.55).round() as u32).clamp(1, img_w);
+            let th = ((img_h as f32 * 0.55).round() as u32).clamp(1, img_h);
+            let x_end = img_w.saturating_sub(tw);
+            let y_end = img_h.saturating_sub(th);
+            vec![
+                CropRect { x: 0, y: 0, width: tw, height: th },
+                CropRect { x: x_end, y: 0, width: tw, height: th },
+                CropRect { x: 0, y: y_end, width: tw, height: th },
+                CropRect { x: x_end, y: y_end, width: tw, height: th },
+            ]
+        };
+
+    let mut tiles: Vec<(CropRect, bool)> = Vec::with_capacity(raw_rects.len());
+    for rect in raw_rects {
+        if tiles.iter().any(|(existing, _)| *existing == rect) {
+            continue;
+        }
+        let is_face = faces.iter().any(|face| tile_overlaps_face(rect, face));
+        tiles.push((rect, is_face));
+    }
+    tiles
+}
+
+fn compute_median_f32(values: &[f32]) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        Some((sorted[mid - 1] + sorted[mid]) * 0.5)
+    } else {
+        Some(sorted[mid])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cached ONNX Runtime Environment & Sessions (ort 2.0.0-rc.15 load-dynamic)
+// ---------------------------------------------------------------------------
+
+struct CachedOrtEnv {
+    dll_path: PathBuf,
+    env: Environment,
+}
 
 struct CachedSession {
     model_path: PathBuf,
     input_name: String,
+    supports_dynamic_batch: bool,
+    // Field drop order is top-to-bottom in Rust: drop `session` BEFORE `_env`!
     session: Session,
+    _env: Environment,
 }
 
-struct CachedOnnxRuntime {
-    // Field drop order is top-to-bottom in Rust: drop `session` BEFORE `env`!
-    session: Option<CachedSession>,
-    env: Environment,
-    dll_path: PathBuf,
+struct CachedYunetSession {
+    model_path: PathBuf,
+    input_name: String,
+    // Drop `session` BEFORE `_env`!
+    session: Session,
+    _env: Environment,
 }
 
-static ONNX_RUNTIME_CACHE: OnceLock<Mutex<Option<CachedOnnxRuntime>>> = OnceLock::new();
+static ORT_ENV_CACHE: OnceLock<Mutex<Option<CachedOrtEnv>>> = OnceLock::new();
+static CLASSIFIER_SESSION_CACHE: OnceLock<Mutex<Option<CachedSession>>> = OnceLock::new();
+static YUNET_SESSION_CACHE: OnceLock<Mutex<Option<CachedYunetSession>>> = OnceLock::new();
+
+fn get_or_init_ort_env(dll_path: &Path) -> Result<Environment, String> {
+    let lock = ORT_ENV_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock
+        .lock()
+        .map_err(|_| "ONNX Runtime environment mutex was poisoned.".to_string())?;
+    if let Some(cached) = guard.as_ref() {
+        // ONNX Runtime allows only one Environment per process; reuse the initialized handle.
+        let _ = &cached.dll_path;
+        return Ok(cached.env.clone());
+    }
+    let env = ort::init_from(dll_path)
+        .map_err(|err| {
+            format!(
+                "Failed to load ONNX Runtime library from {}: {err}",
+                dll_path.display()
+            )
+        })?
+        .build()
+        .map_err(|err| format!("Failed to initialize ONNX Runtime environment: {err}"))?;
+    let cloned = env.clone();
+    *guard = Some(CachedOrtEnv {
+        dll_path: dll_path.to_path_buf(),
+        env,
+    });
+    Ok(cloned)
+}
 
 fn evict_cached_session_for_path(model_path: &Path) {
-    if let Some(lock) = ONNX_RUNTIME_CACHE.get() {
+    if let Some(lock) = CLASSIFIER_SESSION_CACHE.get() {
         if let Ok(mut guard) = lock.lock() {
-            if let Some(rt) = guard.as_mut() {
-                if rt
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.model_path == model_path)
-                {
-                    rt.session = None;
-                }
+            if guard.as_ref().is_some_and(|s| s.model_path == model_path) {
+                *guard = None;
+            }
+        }
+    }
+    if let Some(lock) = YUNET_SESSION_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            if guard.as_ref().is_some_and(|s| s.model_path == model_path) {
+                *guard = None;
             }
         }
     }
 }
 
-fn load_or_reuse_session<'a>(
-    cache_slot: &'a mut Option<CachedOnnxRuntime>,
-    dll_path: &Path,
+fn evict_cached_yunet_session() {
+    if let Some(lock) = YUNET_SESSION_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn load_or_reuse_classifier_session<'a>(
+    cache_slot: &'a mut Option<CachedSession>,
+    env: &Environment,
     model_path: &Path,
 ) -> Result<&'a mut CachedSession, String> {
-    let need_new_env = cache_slot
-        .as_ref()
-        .is_none_or(|rt| rt.dll_path != dll_path);
-    if need_new_env {
-        // Drop previous session & env cleanly before loading a different DLL path.
-        *cache_slot = None;
-        let env = ort::init_from(dll_path)
-            .map_err(|err| {
-                format!(
-                    "Failed to load ONNX Runtime library from {}: {err}",
-                    dll_path.display()
-                )
-            })?
-            .build()
-            .map_err(|err| format!("Failed to initialize ONNX Runtime environment: {err}"))?;
-        *cache_slot = Some(CachedOnnxRuntime {
-            session: None,
-            env,
-            dll_path: dll_path.to_path_buf(),
-        });
-    }
-
-    let rt = cache_slot
-        .as_mut()
-        .ok_or_else(|| "Internal error: ONNX Runtime cache unexpectedly empty.".to_string())?;
-
-    let need_new_session = rt
-        .session
+    let need_new_session = cache_slot
         .as_ref()
         .is_none_or(|s| s.model_path != model_path);
     if need_new_session {
         // Drop existing session before constructing the replacement to minimize peak RAM.
-        rt.session = None;
-        let session = Session::builder(&rt.env)
+        *cache_slot = None;
+        let session = Session::builder(env)
             .map_err(|err| format!("Failed to create ONNX SessionBuilder: {err}"))?
             .with_intra_threads(4)
             .map_err(|err| format!("Failed to configure ONNX intra-op threads: {err}"))?
@@ -671,16 +1299,281 @@ fn load_or_reuse_session<'a>(
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "pixel_values".to_string());
 
-        rt.session = Some(CachedSession {
+        *cache_slot = Some(CachedSession {
             model_path: model_path.to_path_buf(),
             input_name,
+            supports_dynamic_batch: true,
             session,
+            _env: env.clone(),
         });
     }
 
-    rt.session
+    cache_slot
         .as_mut()
         .ok_or_else(|| "Internal error: cached ONNX session unavailable.".to_string())
+}
+
+fn load_or_reuse_yunet_session<'a>(
+    cache_slot: &'a mut Option<CachedYunetSession>,
+    env: &Environment,
+    model_path: &Path,
+) -> Result<&'a mut CachedYunetSession, String> {
+    let need_new_session = cache_slot
+        .as_ref()
+        .is_none_or(|s| s.model_path != model_path);
+    if need_new_session {
+        *cache_slot = None;
+        let session = Session::builder(env)
+            .map_err(|err| format!("Failed to create YuNet SessionBuilder: {err}"))?
+            .with_intra_threads(4)
+            .map_err(|err| format!("Failed to configure YuNet intra-op threads: {err}"))?
+            .commit_from_file(model_path)
+            .map_err(|err| {
+                format!(
+                    "Failed to load YuNet face detector from {}: {err}",
+                    model_path.display()
+                )
+            })?;
+
+        let input_name = session
+            .inputs()
+            .first()
+            .map(|input| input.name().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "input".to_string());
+
+        *cache_slot = Some(CachedYunetSession {
+            model_path: model_path.to_path_buf(),
+            input_name,
+            session,
+            _env: env.clone(),
+        });
+    }
+
+    cache_slot
+        .as_mut()
+        .ok_or_else(|| "Internal error: cached YuNet session unavailable.".to_string())
+}
+
+fn extract_named_f32<'a>(
+    outputs: &'a ort::session::SessionOutputs<'_>,
+    name: &str,
+) -> Result<&'a [f32], String> {
+    let val = outputs
+        .get(name)
+        .ok_or_else(|| format!("YuNet ONNX output is missing expected tensor `{name}`."))?;
+    let (_shape, slice) = val
+        .try_extract_tensor::<f32>()
+        .map_err(|err| format!("Failed to extract YuNet `{name}` f32 tensor: {err}"))?;
+    Ok(slice)
+}
+
+fn detect_faces_yunet_rgb(rgb: &RgbImage, dll_path: &Path) -> Result<Vec<YunetFaceBox>, String> {
+    let yunet_path = yunet_model_path();
+    if !is_yunet_cached() {
+        return Err(format!(
+            "YuNet face detector model is not cached at {}.",
+            yunet_path.display()
+        ));
+    }
+
+    let (orig_w, orig_h) = rgb.dimensions();
+    let (bgr_tensor, scale, _rw, _rh) = build_yunet_bgr_tensor(rgb);
+    let side = YUNET_INPUT_SIZE as usize;
+
+    let env = get_or_init_ort_env(dll_path)?;
+    let cache = YUNET_SESSION_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache
+        .lock()
+        .map_err(|_| "YuNet face detector mutex was poisoned.".to_string())?;
+    let cached = load_or_reuse_yunet_session(&mut guard, &env, &yunet_path)?;
+
+    let input_tensor = Tensor::from_array(([1usize, 3, side, side], bgr_tensor))
+        .map_err(|err| format!("Failed to construct YuNet input tensor: {err}"))?;
+    let input_name = cached.input_name.as_str();
+    let outputs = cached
+        .session
+        .run(ort::inputs![input_name => input_tensor])
+        .map_err(|err| format!("YuNet face detection inference failed: {err}"))?;
+
+    let cls_8 = extract_named_f32(&outputs, "cls_8")?;
+    let obj_8 = extract_named_f32(&outputs, "obj_8")?;
+    let bbox_8 = extract_named_f32(&outputs, "bbox_8")?;
+    let cls_16 = extract_named_f32(&outputs, "cls_16")?;
+    let obj_16 = extract_named_f32(&outputs, "obj_16")?;
+    let bbox_16 = extract_named_f32(&outputs, "bbox_16")?;
+    let cls_32 = extract_named_f32(&outputs, "cls_32")?;
+    let obj_32 = extract_named_f32(&outputs, "obj_32")?;
+    let bbox_32 = extract_named_f32(&outputs, "bbox_32")?;
+
+    let layers = [
+        YunetStrideOutputs {
+            stride: 8,
+            cls: cls_8,
+            obj: obj_8,
+            bbox: bbox_8,
+        },
+        YunetStrideOutputs {
+            stride: 16,
+            cls: cls_16,
+            obj: obj_16,
+            bbox: bbox_16,
+        },
+        YunetStrideOutputs {
+            stride: 32,
+            cls: cls_32,
+            obj: obj_32,
+            bbox: bbox_32,
+        },
+    ];
+
+    decode_yunet_outputs(
+        &layers,
+        orig_w,
+        orig_h,
+        scale,
+        YUNET_SCORE_THRESHOLD,
+        YUNET_NMS_IOU_THRESHOLD,
+    )
+}
+
+pub fn detect_faces_yunet(rgba: &RgbaImageBuffer) -> Result<Vec<YunetFaceBox>, String> {
+    let dll_path = runtime_dll_path();
+    if !is_runtime_installed() {
+        return Err(format!(
+            "ONNX Runtime DLL is not installed at {}. Please download the runtime first.",
+            dll_path.display()
+        ));
+    }
+    let rgb = rgba_buffer_to_rgb_image(rgba)?;
+    detect_faces_yunet_rgb(&rgb, &dll_path)
+}
+
+type DecodedViewScore = (f32, f32, Option<RawThreeClassProbs>);
+
+fn run_single_view(
+    cached: &mut CachedSession,
+    chw_vec: &[f32],
+    side: usize,
+    preset: AiModelPreset,
+    custom_ai_logit_index: usize,
+) -> Result<DecodedViewScore, String> {
+    let input_tensor = Tensor::from_array(([1usize, 3, side, side], chw_vec.to_vec()))
+        .map_err(|err| format!("Failed to construct ONNX input tensor: {err}"))?;
+    let input_name = cached.input_name.as_str();
+    let outputs = cached
+        .session
+        .run(ort::inputs![input_name => input_tensor])
+        .map_err(|err| format!("ONNX inference execution failed: {err}"))?;
+
+    if outputs.len() == 0 {
+        return Err("ONNX model returned zero output tensors.".to_string());
+    }
+    let (_shape, logits_slice) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|err| format!("Failed to extract f32 logits tensor from ONNX output: {err}"))?;
+
+    decode_model_logits(logits_slice, preset, custom_ai_logit_index)
+}
+
+fn run_classifier_batch(
+    cached: &mut CachedSession,
+    views: &[Vec<f32>],
+    side: usize,
+    preset: AiModelPreset,
+    custom_ai_logit_index: usize,
+) -> Result<Vec<DecodedViewScore>, String> {
+    if views.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let expected_len = 3 * side * side;
+    let max_chunk = if side >= 384 { 4 } else { 6 };
+    let mut results = Vec::with_capacity(views.len());
+
+    for chunk in views.chunks(max_chunk) {
+        if chunk.len() == 1 || !cached.supports_dynamic_batch {
+            for view in chunk {
+                results.push(run_single_view(
+                    cached,
+                    view,
+                    side,
+                    preset,
+                    custom_ai_logit_index,
+                )?);
+            }
+            continue;
+        }
+
+        let batch = chunk.len();
+        let mut batched_buf = Vec::with_capacity(batch * expected_len);
+        for view in chunk {
+            batched_buf.extend_from_slice(view);
+        }
+
+        let batched_outcome: Result<Vec<DecodedViewScore>, String> = (|| {
+            let input_tensor = Tensor::from_array(([batch, 3, side, side], batched_buf))
+                .map_err(|err| format!("Failed to construct batched ONNX tensor: {err}"))?;
+            let input_name = cached.input_name.as_str();
+            let outputs = cached
+                .session
+                .run(ort::inputs![input_name => input_tensor])
+                .map_err(|err| format!("Batched ONNX execution failed: {err}"))?;
+            if outputs.len() == 0 {
+                return Err("ONNX model returned zero output tensors.".to_string());
+            }
+            let (shape, logits_slice) = outputs[0].try_extract_tensor::<f32>().map_err(|err| {
+                format!("Failed to extract batched f32 logits tensor: {err}")
+            })?;
+            if shape.first().copied() != Some(batch as i64)
+                || logits_slice.is_empty()
+                || !logits_slice.len().is_multiple_of(batch)
+            {
+                return Err(format!(
+                    "Unexpected batched output shape {:?} for batch size {batch}.",
+                    shape
+                ));
+            }
+            let stride = logits_slice.len() / batch;
+            let mut decoded = Vec::with_capacity(batch);
+            for i in 0..batch {
+                let row = &logits_slice[i * stride..(i + 1) * stride];
+                decoded.push(decode_model_logits(row, preset, custom_ai_logit_index)?);
+            }
+            Ok(decoded)
+        })();
+
+        match batched_outcome {
+            Ok(decoded) => results.extend(decoded),
+            Err(_) => {
+                // Gracefully fall back to batch=1 for static-batch custom/legacy ONNX exports.
+                cached.supports_dynamic_batch = false;
+                for view in chunk {
+                    results.push(run_single_view(
+                        cached,
+                        view,
+                        side,
+                        preset,
+                        custom_ai_logit_index,
+                    )?);
+                }
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+fn resolve_model_display_name(preset: AiModelPreset, model_path: &Path) -> String {
+    let meta = preset_meta(preset);
+    match preset {
+        AiModelPreset::Custom => model_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| format!("Custom ({n})"))
+            .unwrap_or_else(|| meta.name.to_string()),
+        _ => meta.name.to_string(),
+    }
 }
 
 pub fn run_onnx_ai_inference(
@@ -709,13 +1602,6 @@ pub fn run_onnx_ai_inference(
     }
 
     let meta = preset_meta(preset);
-    let ai_logit_index = match preset {
-        AiModelPreset::Custom => custom_ai_logit_index,
-        AiModelPreset::DistilledInt8
-        | AiModelPreset::SmogyInt8
-        | AiModelPreset::DeepfakeV2Int8
-        | AiModelPreset::CommunityForensicsViT => meta.ai_logit_index,
-    };
     let cfg = preprocess_config(preset);
 
     let start = Instant::now();
@@ -723,49 +1609,27 @@ pub fn run_onnx_ai_inference(
     let ([tta_crops, _channels, side, _width], tensors) =
         build_tta_nchw_tensors(&rgb, tta_enabled, cfg);
 
-    let cache = ONNX_RUNTIME_CACHE.get_or_init(|| Mutex::new(None));
+    let env = get_or_init_ort_env(&dll_path)?;
+    let cache = CLASSIFIER_SESSION_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache
         .lock()
         .map_err(|_| "ONNX Runtime inference mutex was poisoned.".to_string())?;
-    let cached = load_or_reuse_session(&mut guard, &dll_path, &model_path)?;
+    let cached = load_or_reuse_classifier_session(&mut guard, &env, &model_path)?;
+
+    let decoded = run_classifier_batch(cached, &tensors, side, preset, custom_ai_logit_index)?;
 
     let mut ai_prob_sum = 0.0f64;
     let mut real_prob_sum = 0.0f64;
-
-    for chw_vec in tensors {
-        let input_tensor = Tensor::from_array(([1usize, 3, side, side], chw_vec))
-            .map_err(|err| format!("Failed to construct ONNX input tensor: {err}"))?;
-        let input_name = cached.input_name.as_str();
-        let outputs = cached
-            .session
-            .run(ort::inputs![input_name => input_tensor])
-            .map_err(|err| format!("ONNX inference execution failed: {err}"))?;
-
-        if outputs.len() == 0 {
-            return Err("ONNX model returned zero output tensors.".to_string());
-        }
-        let (_shape, logits_slice) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|err| format!("Failed to extract f32 logits tensor from ONNX output: {err}"))?;
-
-        let (ai_p, real_p) = extract_ai_real_probs(logits_slice, ai_logit_index)?;
-        ai_prob_sum += f64::from(ai_p);
-        real_prob_sum += f64::from(real_p);
+    for (ai_p, real_p, _) in &decoded {
+        ai_prob_sum += f64::from(*ai_p);
+        real_prob_sum += f64::from(*real_p);
     }
 
     let denom = tta_crops.max(1) as f64;
     let ai_probability = (ai_prob_sum / denom).clamp(0.0, 1.0) as f32;
     let real_probability = (real_prob_sum / denom).clamp(0.0, 1.0) as f32;
     let inference_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-
-    let model_name = match preset {
-        AiModelPreset::Custom => model_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| format!("Custom ({n})"))
-            .unwrap_or_else(|| meta.name.to_string()),
-        _ => meta.name.to_string(),
-    };
+    let model_name = resolve_model_display_name(preset, &model_path);
 
     Ok(OnnxInferenceOutput {
         model_id: meta.id.to_string(),
@@ -774,6 +1638,262 @@ pub fn run_onnx_ai_inference(
         real_probability,
         tta_crops,
         inference_ms,
+    })
+}
+
+pub fn run_balanced_ensemble_inference<F>(
+    rgba: &RgbaImageBuffer,
+    presets: &[AiModelPreset],
+    custom_model_path: Option<&Path>,
+    custom_ai_logit_index: usize,
+    use_tta: bool,
+    use_face_detector: bool,
+    mut on_step: F,
+) -> Result<RawEnsembleRunOutput, String>
+where
+    F: FnMut(usize, usize, &str),
+{
+    let dll_path = runtime_dll_path();
+    if !is_runtime_installed() {
+        return Err(format!(
+            "ONNX Runtime DLL is not installed at {}. Please download the runtime first.",
+            dll_path.display()
+        ));
+    }
+
+    let mut runnable: Vec<(AiModelPreset, PathBuf)> = Vec::new();
+    for &preset in presets {
+        if runnable.iter().any(|(existing, _)| *existing == preset) {
+            continue;
+        }
+        if !is_model_installed(preset, custom_model_path) {
+            continue;
+        }
+        if let Some(path) = model_file_path(preset, custom_model_path) {
+            runnable.push((preset, path));
+        }
+    }
+    if runnable.is_empty() {
+        return Err(
+            "No cached ONNX models available for ensemble inference. Please download at least one model first."
+                .to_string(),
+        );
+    }
+
+    let total_start = Instant::now();
+    let rgb = rgba_buffer_to_rgb_image(rgba)?;
+    let (img_w, img_h) = rgb.dimensions();
+
+    // Step 1: Optional OpenCV YuNet face detection (top 3 faces -> 1.55x expanded context crops).
+    let (face_detector_used, detected_faces) = if use_face_detector && is_yunet_cached() {
+        match detect_faces_yunet_rgb(&rgb, &dll_path) {
+            Ok(faces) => (true, faces.into_iter().take(MAX_ENSEMBLE_FACES).collect()),
+            Err(_) => (false, Vec::new()),
+        }
+    } else {
+        (false, Vec::new())
+    };
+    let face_crops: Vec<CropRect> = detected_faces
+        .iter()
+        .map(|face| compute_expanded_face_crop(face, img_w, img_h))
+        .collect();
+
+    // Step 2: Fast local scan grid tagged with face vs background overlap.
+    let grid_tiles = build_local_scan_tiles(img_w, img_h, &detected_faces);
+
+    // Step 3: Run each cached model cleanly in small ORT batches.
+    let env = get_or_init_ort_env(&dll_path)?;
+    let total_models = runnable.len();
+    let mut model_runs = Vec::with_capacity(total_models);
+
+    for (model_idx, (preset, model_path)) in runnable.into_iter().enumerate() {
+        let meta = preset_meta(preset);
+        let model_name = resolve_model_display_name(preset, &model_path);
+        on_step(model_idx, total_models, &model_name);
+
+        let model_start = Instant::now();
+        let cfg = preprocess_config(preset);
+        let side = cfg.input_size as usize;
+
+        let mut all_tensors: Vec<Vec<f32>> =
+            Vec::with_capacity(2 + face_crops.len() + grid_tiles.len());
+
+        // Global view (+ compact horizontal-flip TTA when `use_tta` is enabled)
+        let primary_global = build_primary_view(&rgb, cfg);
+        all_tensors.push(rgb_to_nchw_tensor(&primary_global, cfg));
+        let n_global = if use_tta {
+            let flipped = imageops::flip_horizontal(&primary_global);
+            all_tensors.push(rgb_to_nchw_tensor(&flipped, cfg));
+            2
+        } else {
+            1
+        };
+
+        // Expanded 1.55x face context crops (already squared -> preserve full blending border)
+        for crop in &face_crops {
+            let view = crop_and_resize(
+                &rgb,
+                crop.x,
+                crop.y,
+                crop.width,
+                crop.height,
+                cfg.input_size,
+                cfg.resize_filter,
+            );
+            all_tensors.push(rgb_to_nchw_tensor(&view, cfg));
+        }
+        let n_faces = face_crops.len();
+
+        // Local grid tiles
+        for (tile_rect, _) in &grid_tiles {
+            let sub = imageops::crop_imm(
+                &rgb,
+                tile_rect.x,
+                tile_rect.y,
+                tile_rect.width,
+                tile_rect.height,
+            )
+            .to_image();
+            let view = build_primary_view(&sub, cfg);
+            all_tensors.push(rgb_to_nchw_tensor(&view, cfg));
+        }
+        let n_tiles = grid_tiles.len();
+
+        let decoded = {
+            let cache = CLASSIFIER_SESSION_CACHE.get_or_init(|| Mutex::new(None));
+            let mut guard = cache
+                .lock()
+                .map_err(|_| "ONNX Runtime inference mutex was poisoned.".to_string())?;
+            let cached = load_or_reuse_classifier_session(&mut guard, &env, &model_path)?;
+            run_classifier_batch(cached, &all_tensors, side, preset, custom_ai_logit_index)?
+        };
+
+        let global_slice = &decoded[..n_global];
+        let face_slice = &decoded[n_global..n_global + n_faces];
+        let tile_slice = &decoded[n_global + n_faces..n_global + n_faces + n_tiles];
+
+        let global_ai_prob = (global_slice
+            .iter()
+            .map(|(ai, _, _)| f64::from(*ai))
+            .sum::<f64>()
+            / global_slice.len().max(1) as f64)
+            .clamp(0.0, 1.0) as f32;
+
+        let three_class_global = if preset == AiModelPreset::AiDeepfakeReal3Class {
+            let mut art_sum = 0.0f64;
+            let mut df_sum = 0.0f64;
+            let mut real_sum = 0.0f64;
+            let mut count = 0usize;
+            for (_, _, tc) in global_slice {
+                if let Some(p) = tc {
+                    art_sum += f64::from(p.artificial);
+                    df_sum += f64::from(p.deepfake);
+                    real_sum += f64::from(p.real);
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let d = count as f64;
+                Some(RawThreeClassProbs {
+                    artificial: (art_sum / d).clamp(0.0, 1.0) as f32,
+                    deepfake: (df_sum / d).clamp(0.0, 1.0) as f32,
+                    real: (real_sum / d).clamp(0.0, 1.0) as f32,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut face_predictions = Vec::with_capacity(n_faces);
+        for (face, (ai_p, _, tc)) in detected_faces.iter().zip(face_slice.iter()) {
+            face_predictions.push(RawFacePrediction {
+                x: face.x,
+                y: face.y,
+                width: face.width,
+                height: face.height,
+                detect_score: face.score,
+                fake_prob: ai_p.clamp(0.0, 1.0),
+                three_class: *tc,
+            });
+        }
+
+        let face_max_prob = face_predictions
+            .iter()
+            .map(|f| f.fake_prob)
+            .reduce(f32::max);
+
+        let three_class_face = if preset == AiModelPreset::AiDeepfakeReal3Class {
+            face_predictions
+                .iter()
+                .max_by(|a, b| a.fake_prob.total_cmp(&b.fake_prob))
+                .and_then(|top| top.three_class)
+        } else {
+            None
+        };
+
+        let mut local_tiles = Vec::with_capacity(n_tiles);
+        for ((rect, is_face), (ai_p, _, tc)) in grid_tiles.iter().zip(tile_slice.iter()) {
+            local_tiles.push(RawTilePrediction {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                is_face: *is_face,
+                fake_prob: ai_p.clamp(0.0, 1.0),
+                three_class: *tc,
+            });
+        }
+
+        let tile_max_prob = local_tiles
+            .iter()
+            .map(|t| t.fake_prob)
+            .fold(0.0f32, f32::max);
+        let local_max_prob = face_max_prob
+            .unwrap_or(0.0)
+            .max(tile_max_prob)
+            .clamp(0.0, 1.0);
+
+        let bg_probs: Vec<f32> = local_tiles
+            .iter()
+            .filter(|t| !t.is_face)
+            .map(|t| t.fake_prob)
+            .collect();
+        let background_median_prob = compute_median_f32(&bg_probs)
+            .or_else(|| {
+                let all_tile_probs: Vec<f32> = local_tiles.iter().map(|t| t.fake_prob).collect();
+                compute_median_f32(&all_tile_probs)
+            })
+            .unwrap_or(global_ai_prob)
+            .clamp(0.0, 1.0);
+
+        let inference_ms = model_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        model_runs.push(RawBalancedModelRun {
+            preset,
+            model_id: meta.id.to_string(),
+            model_name,
+            global_ai_prob,
+            face_predictions,
+            local_tiles,
+            face_max_prob,
+            local_max_prob,
+            background_median_prob,
+            three_class_global,
+            three_class_face,
+            tta_views: n_global + n_faces + n_tiles,
+            inference_ms,
+        });
+    }
+
+    on_step(total_models, total_models, "");
+    let total_inference_ms = total_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+
+    Ok(RawEnsembleRunOutput {
+        face_detector_used,
+        detected_faces,
+        model_runs,
+        total_inference_ms,
     })
 }
 
@@ -1678,7 +2798,9 @@ mod winhttp_dl {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-fn download_runtime_dll(on_progress: &impl Fn(DownloadStage, u64, Option<u64>)) -> Result<(), String> {
+fn download_runtime_dll(
+    on_progress: &mut impl FnMut(DownloadStage, u64, Option<u64>),
+) -> Result<(), String> {
     use winhttp_dl::{StreamControl, StreamEvent};
 
     on_progress(DownloadStage::RuntimeProbe, 0, None);
@@ -1734,7 +2856,7 @@ fn download_runtime_dll(on_progress: &impl Fn(DownloadStage, u64, Option<u64>)) 
 fn download_runtime_via_range(
     url: &str,
     total_len: u64,
-    on_progress: &impl Fn(DownloadStage, u64, Option<u64>),
+    on_progress: &mut impl FnMut(DownloadStage, u64, Option<u64>),
 ) -> Result<Vec<u8>, String> {
     if !(22..=MAX_DOWNLOAD_BYTES).contains(&total_len) {
         return Err("Unexpected ONNX Runtime ZIP archive length.".to_string());
@@ -1830,7 +2952,7 @@ fn download_runtime_via_range(
 #[cfg(windows)]
 fn download_runtime_via_full_zip(
     url: &str,
-    on_progress: &impl Fn(DownloadStage, u64, Option<u64>),
+    on_progress: &mut impl FnMut(DownloadStage, u64, Option<u64>),
 ) -> Result<Vec<u8>, String> {
     let dir = models_dir();
     fs::create_dir_all(&dir)
@@ -1855,7 +2977,7 @@ fn download_runtime_via_full_zip(
 fn stream_url_to_file(
     url: &str,
     dst_tmp_path: &Path,
-    on_bytes: impl Fn(u64, Option<u64>),
+    mut on_bytes: impl FnMut(u64, Option<u64>),
 ) -> Result<u64, String> {
     use winhttp_dl::{StreamControl, StreamEvent};
 
@@ -1900,18 +3022,133 @@ fn stream_url_to_file(
 }
 
 #[cfg(windows)]
+fn download_with_url_fallbacks<F>(
+    urls: &[String],
+    dst_path: &Path,
+    min_valid_bytes: u64,
+    mut on_bytes: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    if let Some(parent) = dst_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "Failed to create models directory {}: {err}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let tmp_path = dst_path.with_file_name(format!(
+        "{}.tmp.{}",
+        dst_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("model.onnx"),
+        std::process::id()
+    ));
+
+    let mut last_err = "No download URL candidates configured.".to_string();
+    for url in urls {
+        let _ = fs::remove_file(&tmp_path);
+        match stream_url_to_file(url, &tmp_path, &mut on_bytes) {
+            Ok(downloaded_len) if downloaded_len >= min_valid_bytes => {
+                evict_cached_session_for_path(dst_path);
+                atomic_replace_file(&tmp_path, dst_path)?;
+                return Ok(downloaded_len);
+            }
+            Ok(downloaded_len) => {
+                let _ = fs::remove_file(&tmp_path);
+                last_err = format!(
+                    "Downloaded model file is unexpectedly small ({downloaded_len} bytes); please retry."
+                );
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                last_err = err;
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+#[cfg(windows)]
+fn download_single_preset_file<F>(
+    preset: AiModelPreset,
+    use_cn_mirror: bool,
+    on_bytes: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    if is_model_installed(preset, None) {
+        return Ok(());
+    }
+    let primary = model_download_url(preset, use_cn_mirror)
+        .ok_or_else(|| "Selected model preset does not have a download URL.".to_string())?;
+    let fallback = model_download_url(preset, !use_cn_mirror);
+    let dst_path = model_file_path(preset, None)
+        .ok_or_else(|| "Selected model preset does not have a local filename.".to_string())?;
+
+    let mut urls = vec![primary];
+    if let Some(alt) = fallback {
+        if alt != urls[0] {
+            urls.push(alt);
+        }
+    }
+    let _ = download_with_url_fallbacks(&urls, &dst_path, MIN_VALID_MODEL_BYTES, on_bytes)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn ensure_yunet_downloaded<F>(
+    use_cn_mirror: bool,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let dst_path = yunet_model_path();
+    if is_yunet_cached() {
+        on_progress(YUNET_SIZE_BYTES, Some(YUNET_SIZE_BYTES));
+        return Ok(dst_path);
+    }
+
+    let primary = yunet_download_url(use_cn_mirror);
+    let alternate = yunet_download_url(!use_cn_mirror);
+    let urls = vec![primary, alternate, YUNET_GITHUB_FALLBACK_URL.to_string()];
+
+    evict_cached_yunet_session();
+    let _ = download_with_url_fallbacks(&urls, &dst_path, MIN_VALID_YUNET_BYTES, on_progress)?;
+    Ok(dst_path)
+}
+
+#[cfg(not(windows))]
+pub fn ensure_yunet_downloaded<F>(
+    _use_cn_mirror: bool,
+    _on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    Err("Built-in YuNet face detector downloads are currently supported on Windows only.".into())
+}
+
+#[cfg(windows)]
 pub fn download_runtime_and_model(
     preset: AiModelPreset,
     use_cn_mirror: bool,
     custom_path: Option<&Path>,
-    on_progress: impl Fn(DownloadStage, u64, Option<u64>),
+    mut on_progress: impl Fn(DownloadStage, u64, Option<u64>),
 ) -> Result<(), String> {
     let dir = models_dir();
     fs::create_dir_all(&dir)
         .map_err(|err| format!("Failed to create models directory {}: {err}", dir.display()))?;
 
     if !is_runtime_installed() {
-        download_runtime_dll(&on_progress)?;
+        download_runtime_dll(&mut on_progress)?;
     }
 
     if preset == AiModelPreset::Custom {
@@ -1928,39 +3165,9 @@ pub fn download_runtime_and_model(
     }
 
     if !is_model_installed(preset, None) {
-        let url = model_download_url(preset, use_cn_mirror)
-            .ok_or_else(|| "Selected model preset does not have a download URL.".to_string())?;
-        let dst_path = model_file_path(preset, None)
-            .ok_or_else(|| "Selected model preset does not have a local filename.".to_string())?;
-        let tmp_path = dst_path.with_file_name(format!(
-            "{}.tmp.{}",
-            dst_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("model.onnx"),
-            std::process::id()
-        ));
-
-        let size_res = stream_url_to_file(&url, &tmp_path, |downloaded, total| {
+        download_single_preset_file(preset, use_cn_mirror, |downloaded, total| {
             on_progress(DownloadStage::ModelDownload, downloaded, total);
-        });
-        let downloaded_len = match size_res {
-            Ok(len) => len,
-            Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-        };
-
-        if downloaded_len < MIN_VALID_MODEL_BYTES {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "Downloaded model file is unexpectedly small ({downloaded_len} bytes); please retry."
-            ));
-        }
-
-        evict_cached_session_for_path(&dst_path);
-        atomic_replace_file(&tmp_path, &dst_path)?;
+        })?;
     }
 
     on_progress(DownloadStage::Completed, 1, Some(1));
@@ -1975,6 +3182,93 @@ pub fn download_runtime_and_model(
     _on_progress: impl Fn(DownloadStage, u64, Option<u64>),
 ) -> Result<(), String> {
     Err("Built-in ONNX Runtime & model downloads are currently supported on Windows only.".into())
+}
+
+/// Downloads the recommended balanced ensemble stack (`onnxruntime.dll` + OpenCV YuNet 227 KB +
+/// `Frontier2026Fp16` 41.8 MB + `DeepfakeV2Int8` 83.3 MB), skipping any components already cached.
+#[cfg(windows)]
+pub fn download_recommended_ensemble_bundle<F>(
+    use_cn_mirror: bool,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(EnsembleBundleProgress),
+{
+    let dir = models_dir();
+    fs::create_dir_all(&dir)
+        .map_err(|err| format!("Failed to create models directory {}: {err}", dir.display()))?;
+
+    let total_steps = 2 + RECOMMENDED_ENSEMBLE_PRESETS.len();
+
+    if !is_runtime_installed() {
+        let mut rt_progress = |stage: DownloadStage, dl: u64, tot: Option<u64>| {
+            on_progress(EnsembleBundleProgress {
+                step_index: 0,
+                total_steps,
+                item_label_zh: "ONNX Runtime 推理引擎 (6.2 MB)",
+                item_label_en: "ONNX Runtime Engine (6.2 MB)",
+                stage,
+                item_downloaded_bytes: dl,
+                item_total_bytes: tot,
+            });
+        };
+        download_runtime_dll(&mut rt_progress)?;
+    }
+
+    if !is_yunet_cached() {
+        let _ = ensure_yunet_downloaded(use_cn_mirror, |dl, tot| {
+            on_progress(EnsembleBundleProgress {
+                step_index: 1,
+                total_steps,
+                item_label_zh: "OpenCV YuNet 人脸定位模型 (227 KB)",
+                item_label_en: "OpenCV YuNet Face Detector (227 KB)",
+                stage: DownloadStage::ModelDownload,
+                item_downloaded_bytes: dl,
+                item_total_bytes: tot.or(Some(YUNET_SIZE_BYTES)),
+            });
+        })?;
+    }
+
+    for (offset, &preset) in RECOMMENDED_ENSEMBLE_PRESETS.iter().enumerate() {
+        if is_model_installed(preset, None) {
+            continue;
+        }
+        let meta = preset_meta(preset);
+        let step_index = 2 + offset;
+        download_single_preset_file(preset, use_cn_mirror, |dl, tot| {
+            on_progress(EnsembleBundleProgress {
+                step_index,
+                total_steps,
+                item_label_zh: meta.name,
+                item_label_en: meta.name,
+                stage: DownloadStage::ModelDownload,
+                item_downloaded_bytes: dl,
+                item_total_bytes: tot.or(Some(meta.size_bytes)),
+            });
+        })?;
+    }
+
+    on_progress(EnsembleBundleProgress {
+        step_index: total_steps,
+        total_steps,
+        item_label_zh: "联合复核模型组已就绪",
+        item_label_en: "Ensemble bundle ready",
+        stage: DownloadStage::Completed,
+        item_downloaded_bytes: 1,
+        item_total_bytes: Some(1),
+    });
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn download_recommended_ensemble_bundle<F>(
+    _use_cn_mirror: bool,
+    _on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(EnsembleBundleProgress),
+{
+    Err("Built-in ONNX ensemble bundle downloads are currently supported on Windows only.".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -2135,21 +3429,100 @@ mod tests {
             )
         );
 
+        let frontier = preset_meta(AiModelPreset::Frontier2026Fp16);
+        assert_eq!(frontier.id, "frontier_2026_fp16");
+        assert_eq!(frontier.name, "Frontier 2026 FLUX.2 (FP16 · 42 MB)");
+        assert_eq!(frontier.ai_logit_index, 0);
+        assert_eq!(frontier.license, "MIT");
+        assert_eq!(frontier.size_bytes, 43_778_110);
+        assert!((frontier.approx_mb - 41.8).abs() < 1e-4);
+        assert_eq!(
+            frontier.local_filename,
+            Some("community_forensics_frontier_fp16.onnx")
+        );
+        assert_eq!(
+            model_download_url(AiModelPreset::Frontier2026Fp16, false).as_deref(),
+            Some(
+                "https://huggingface.co/Thermostatic/community-forensics-frontier-detector-2026-08/resolve/main/community_forensics_frontier_fp16.onnx"
+            )
+        );
+        assert_eq!(
+            model_download_url(AiModelPreset::Frontier2026Fp16, true).as_deref(),
+            Some(
+                "https://hf-mirror.com/Thermostatic/community-forensics-frontier-detector-2026-08/resolve/main/community_forensics_frontier_fp16.onnx"
+            )
+        );
+
+        let three_class = preset_meta(AiModelPreset::AiDeepfakeReal3Class);
+        assert_eq!(three_class.id, "ai_deepfake_real_3class");
+        assert_eq!(three_class.name, "AI / 换脸 / 实拍 三分类 (INT8 · 83 MB)");
+        assert_eq!(three_class.ai_logit_index, 0);
+        assert_eq!(three_class.license, "Apache-2.0");
+        assert_eq!(three_class.size_bytes, 87_346_871);
+        assert!((three_class.approx_mb - 83.3).abs() < 1e-4);
+        assert_eq!(
+            three_class.local_filename,
+            Some("ai_deepfake_real_3class_int8.onnx")
+        );
+        assert_eq!(
+            model_download_url(AiModelPreset::AiDeepfakeReal3Class, false).as_deref(),
+            Some(
+                "https://huggingface.co/prithivMLmods/AI-vs-Deepfake-vs-Real-ONNX/resolve/main/onnx/model_int8.onnx"
+            )
+        );
+        assert_eq!(
+            model_download_url(AiModelPreset::AiDeepfakeReal3Class, true).as_deref(),
+            Some(
+                "https://hf-mirror.com/prithivMLmods/AI-vs-Deepfake-vs-Real-ONNX/resolve/main/onnx/model_int8.onnx"
+            )
+        );
+
+        assert_eq!(
+            yunet_download_url(false),
+            "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx"
+        );
+        assert_eq!(
+            yunet_download_url(true),
+            "https://hf-mirror.com/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx"
+        );
+        assert_eq!(
+            BUILTIN_PRESETS,
+            [
+                AiModelPreset::Frontier2026Fp16,
+                AiModelPreset::DeepfakeV2Int8,
+                AiModelPreset::AiDeepfakeReal3Class,
+                AiModelPreset::CommunityForensicsViT,
+                AiModelPreset::DistilledInt8,
+                AiModelPreset::SmogyInt8,
+            ]
+        );
+
         let custom = preset_meta(AiModelPreset::Custom);
         assert_eq!(custom.id, "custom_onnx");
         assert_eq!(custom.ai_logit_index, 0);
         assert_eq!(model_download_url(AiModelPreset::Custom, false), None);
 
-        // Verify PreprocessConfig for all 5 presets
+        // Verify PreprocessConfig for all 7 presets
+        let cfg_frontier = preprocess_config(AiModelPreset::Frontier2026Fp16);
+        assert_eq!(cfg_frontier.input_size, 384);
+        assert_eq!(cfg_frontier.resize_shortest_edge, Some(440));
+        assert_eq!(cfg_frontier.resize_filter, FilterType::CatmullRom);
+        assert_eq!(cfg_frontier.mean, [0.485, 0.456, 0.406]);
+        assert_eq!(cfg_frontier.std, [0.229, 0.224, 0.225]);
+        assert!((cfg_frontier.logit_bias - (-0.740_335_8_f32)).abs() < 1e-7);
+
         let cfg_distilled = preprocess_config(AiModelPreset::DistilledInt8);
         assert_eq!(cfg_distilled.input_size, 224);
         assert_eq!(cfg_distilled.resize_shortest_edge, None);
         assert_eq!(cfg_distilled.resize_filter, FilterType::Triangle);
         assert_eq!(cfg_distilled.mean, [0.5, 0.5, 0.5]);
         assert_eq!(cfg_distilled.std, [0.5, 0.5, 0.5]);
+        assert_eq!(cfg_distilled.logit_bias, 0.0);
 
         let cfg_deepfake = preprocess_config(AiModelPreset::DeepfakeV2Int8);
         assert_eq!(cfg_deepfake, cfg_distilled);
+        let cfg_three_class = preprocess_config(AiModelPreset::AiDeepfakeReal3Class);
+        assert_eq!(cfg_three_class, cfg_distilled);
 
         let cfg_smogy = preprocess_config(AiModelPreset::SmogyInt8);
         assert_eq!(cfg_smogy.input_size, 224);
@@ -2157,6 +3530,7 @@ mod tests {
         assert_eq!(cfg_smogy.resize_filter, FilterType::CatmullRom);
         assert_eq!(cfg_smogy.mean, [0.485, 0.456, 0.406]);
         assert_eq!(cfg_smogy.std, [0.229, 0.224, 0.225]);
+        assert_eq!(cfg_smogy.logit_bias, 0.0);
         assert_eq!(preprocess_config(AiModelPreset::Custom), cfg_smogy);
 
         let cfg_cf = preprocess_config(AiModelPreset::CommunityForensicsViT);
@@ -2165,8 +3539,9 @@ mod tests {
         assert_eq!(cfg_cf.resize_filter, FilterType::CatmullRom);
         assert_eq!(cfg_cf.mean, [0.48145466, 0.4578275, 0.40821073]);
         assert_eq!(cfg_cf.std, [0.26862954, 0.261_302_6, 0.275_777_1]);
+        assert_eq!(cfg_cf.logit_bias, 0.0);
 
-        // Verify exact tensor normalization: [0.5, 0.5, 0.5], ImageNet, and CLIP 384x384
+        // Verify exact tensor normalization: [0.5, 0.5, 0.5], ImageNet (224 & 384), and CLIP 384x384
         let mut img224 = RgbImage::new(224, 224);
         for px in img224.pixels_mut() {
             *px = Rgb([255, 128, 0]);
@@ -2181,6 +3556,8 @@ mod tests {
 
         let t_deepfake = rgb_to_nchw_tensor(&img224, cfg_deepfake);
         assert_eq!(t_deepfake, t_distilled);
+        let t_three = rgb_to_nchw_tensor(&img224, cfg_three_class);
+        assert_eq!(t_three, t_distilled);
 
         let t_smogy = rgb_to_nchw_tensor(&img224, cfg_smogy);
         assert_eq!(t_smogy.len(), 3 * plane224);
@@ -2193,14 +3570,22 @@ mod tests {
             *px = Rgb([255, 128, 0]);
         }
         let plane384 = 384 * 384;
+        let t_frontier = rgb_to_nchw_tensor(&img384, cfg_frontier);
+        assert_eq!(t_frontier.len(), 3 * plane384);
+        assert!((t_frontier[0] - ((1.0 - 0.485) / 0.229)).abs() < 1e-5);
+        assert!((t_frontier[plane384] - ((128.0 / 255.0 - 0.456) / 0.224)).abs() < 1e-5);
+        assert!((t_frontier[2 * plane384] - ((0.0 - 0.406) / 0.225)).abs() < 1e-5);
+
         let t_cf = rgb_to_nchw_tensor(&img384, cfg_cf);
         assert_eq!(t_cf.len(), 3 * plane384);
         assert!((t_cf[0] - ((1.0 - 0.48145466) / 0.26862954)).abs() < 1e-5);
         assert!((t_cf[plane384] - ((128.0 / 255.0 - 0.4578275) / 0.261_302_6)).abs() < 1e-5);
         assert!((t_cf[2 * plane384] - ((0.0 - 0.40821073) / 0.275_777_1)).abs() < 1e-5);
 
-        // Verify serde backwards-compatibility & roundtrip for all 5 presets
+        // Verify serde backwards-compatibility & roundtrip for all 7 presets
         for preset in [
+            AiModelPreset::Frontier2026Fp16,
+            AiModelPreset::AiDeepfakeReal3Class,
             AiModelPreset::DistilledInt8,
             AiModelPreset::SmogyInt8,
             AiModelPreset::DeepfakeV2Int8,
@@ -2426,5 +3811,330 @@ mod tests {
             parsed.path_and_query,
             "/onnx-community/SMOGY-Ai-images-detector-ONNX/resolve/main/onnx/model_int8.onnx"
         );
+    }
+
+    #[test]
+    fn frontier_calibrated_bias_and_three_class_decoder_work() {
+        // Frontier2026Fp16: p_ai = sigmoid(raw_logit - 0.740_335_8)
+        let (ai_mid, real_mid, tc_mid) =
+            decode_model_logits(&[0.740_335_8], AiModelPreset::Frontier2026Fp16, 0).unwrap();
+        assert!((ai_mid - 0.5).abs() < 1e-5);
+        assert!((real_mid - 0.5).abs() < 1e-5);
+        assert!(tc_mid.is_none());
+
+        // Frozen calibration threshold raw_logit = 1.359375 -> p_ai ~= 0.65
+        let (ai_thresh, real_thresh, _) =
+            decode_model_logits(&[1.359_375], AiModelPreset::Frontier2026Fp16, 0).unwrap();
+        assert!((ai_thresh - 0.65).abs() < 1e-3);
+        assert!((ai_thresh + real_thresh - 1.0).abs() < 1e-5);
+
+        // Raw logit 0.0 shifts downward due to negative bias (~0.3229)
+        let (ai_zero, real_zero, _) =
+            decode_model_logits(&[0.0], AiModelPreset::Frontier2026Fp16, 0).unwrap();
+        assert!((ai_zero - 0.322_930_7).abs() < 1e-4);
+        assert!((ai_zero + real_zero - 1.0).abs() < 1e-5);
+
+        // AiDeepfakeReal3Class: 0=Artificial, 1=Deepfake, 2=Real -> p_ai = p[0] + p[1], p_real = p[2]
+        let (ai_art, real_art, tc_art) =
+            decode_model_logits(&[3.0, 1.0, -2.0], AiModelPreset::AiDeepfakeReal3Class, 0).unwrap();
+        let tc_art = tc_art.expect("3-class probs must be populated");
+        assert!(tc_art.artificial > tc_art.deepfake && tc_art.deepfake > tc_art.real);
+        assert!((ai_art - (tc_art.artificial + tc_art.deepfake)).abs() < 1e-6);
+        assert!((real_art - tc_art.real).abs() < 1e-6);
+        assert!((ai_art + real_art - 1.0).abs() < 1e-5);
+
+        let (ai_df, real_df, tc_df) =
+            decode_model_logits(&[-1.0, 4.0, -2.0], AiModelPreset::AiDeepfakeReal3Class, 0)
+                .unwrap();
+        let tc_df = tc_df.expect("3-class probs must be populated");
+        assert!(tc_df.deepfake > 0.98);
+        assert!(ai_df > 0.99 && real_df < 0.01);
+
+        let (ai_real, real_real, tc_real) =
+            decode_model_logits(&[-2.0, -1.0, 4.0], AiModelPreset::AiDeepfakeReal3Class, 0)
+                .unwrap();
+        let tc_real = tc_real.expect("3-class probs must be populated");
+        assert!(tc_real.real > 0.98);
+        assert!(ai_real < 0.02 && real_real > 0.98);
+
+        assert!(decode_model_logits(&[1.0, 2.0], AiModelPreset::AiDeepfakeReal3Class, 0).is_err());
+    }
+
+    #[test]
+    fn yunet_bgr_letterbox_tensor_builder_matches_spec() {
+        let side = YUNET_INPUT_SIZE as usize;
+        let plane = side * side;
+
+        // Landscape 1280x640 -> scale=0.5, rw=640, rh=320, bottom 320 rows zero-padded.
+        let landscape = RgbImage::from_pixel(1280, 640, Rgb([10, 80, 220]));
+        let (tensor, scale, rw, rh) = build_yunet_bgr_tensor(&landscape);
+        assert!((scale - 0.5).abs() < 1e-6);
+        assert_eq!((rw, rh), (640, 320));
+        assert_eq!(tensor.len(), 3 * plane);
+
+        // Active top-left pixel (x=0, y=0): BGR raw 0..255 (ch0=B=220, ch1=G=80, ch2=R=10)
+        assert!((tensor[0] - 220.0).abs() < 1e-4);
+        assert!((tensor[plane] - 80.0).abs() < 1e-4);
+        assert!((tensor[2 * plane] - 10.0).abs() < 1e-4);
+
+        // Active bottom-right pixel of resized content (x=639, y=319)
+        let active_idx = 319 * side + 639;
+        assert!((tensor[active_idx] - 220.0).abs() < 1e-4);
+        assert!((tensor[plane + active_idx] - 80.0).abs() < 1e-4);
+        assert!((tensor[2 * plane + active_idx] - 10.0).abs() < 1e-4);
+
+        // Zero-padded bottom region (x=100, y=320 and y=639)
+        for pad_y in [320usize, 639] {
+            let pad_idx = pad_y * side + 100;
+            assert_eq!(tensor[pad_idx], 0.0);
+            assert_eq!(tensor[plane + pad_idx], 0.0);
+            assert_eq!(tensor[2 * plane + pad_idx], 0.0);
+        }
+
+        // Portrait 400x800 -> scale=0.8, rw=320, rh=640, right 320 columns zero-padded.
+        let portrait = RgbImage::from_pixel(400, 800, Rgb([255, 100, 50]));
+        let (p_tensor, p_scale, p_rw, p_rh) = build_yunet_bgr_tensor(&portrait);
+        assert!((p_scale - 0.8).abs() < 1e-6);
+        assert_eq!((p_rw, p_rh), (320, 640));
+
+        let p_active = 500 * side + 319;
+        assert!((p_tensor[p_active] - 50.0).abs() < 1e-4); // B
+        assert!((p_tensor[plane + p_active] - 100.0).abs() < 1e-4); // G
+        assert!((p_tensor[2 * plane + p_active] - 255.0).abs() < 1e-4); // R
+
+        let p_pad = 500 * side + 320;
+        assert_eq!(p_tensor[p_pad], 0.0);
+        assert_eq!(p_tensor[plane + p_pad], 0.0);
+        assert_eq!(p_tensor[2 * plane + p_pad], 0.0);
+    }
+
+    #[test]
+    fn yunet_12_output_synthetic_decoder_and_nms_math() {
+        let mut cls_8 = vec![0.0f32; 6400];
+        let mut obj_8 = vec![0.0f32; 6400];
+        let mut bbox_8 = vec![0.0f32; 6400 * 4];
+
+        let mut cls_16 = vec![0.0f32; 1600];
+        let mut obj_16 = vec![0.0f32; 1600];
+        let mut bbox_16 = vec![0.0f32; 1600 * 4];
+
+        let mut cls_32 = vec![0.0f32; 400];
+        let mut obj_32 = vec![0.0f32; 400];
+        let mut bbox_32 = vec![0.0f32; 400 * 4];
+
+        // 1) High-confidence face on stride 16 (40x40 grid):
+        //    cell (r=10, c=15), dx=0.5, dy=0.5 -> cx=248, cy=168; bw=96, bh=112 -> x1=200, y1=112.
+        let idx16 = 10 * 40 + 15;
+        cls_16[idx16] = 0.95;
+        obj_16[idx16] = 0.90; // score = sqrt(0.855) ~= 0.92466
+        bbox_16[idx16 * 4] = 0.5;
+        bbox_16[idx16 * 4 + 1] = 0.5;
+        bbox_16[idx16 * 4 + 2] = 6.0_f32.ln();
+        bbox_16[idx16 * 4 + 3] = 7.0_f32.ln();
+
+        // 2) Lower-confidence overlapping duplicate on stride 8 (80x80 grid) at nearly same box -> NMS suppresses.
+        let idx8_dup = 21 * 80 + 31;
+        cls_8[idx8_dup] = 0.80;
+        obj_8[idx8_dup] = 0.80; // score = 0.80 < 0.92466
+        bbox_8[idx8_dup * 4] = 0.0; // cx = 248
+        bbox_8[idx8_dup * 4 + 1] = 0.0; // cy = 168
+        bbox_8[idx8_dup * 4 + 2] = 12.0_f32.ln(); // bw = 96
+        bbox_8[idx8_dup * 4 + 3] = 14.0_f32.ln(); // bh = 112
+
+        // 3) Below-threshold candidate on stride 8 (score = sqrt(0.30) ~= 0.5477 < 0.60) -> skipped.
+        let idx8_low = 5 * 80 + 5;
+        cls_8[idx8_low] = 0.50;
+        obj_8[idx8_low] = 0.60;
+        bbox_8[idx8_low * 4 + 2] = 5.0_f32.ln();
+        bbox_8[idx8_low * 4 + 3] = 5.0_f32.ln();
+
+        // 4) Tiny face on stride 8 (bw = 8px in 640-space -> 16px in orig space < 24px) -> filtered.
+        let idx8_tiny = 60 * 80 + 10;
+        cls_8[idx8_tiny] = 0.99;
+        obj_8[idx8_tiny] = 0.99;
+        bbox_8[idx8_tiny * 4 + 2] = 0.0; // exp(0) * 8 = 8px -> 16px orig < 24px
+        bbox_8[idx8_tiny * 4 + 3] = 0.0;
+
+        // 5) Distinct second face on stride 32 (20x20 grid):
+        //    cell (r=12, c=14), dx=0.0, dy=0.0 -> cx=448, cy=384; bw=64, bh=64 -> x1=416, y1=352.
+        let idx32 = 12 * 20 + 14;
+        cls_32[idx32] = 0.81;
+        obj_32[idx32] = 1.00; // score = 0.90
+        bbox_32[idx32 * 4 + 2] = 2.0_f32.ln();
+        bbox_32[idx32 * 4 + 3] = 2.0_f32.ln();
+
+        let layers = [
+            YunetStrideOutputs {
+                stride: 8,
+                cls: &cls_8,
+                obj: &obj_8,
+                bbox: &bbox_8,
+            },
+            YunetStrideOutputs {
+                stride: 16,
+                cls: &cls_16,
+                obj: &obj_16,
+                bbox: &bbox_16,
+            },
+            YunetStrideOutputs {
+                stride: 32,
+                cls: &cls_32,
+                obj: &obj_32,
+                bbox: &bbox_32,
+            },
+        ];
+
+        // Map back with scale=0.5 onto 1280x960 image
+        let faces = decode_yunet_outputs(
+            &layers,
+            1280,
+            960,
+            0.5,
+            YUNET_SCORE_THRESHOLD,
+            YUNET_NMS_IOU_THRESHOLD,
+        )
+        .unwrap();
+        assert_eq!(faces.len(), 2);
+
+        // First face is the larger & higher-confidence stride-16 face: (400, 224, 192, 224)
+        assert_eq!(faces[0].x, 400);
+        assert_eq!(faces[0].y, 224);
+        assert_eq!(faces[0].width, 192);
+        assert_eq!(faces[0].height, 224);
+        assert!((faces[0].score - (0.95_f32 * 0.90).sqrt()).abs() < 1e-5);
+
+        // Second face is the stride-32 face: (832, 704, 128, 128)
+        assert_eq!(faces[1].x, 832);
+        assert_eq!(faces[1].y, 704);
+        assert_eq!(faces[1].width, 128);
+        assert_eq!(faces[1].height, 128);
+        assert!((faces[1].score - 0.90).abs() < 1e-5);
+
+        // Verify top-5 cap when 7 distinct faces exist
+        let mut cls_many = vec![0.0f32; 400];
+        let mut obj_many = vec![0.0f32; 400];
+        let mut bbox_many = vec![0.0f32; 400 * 4];
+        for i in 0..7usize {
+            let r = 2 + (i / 3) * 6;
+            let c = 2 + (i % 3) * 6;
+            let idx = r * 20 + c;
+            cls_many[idx] = 0.90;
+            obj_many[idx] = 0.90;
+            bbox_many[idx * 4 + 2] = (1.5 + i as f32 * 0.1).ln();
+            bbox_many[idx * 4 + 3] = (1.5 + i as f32 * 0.1).ln();
+        }
+        let many_layers = [YunetStrideOutputs {
+            stride: 32,
+            cls: &cls_many,
+            obj: &obj_many,
+            bbox: &bbox_many,
+        }];
+        let top_faces = decode_yunet_outputs(
+            &many_layers,
+            640,
+            640,
+            1.0,
+            YUNET_SCORE_THRESHOLD,
+            YUNET_NMS_IOU_THRESHOLD,
+        )
+        .unwrap();
+        assert_eq!(top_faces.len(), YUNET_MAX_FACES);
+    }
+
+    #[test]
+    fn expanded_face_crop_and_local_scan_grid_tagging() {
+        // 1) Centered face (400, 300, 100, 120) on 1000x1000 -> side = round(120 * 1.55) = 186
+        let center_face = YunetFaceBox {
+            x: 400,
+            y: 300,
+            width: 100,
+            height: 120,
+            score: 0.95,
+        };
+        let crop = compute_expanded_face_crop(&center_face, 1000, 1000);
+        assert_eq!(crop.width, 186);
+        assert_eq!(crop.height, 186);
+        assert_eq!(crop.x, 357);
+        assert_eq!(crop.y, 267);
+        assert!(crop.x <= center_face.x && crop.x + crop.width >= center_face.x + center_face.width);
+        assert!(crop.y <= center_face.y && crop.y + crop.height >= center_face.y + center_face.height);
+
+        // 2) Edge-clamped top-left face
+        let tl_face = YunetFaceBox {
+            x: 5,
+            y: 5,
+            width: 100,
+            height: 100,
+            score: 0.90,
+        };
+        let tl_crop = compute_expanded_face_crop(&tl_face, 1000, 1000);
+        assert_eq!(tl_crop, CropRect { x: 0, y: 0, width: 155, height: 155 });
+
+        // 3) Edge-clamped bottom-right face
+        let br_face = YunetFaceBox {
+            x: 890,
+            y: 890,
+            width: 100,
+            height: 100,
+            score: 0.90,
+        };
+        let br_crop = compute_expanded_face_crop(&br_face, 1000, 1000);
+        assert_eq!(br_crop.x + br_crop.width, 1000);
+        assert_eq!(br_crop.y + br_crop.height, 1000);
+        assert_eq!(br_crop.width, 155);
+        assert_eq!(br_crop.height, 155);
+
+        // 4) Narrow image clamps square side cleanly inside shortest image dimension
+        let narrow_face = YunetFaceBox {
+            x: 20,
+            y: 300,
+            width: 160,
+            height: 180,
+            score: 0.91,
+        };
+        let narrow_crop = compute_expanded_face_crop(&narrow_face, 200, 800);
+        assert_eq!(narrow_crop.width, 200);
+        assert_eq!(narrow_crop.height, 200);
+        assert_eq!(narrow_crop.x, 0);
+        assert!(narrow_crop.y + narrow_crop.height <= 800);
+
+        // 5) Normal image (< 900px) -> 2x2 overlapping 55% tiles
+        let normal_tiles = build_local_scan_tiles(600, 400, &[]);
+        assert_eq!(normal_tiles.len(), 4);
+        assert!(normal_tiles.iter().all(|(r, is_face)| {
+            r.width == 330 && r.height == 220 && !*is_face
+        }));
+
+        // 6) Large image (>= 900px) -> 6 strategic 3x3 tiles + face-vs-background tagging
+        let portrait_face = YunetFaceBox {
+            x: 500,
+            y: 80,
+            width: 200,
+            height: 220,
+            score: 0.96,
+        };
+        let large_tiles = build_local_scan_tiles(1200, 1000, &[portrait_face]);
+        assert_eq!(large_tiles.len(), 6);
+        assert!(large_tiles.iter().all(|(r, _)| r.width == 480 && r.height == 400));
+        // Top-center portrait tile (index 1) must be tagged as face; bottom corners (4, 5) must be background.
+        assert!(large_tiles[1].1);
+        assert!(!large_tiles[4].1);
+        assert!(!large_tiles[5].1);
+
+        // IoU > 0.15 triggers face tag even when face center lies slightly outside the tile
+        let left_tile = CropRect { x: 0, y: 0, width: 200, height: 200 };
+        let straddling_face = YunetFaceBox {
+            x: 110,
+            y: 20,
+            width: 200,
+            height: 160,
+            score: 0.88,
+        };
+        assert!(tile_overlaps_face(left_tile, &straddling_face));
+
+        // Median helper
+        assert_eq!(compute_median_f32(&[]), None);
+        assert_eq!(compute_median_f32(&[0.9, 0.1, 0.5]), Some(0.5));
+        assert!((compute_median_f32(&[0.8, 0.2, 0.6, 0.4]).unwrap() - 0.5).abs() < 1e-6);
     }
 }

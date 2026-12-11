@@ -103,6 +103,233 @@ pub struct NeuralModelResult {
     pub inference_ms: u64,
 }
 
+/// Architectural specialty and generational coverage of an offline neural detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelSpecialty {
+    FrontierModernAi,
+    FaceDeepfake,
+    ThreeClassSynthetic,
+    CrossGeneratorForensics,
+    GeneralLightweight,
+    LegacyDiffusion,
+    Custom,
+}
+
+impl ModelSpecialty {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::FrontierModernAi => "2026 前沿生成取证",
+            Self::FaceDeepfake => "人脸与换脸专精",
+            Self::ThreeClassSynthetic => "AI/换脸/实拍三分类",
+            Self::CrossGeneratorForensics => "跨模型泛化取证",
+            Self::GeneralLightweight => "轻量通用检测",
+            Self::LegacyDiffusion => "经典扩散检测",
+            Self::Custom => "自定义模型",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::FrontierModernAi => "Frontier 2026 Modern AI",
+            Self::FaceDeepfake => "Face & Deepfake Specialist",
+            Self::ThreeClassSynthetic => "3-Class AI / Deepfake / Real",
+            Self::CrossGeneratorForensics => "Cross-Generator Forensics",
+            Self::GeneralLightweight => "Lightweight General",
+            Self::LegacyDiffusion => "Legacy Diffusion",
+            Self::Custom => "Custom Model",
+        }
+    }
+
+    /// Specialist consensus weight for whole-image global inference.
+    pub fn global_weight(self) -> f32 {
+        match self {
+            Self::FrontierModernAi => 1.35,
+            Self::CrossGeneratorForensics => 1.25,
+            Self::ThreeClassSynthetic => 1.00,
+            Self::FaceDeepfake => 0.90,
+            Self::GeneralLightweight => 0.85,
+            Self::LegacyDiffusion => 0.70,
+            Self::Custom => 0.95,
+        }
+    }
+
+    /// Specialist consensus weight when evaluating detected face crops.
+    pub fn face_weight(self) -> f32 {
+        match self {
+            Self::FaceDeepfake => 1.45,
+            Self::ThreeClassSynthetic => 1.30,
+            Self::FrontierModernAi => 1.25,
+            Self::CrossGeneratorForensics => 1.15,
+            Self::GeneralLightweight => 0.85,
+            Self::LegacyDiffusion => 0.60,
+            Self::Custom => 0.95,
+        }
+    }
+
+    /// Specialist consensus weight for local tile and effective score aggregation.
+    pub fn local_weight(self) -> f32 {
+        match self {
+            Self::FrontierModernAi => 1.30,
+            Self::FaceDeepfake => 1.25,
+            Self::ThreeClassSynthetic => 1.15,
+            Self::CrossGeneratorForensics => 1.20,
+            Self::GeneralLightweight => 0.85,
+            Self::LegacyDiffusion => 0.65,
+            Self::Custom => 0.95,
+        }
+    }
+
+    /// Returns true for modern or specialist models whose strong positive signal
+    /// should not be diluted away by legacy diffusion blind spots.
+    pub fn is_high_recall_specialist(self) -> bool {
+        matches!(
+            self,
+            Self::FrontierModernAi
+                | Self::FaceDeepfake
+                | Self::CrossGeneratorForensics
+                | Self::ThreeClassSynthetic
+        )
+    }
+
+    /// Returns true for models specialized in face deepfakes or modern facial synthesis.
+    pub fn is_face_specialist(self) -> bool {
+        matches!(
+            self,
+            Self::FaceDeepfake | Self::ThreeClassSynthetic | Self::FrontierModernAi
+        )
+    }
+}
+
+/// Three-class softmax breakdown (`Artificial`, `Deepfake`, `Real`) produced by
+/// multi-class synthetic content detectors.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ThreeClassProbs {
+    pub artificial: f32,
+    pub deepfake: f32,
+    pub real: f32,
+}
+
+impl ThreeClassProbs {
+    /// Combined non-real synthetic probability (`artificial + deepfake`, clamped to `0.0..=1.0`).
+    pub fn synthetic_prob(self) -> f32 {
+        let art = if self.artificial.is_finite() {
+            self.artificial.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let df = if self.deepfake.is_finite() {
+            self.deepfake.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (art + df).clamp(0.0, 1.0)
+    }
+}
+
+/// Face bounding box detected by the face detector along with aggregated neural fake scores.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetectedFaceRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub detect_score: f32,
+    pub best_fake_prob: f32,
+    pub mean_fake_prob: f32,
+    pub top_model_name: String,
+}
+
+/// Local spatial tile evaluated during balanced multi-view neural scanning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeuralTileScore {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub is_face_region: bool,
+    pub fake_prob: f32,
+    pub top_model_name: String,
+}
+
+/// Detailed multi-view (global + face crop + local tile + background) result from one neural model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PerModelEnsembleEntry {
+    pub model_id: String,
+    pub model_name: String,
+    pub specialty: ModelSpecialty,
+    pub specialty_zh: String,
+    pub specialty_en: String,
+    pub global_ai_prob: f32,
+    pub face_max_prob: Option<f32>,
+    pub local_max_prob: f32,
+    pub background_median_prob: f32,
+    pub local_vs_bg_delta: f32,
+    pub effective_prob: f32,
+    pub three_class: Option<ThreeClassProbs>,
+    pub three_class_face: Option<ThreeClassProbs>,
+    pub tta_views: usize,
+    pub inference_ms: u64,
+    pub verdict_zh: String,
+    pub verdict_en: String,
+}
+
+/// High-level recommendation synthesized by the specialist-weighted neural ensemble engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EnsembleRecommendationKind {
+    LocalFaceSwapOrInpaint,
+    FullImageAiGenerated,
+    ModelDisagreementReview,
+    SuspiciousSynthetic,
+    ConsistentAuthentic,
+}
+
+impl EnsembleRecommendationKind {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::LocalFaceSwapOrInpaint => "高度疑似局部换脸 / 局部 AI 重绘",
+            Self::FullImageAiGenerated => "高置信全图 AI 生成",
+            Self::ModelDisagreementReview => "模型存在架构或局部视角分歧 · 倾向疑似，建议复核",
+            Self::SuspiciousSynthetic => "中度疑似 AI 或局部合成 · 建议结合画布复核",
+            Self::ConsistentAuthentic => "多模型一致偏向真实拍摄",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::LocalFaceSwapOrInpaint => "Suspected Local Face-Swap or AI Inpainting",
+            Self::FullImageAiGenerated => "High-Confidence Full-Image AI Generation",
+            Self::ModelDisagreementReview => "Model Disagreement · Suspicious, Review Advised",
+            Self::SuspiciousSynthetic => "Moderately Suspicious AI / Composite · Review Advised",
+            Self::ConsistentAuthentic => "Consistent Multi-Model Authentic / Real",
+        }
+    }
+}
+
+/// Complete specialist-weighted, face-aware, and disagreement-aware multi-model ensemble report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeuralEnsembleReport {
+    pub recommendation: EnsembleRecommendationKind,
+    pub recommended_confidence: f32,
+    pub effective_ai_probability: f32,
+    pub global_consensus_prob: f32,
+    pub face_consensus_prob: Option<f32>,
+    pub local_peak_prob: f32,
+    pub background_consensus_prob: f32,
+    pub local_vs_bg_delta: f32,
+    pub face_detector_used: bool,
+    pub detected_faces: Vec<DetectedFaceRegion>,
+    pub local_tiles: Vec<NeuralTileScore>,
+    pub model_entries: Vec<PerModelEnsembleEntry>,
+    pub max_model_spread: f32,
+    pub total_inference_ms: u64,
+    pub title_zh: String,
+    pub title_en: String,
+    pub reason_zh: String,
+    pub reason_en: String,
+    pub disagreement_note_zh: Option<String>,
+    pub disagreement_note_en: Option<String>,
+}
+
 /// Evidentiary weight of an individual forensic finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AiEvidenceStrength {
@@ -3979,6 +4206,862 @@ pub fn fuse_neural_result(report: &mut AiDetectionReport, neural: NeuralModelRes
     report.neural_result = Some(neural);
 }
 
+#[inline]
+fn clean_prob(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn clean_three_class(tc: ThreeClassProbs) -> ThreeClassProbs {
+    ThreeClassProbs {
+        artificial: clean_prob(tc.artificial),
+        deepfake: clean_prob(tc.deepfake),
+        real: clean_prob(tc.real),
+    }
+}
+
+/// Computes `(local_vs_bg_delta, effective_prob)` for a single model's multi-view outputs
+/// so localized face-swaps or inpainted tiles are never diluted by a large authentic background.
+pub fn compute_model_effective_prob(
+    global_ai_prob: f32,
+    face_max_prob: Option<f32>,
+    local_max_prob: f32,
+    background_median_prob: f32,
+) -> (f32, f32) {
+    let g = clean_prob(global_ai_prob);
+    let fm = face_max_prob.map(clean_prob);
+    let lm = clean_prob(local_max_prob);
+    let bg = clean_prob(background_median_prob);
+
+    let peak_local = fm.unwrap_or(0.0).max(lm);
+    let delta = (peak_local - bg).clamp(0.0, 1.0);
+
+    let effective = if let Some(fp) = fm {
+        if fp >= 0.62 && (fp - bg) >= 0.22 {
+            // Preserve localized face-swap peak without diluting it with background or global score.
+            (0.85 * fp + 0.15 * g).max(fp * 0.95).max(g)
+        } else {
+            g.max(0.65 * g + 0.35 * peak_local)
+        }
+    } else if lm >= 0.72 && bg <= 0.38 && (lm - bg) >= 0.30 {
+        // Preserve non-face local AI inpaint hotspot without global background dilution.
+        (0.82 * lm + 0.18 * g).max(lm * 0.92).max(g)
+    } else {
+        g.max(0.65 * g + 0.35 * peak_local)
+    };
+
+    (delta, effective.clamp(0.0, 1.0))
+}
+
+/// Builds a normalized `PerModelEnsembleEntry` with computed `local_vs_bg_delta`,
+/// `effective_prob`, and localized verdict summaries.
+#[allow(clippy::too_many_arguments)]
+pub fn build_per_model_ensemble_entry(
+    model_id: impl Into<String>,
+    model_name: impl Into<String>,
+    specialty: ModelSpecialty,
+    global_ai_prob: f32,
+    face_max_prob: Option<f32>,
+    local_max_prob: f32,
+    background_median_prob: f32,
+    three_class: Option<ThreeClassProbs>,
+    three_class_face: Option<ThreeClassProbs>,
+    tta_views: usize,
+    inference_ms: u64,
+) -> PerModelEnsembleEntry {
+    let safe_name = sanitize_snippet(&model_name.into(), 80);
+    let g = clean_prob(global_ai_prob);
+    let fm = face_max_prob.map(clean_prob);
+    let lm = clean_prob(local_max_prob).max(fm.unwrap_or(0.0));
+    let bg = clean_prob(background_median_prob);
+    let tc = three_class.map(clean_three_class);
+    let tc_face = three_class_face.map(clean_three_class);
+
+    let (delta, mut effective) = compute_model_effective_prob(g, fm, lm, bg);
+    if let Some(tcf) = tc_face {
+        if tcf.deepfake >= 0.55 && bg <= 0.45 {
+            effective = effective.max(tcf.synthetic_prob().max(tcf.deepfake));
+        }
+    }
+
+    let (verdict_zh, verdict_en) = if let Some(fp) = fm {
+        if fp >= 0.65 && bg <= 0.45 && (fp - bg) >= 0.22 {
+            (
+                format!(
+                    "人脸裁剪高危 {:.0}%（背景 {:.0}%，疑似局部换脸）",
+                    fp * 100.0,
+                    bg * 100.0
+                ),
+                format!(
+                    "High face-crop risk {:.0}% vs {:.0}% background (suspected face-swap)",
+                    fp * 100.0,
+                    bg * 100.0
+                ),
+            )
+        } else if effective >= 0.72 {
+            (
+                format!("高置信倾向 AI 生成（综合 {:.0}%）", effective * 100.0),
+                format!("High-confidence AI signal ({:.0}% effective)", effective * 100.0),
+            )
+        } else if effective >= 0.45 {
+            (
+                format!("中度疑似合成特征（综合 {:.0}%）", effective * 100.0),
+                format!("Moderately suspicious synthetic cues ({:.0}%)", effective * 100.0),
+            )
+        } else {
+            (
+                format!("偏向真实拍摄（全图 {:.0}% · 人脸 {:.0}%）", g * 100.0, fp * 100.0),
+                format!("Leans authentic (global {:.0}%, face {:.0}%)", g * 100.0, fp * 100.0),
+            )
+        }
+    } else if lm >= 0.75 && bg <= 0.35 && delta >= 0.35 {
+        (
+            format!(
+                "局部区块异常 {:.0}%（背景 {:.0}%，疑似局部重绘）",
+                lm * 100.0,
+                bg * 100.0
+            ),
+            format!(
+                "Local tile anomaly {:.0}% vs {:.0}% background (suspected inpaint)",
+                lm * 100.0,
+                bg * 100.0
+            ),
+        )
+    } else if effective >= 0.72 {
+        (
+            format!("高置信倾向 AI 生成（综合 {:.0}%）", effective * 100.0),
+            format!("High-confidence AI signal ({:.0}% effective)", effective * 100.0),
+        )
+    } else if effective >= 0.45 {
+        (
+            format!("中度疑似合成特征（综合 {:.0}%）", effective * 100.0),
+            format!("Moderately suspicious synthetic cues ({:.0}%)", effective * 100.0),
+        )
+    } else {
+        (
+            format!("偏向真实拍摄（综合 {:.0}%）", effective * 100.0),
+            format!("Leans authentic ({:.0}%)", effective * 100.0),
+        )
+    };
+
+    PerModelEnsembleEntry {
+        model_id: model_id.into(),
+        model_name: safe_name,
+        specialty,
+        specialty_zh: specialty.label_zh().to_string(),
+        specialty_en: specialty.label_en().to_string(),
+        global_ai_prob: g,
+        face_max_prob: fm,
+        local_max_prob: lm,
+        background_median_prob: bg,
+        local_vs_bg_delta: delta,
+        effective_prob: effective,
+        three_class: tc,
+        three_class_face: tc_face,
+        tta_views: tta_views.max(1),
+        inference_ms,
+        verdict_zh,
+        verdict_en,
+    }
+}
+
+/// Aggregates multi-view (global, face crop, local tile, background) outputs across one or more
+/// offline neural models using specialist-weighted, disagreement-aware consensus logic.
+///
+/// Explicitly prevents outdated global detectors (such as legacy diffusion models reading 0% on
+/// FLUX.2 or localized face-swaps) from diluting specialist face-crop or frontier 2026 detections.
+pub fn summarize_neural_ensemble(
+    model_entries: Vec<PerModelEnsembleEntry>,
+    detected_faces: Vec<DetectedFaceRegion>,
+    local_tiles: Vec<NeuralTileScore>,
+    face_detector_used: bool,
+) -> NeuralEnsembleReport {
+    let entries: Vec<PerModelEnsembleEntry> = model_entries
+        .into_iter()
+        .map(|mut e| {
+            e.model_name = sanitize_snippet(&e.model_name, 80);
+            e.specialty_zh = sanitize_snippet(
+                if e.specialty_zh.trim().is_empty() {
+                    e.specialty.label_zh()
+                } else {
+                    &e.specialty_zh
+                },
+                64,
+            );
+            e.specialty_en = sanitize_snippet(
+                if e.specialty_en.trim().is_empty() {
+                    e.specialty.label_en()
+                } else {
+                    &e.specialty_en
+                },
+                64,
+            );
+            e.global_ai_prob = clean_prob(e.global_ai_prob);
+            e.face_max_prob = e.face_max_prob.map(clean_prob);
+            e.local_max_prob = clean_prob(e.local_max_prob).max(e.face_max_prob.unwrap_or(0.0));
+            e.background_median_prob = clean_prob(e.background_median_prob);
+            e.local_vs_bg_delta = clean_prob(e.local_vs_bg_delta);
+            e.effective_prob = clean_prob(e.effective_prob);
+            e.three_class = e.three_class.map(clean_three_class);
+            e.three_class_face = e.three_class_face.map(clean_three_class);
+            e.verdict_zh = sanitize_snippet(&e.verdict_zh, 160);
+            e.verdict_en = sanitize_snippet(&e.verdict_en, 160);
+            e
+        })
+        .collect();
+
+    let faces: Vec<DetectedFaceRegion> = detected_faces
+        .into_iter()
+        .map(|mut f| {
+            f.detect_score = clean_prob(f.detect_score);
+            f.best_fake_prob = clean_prob(f.best_fake_prob);
+            f.mean_fake_prob = clean_prob(f.mean_fake_prob);
+            f.top_model_name = sanitize_snippet(&f.top_model_name, 80);
+            f
+        })
+        .collect();
+
+    let tiles: Vec<NeuralTileScore> = local_tiles
+        .into_iter()
+        .map(|mut t| {
+            t.fake_prob = clean_prob(t.fake_prob);
+            t.top_model_name = sanitize_snippet(&t.top_model_name, 80);
+            t
+        })
+        .collect();
+
+    let total_inference_ms = entries
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.inference_ms));
+
+    if entries.is_empty() {
+        let rec = EnsembleRecommendationKind::ConsistentAuthentic;
+        return NeuralEnsembleReport {
+            recommendation: rec,
+            recommended_confidence: 0.0,
+            effective_ai_probability: 0.0,
+            global_consensus_prob: 0.0,
+            face_consensus_prob: None,
+            local_peak_prob: 0.0,
+            background_consensus_prob: 0.0,
+            local_vs_bg_delta: 0.0,
+            face_detector_used,
+            detected_faces: faces,
+            local_tiles: tiles,
+            model_entries: entries,
+            max_model_spread: 0.0,
+            total_inference_ms,
+            title_zh: "尚未运行离线神经联合模型".to_string(),
+            title_en: "No Offline Neural Ensemble Models Executed".to_string(),
+            reason_zh: "当前未传入任何神经模型推理结果，请先加载并运行至少一个本地 ONNX 模型。".to_string(),
+            reason_en: "No neural model results were supplied; load and run at least one local ONNX model.".to_string(),
+            disagreement_note_zh: None,
+            disagreement_note_en: None,
+        };
+    }
+
+    // 1. Specialist-weighted global, background, and effective averages
+    let mut sum_global_w = 0.0_f32;
+    let mut sum_global = 0.0_f32;
+    let mut sum_bg = 0.0_f32;
+    let mut sum_eff_w = 0.0_f32;
+    let mut sum_eff = 0.0_f32;
+
+    for e in &entries {
+        let gw = e.specialty.global_weight();
+        sum_global_w += gw;
+        sum_global += e.global_ai_prob * gw;
+        sum_bg += e.background_median_prob * gw;
+
+        let lw = e.specialty.local_weight();
+        sum_eff_w += lw;
+        sum_eff += e.effective_prob * lw;
+    }
+
+    let global_consensus_prob = if sum_global_w > 0.0 {
+        (sum_global / sum_global_w).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let background_consensus_prob = if sum_global_w > 0.0 {
+        (sum_bg / sum_global_w).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let weighted_effective_prob = if sum_eff_w > 0.0 {
+        (sum_eff / sum_eff_w).clamp(0.0, 1.0)
+    } else {
+        global_consensus_prob
+    };
+
+    // 2. Specialist-weighted face consensus (never let legacy 0% erase face specialist detections)
+    let mut face_all_w = 0.0_f32;
+    let mut face_all_sum = 0.0_f32;
+    let mut face_spec_w = 0.0_f32;
+    let mut face_spec_sum = 0.0_f32;
+    let mut face_specialist_max = 0.0_f32;
+    let mut top_face_model: Option<&PerModelEnsembleEntry> = None;
+
+    for e in &entries {
+        if let Some(fp) = e.face_max_prob {
+            let fw = e.specialty.face_weight();
+            face_all_w += fw;
+            face_all_sum += fp * fw;
+            if e.specialty.is_face_specialist() || e.specialty == ModelSpecialty::CrossGeneratorForensics
+            {
+                face_spec_w += fw;
+                face_spec_sum += fp * fw;
+            }
+            if e.specialty.is_face_specialist() && fp > face_specialist_max {
+                face_specialist_max = fp;
+                top_face_model = Some(e);
+            }
+        }
+    }
+
+    let has_non_legacy = entries
+        .iter()
+        .any(|e| e.specialty != ModelSpecialty::LegacyDiffusion);
+    let active_for_local: Vec<&PerModelEnsembleEntry> = if has_non_legacy {
+        entries
+            .iter()
+            .filter(|e| e.specialty != ModelSpecialty::LegacyDiffusion)
+            .collect()
+    } else {
+        entries.iter().collect()
+    };
+
+    let face_box_peak = faces
+        .iter()
+        .map(|f| f.best_fake_prob)
+        .fold(0.0_f32, f32::max);
+    let entry_local_peak = active_for_local
+        .iter()
+        .map(|e| e.local_max_prob.max(e.face_max_prob.unwrap_or(0.0)))
+        .fold(0.0_f32, f32::max);
+
+    let face_consensus_prob = if face_all_w > 0.0 {
+        let all_avg = (face_all_sum / face_all_w).clamp(0.0, 1.0);
+        let blended = if face_spec_w > 0.0 && face_specialist_max >= 0.65 {
+            let spec_avg = (face_spec_sum / face_spec_w).clamp(0.0, 1.0);
+            all_avg.max(0.75 * spec_avg + 0.25 * all_avg)
+        } else {
+            all_avg
+        };
+        Some(blended.clamp(0.0, 1.0))
+    } else if !faces.is_empty() {
+        Some(face_box_peak)
+    } else {
+        None
+    };
+
+    let has_face_evidence = !faces.is_empty() || face_consensus_prob.is_some();
+    let local_peak_prob = entry_local_peak.clamp(0.0, 1.0);
+
+    // Compute local-vs-background contrast strictly from same-model deltas on non-legacy
+    // entries (falling back to all entries only when all entries are LegacyDiffusion), so a
+    // flat-100% LegacyDiffusion outlier (delta == 0%) can never manufacture phantom contrast.
+    let local_vs_bg_delta = active_for_local
+        .iter()
+        .map(|e| e.local_vs_bg_delta)
+        .fold(0.0_f32, f32::max)
+        .clamp(0.0, 1.0);
+
+    // 3. Model spread and top/bottom entries
+    let mut hi_entry = &entries[0];
+    let mut lo_entry = &entries[0];
+    for e in &entries[1..] {
+        if e.effective_prob > hi_entry.effective_prob {
+            hi_entry = e;
+        }
+        if e.effective_prob < lo_entry.effective_prob {
+            lo_entry = e;
+        }
+    }
+    let max_model_spread = if entries.len() >= 2 {
+        (hi_entry.effective_prob - lo_entry.effective_prob).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // 4. Specialist signals for the 5-scenario decision matrix
+    let frontier_entry = entries
+        .iter()
+        .filter(|e| e.specialty == ModelSpecialty::FrontierModernAi)
+        .max_by(|a, b| a.global_ai_prob.total_cmp(&b.global_ai_prob));
+
+    let is_full_frontier_ai = frontier_entry.is_some_and(|e| {
+        e.global_ai_prob >= 0.78
+            && (background_consensus_prob >= 0.50 || e.background_median_prob >= 0.50)
+    });
+
+    let non_face_tile_peak = if tiles.iter().any(|t| !t.is_face_region) {
+        tiles
+            .iter()
+            .filter(|t| !t.is_face_region)
+            .map(|t| t.fake_prob)
+            .fold(0.0_f32, f32::max)
+    } else if !has_face_evidence && tiles.is_empty() {
+        entries
+            .iter()
+            .filter(|e| {
+                e.specialty != ModelSpecialty::LegacyDiffusion
+                    && (e.local_max_prob - e.background_median_prob) >= 0.35
+            })
+            .map(|e| e.local_max_prob)
+            .fold(0.0_f32, f32::max)
+    } else {
+        0.0
+    };
+
+    let three_class_face_entry = entries
+        .iter()
+        .filter_map(|e| e.three_class_face.map(|tc| (e, tc)))
+        .max_by(|a, b| a.1.deepfake.total_cmp(&b.1.deepfake));
+    let three_class_face_deepfake = three_class_face_entry
+        .map(|(_, tc)| tc.deepfake)
+        .unwrap_or(0.0);
+
+    let high_global_model_count = entries.iter().filter(|e| e.global_ai_prob >= 0.72).count();
+
+    let strong_specialist_entry = entries
+        .iter()
+        .filter(|e| e.specialty.is_high_recall_specialist())
+        .max_by(|a, b| a.effective_prob.total_cmp(&b.effective_prob));
+    let strong_specialist_max = strong_specialist_entry
+        .map(|e| e.effective_prob)
+        .unwrap_or(0.0);
+
+    // Scenario 1 triggers (Local Face-Swap / Local AI Inpainting)
+    let cond_face_contrast = has_face_evidence
+        && (face_consensus_prob.is_some_and(|fc| fc >= 0.62) || face_specialist_max >= 0.68)
+        && background_consensus_prob <= 0.45
+        && local_vs_bg_delta >= 0.25
+        && !is_full_frontier_ai;
+
+    let cond_non_face_inpaint = non_face_tile_peak >= 0.75
+        && background_consensus_prob <= 0.35
+        && local_vs_bg_delta >= 0.35
+        && !is_full_frontier_ai;
+
+    let cond_3class_deepfake_face =
+        three_class_face_deepfake >= 0.55 && background_consensus_prob <= 0.45 && !is_full_frontier_ai;
+
+    // Scenario 2 trigger (Full-Image AI Generated)
+    let cond_full_ai =
+        global_consensus_prob >= 0.70 || is_full_frontier_ai || high_global_model_count >= 2;
+
+    // Scenario 3 trigger (Model Disagreement Review)
+    let cond_disagreement =
+        entries.len() >= 2 && max_model_spread >= 0.45 && strong_specialist_max >= 0.65;
+
+    // Baseline candidate for Scenario 4 vs Scenario 5
+    let mut candidate_eff = weighted_effective_prob.max(global_consensus_prob);
+    if strong_specialist_max >= 0.65 {
+        candidate_eff = candidate_eff.max(0.65 * strong_specialist_max + 0.35 * candidate_eff);
+    }
+
+    let (
+        recommendation,
+        effective_ai_probability,
+        recommended_confidence,
+        reason_zh,
+        reason_en,
+    ) = if cond_face_contrast || cond_non_face_inpaint || cond_3class_deepfake_face {
+        let rec = EnsembleRecommendationKind::LocalFaceSwapOrInpaint;
+        let eff = if cond_face_contrast || cond_3class_deepfake_face {
+            let fc = face_consensus_prob.unwrap_or(face_specialist_max);
+            let tc_syn = three_class_face_entry
+                .map(|(_, tc)| tc.synthetic_prob().max(tc.deepfake))
+                .unwrap_or(0.0);
+            let spec_peak = face_specialist_max.max(tc_syn).max(fc);
+            let blended = (0.60 * spec_peak + 0.40 * fc).max(fc);
+            blended.clamp(0.62, 0.995)
+        } else {
+            non_face_tile_peak.clamp(0.68, 0.995)
+        };
+        let conf = (eff * 100.0).clamp(62.0, 99.0);
+
+        let lead_name = top_face_model
+            .map(|e| e.model_name.as_str())
+            .or_else(|| three_class_face_entry.map(|(e, _)| e.model_name.as_str()))
+            .unwrap_or(&hi_entry.model_name);
+
+        let bg_pct = background_consensus_prob * 100.0;
+        let delta_pct = local_vs_bg_delta * 100.0;
+
+        let legacy_note_zh = if lo_entry.specialty == ModelSpecialty::LegacyDiffusion
+            && lo_entry.effective_prob <= 0.20
+            && entries.len() >= 2
+        {
+            format!(
+                "经典全图模型 {} 仅给出 {:.0}%，原因是传统全图视角容易被大片真实背景稀释或存在 FLUX.2 等新一代换脸盲区，联合引擎已优先采纳人脸/局部专精对比信号。",
+                lo_entry.model_name,
+                lo_entry.global_ai_prob * 100.0
+            )
+        } else {
+            "全图平均分容易被周围真实背景拉低，联合引擎以局部与背景的显著反差作为核心判据。".to_string()
+        };
+        let legacy_note_en = if lo_entry.specialty == ModelSpecialty::LegacyDiffusion
+            && lo_entry.effective_prob <= 0.20
+            && entries.len() >= 2
+        {
+            format!(
+                "Legacy whole-image detector {} read only {:.0}% because global pooling dilutes small edits against authentic backgrounds or misses modern FLUX.2 swaps; specialist local/face contrast is prioritized.",
+                lo_entry.model_name,
+                lo_entry.global_ai_prob * 100.0
+            )
+        } else {
+            "Whole-image pooling often dilutes localized edits against a real background, so the ensemble prioritizes this sharp local-vs-background contrast.".to_string()
+        };
+
+        let (r_zh, r_en) = if cond_face_contrast || cond_3class_deepfake_face {
+            let face_peak_pct = face_specialist_max
+                .max(face_consensus_prob.unwrap_or(0.0))
+                .max(three_class_face_deepfake)
+                * 100.0;
+            let tc_clause_zh = if let Some((e, tc)) = three_class_face_entry {
+                if tc.deepfake >= 0.55 {
+                    format!(
+                        "三分类模型 {} 在人脸裁剪上判定 Deepfake 占比 {:.0}%（AI {:.0}% · 实拍 {:.0}%）。",
+                        e.model_name,
+                        tc.deepfake * 100.0,
+                        tc.artificial * 100.0,
+                        tc.real * 100.0
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let tc_clause_en = if let Some((e, tc)) = three_class_face_entry {
+                if tc.deepfake >= 0.55 {
+                    format!(
+                        " Three-class model {} scored {:.0}% Deepfake on the face crop ({:.0}% Artificial, {:.0}% Real).",
+                        e.model_name,
+                        tc.deepfake * 100.0,
+                        tc.artificial * 100.0,
+                        tc.real * 100.0
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            (
+                format!(
+                    "在检测到的人脸区域中，专精模型 {} 给出高达 {:.0}% 的伪造倾向，而周围非人脸背景中位值仅 {:.0}%（局部与背景反差达 {:.0}%），呈典型局部换脸或人脸 AI 重绘特征。{}{}",
+                    lead_name, face_peak_pct, bg_pct, delta_pct, tc_clause_zh, legacy_note_zh
+                ),
+                format!(
+                    "On the detected face region, specialist {} flagged {:.0}% synthetic/fake probability while surrounding background tiles averaged only {:.0}% (contrast delta {:.0}%), matching a local face-swap or facial AI inpaint.{tc_clause_en} {legacy_note_en}",
+                    lead_name, face_peak_pct, bg_pct, delta_pct
+                ),
+            )
+        } else {
+            let tile_pct = non_face_tile_peak * 100.0;
+            (
+                format!(
+                    "非人脸局部扫描区块检出高达 {:.0}% 的 AI 生成峰值，而周围背景中位值仅 {:.0}%（局部与背景反差达 {:.0}%），高度疑似局部 AI 重绘或涂抹替换。{}",
+                    tile_pct, bg_pct, delta_pct, legacy_note_zh
+                ),
+                format!(
+                    "A non-face local scan tile peaked at {:.0}% AI probability while surrounding background tiles remained at {:.0}% (delta {:.0}%), strongly indicating local AI inpainting or regional synthesis. {legacy_note_en}",
+                    tile_pct, bg_pct, delta_pct
+                ),
+            )
+        };
+        (rec, eff, conf, r_zh, r_en)
+    } else if cond_full_ai {
+        let rec = EnsembleRecommendationKind::FullImageAiGenerated;
+        let eff = if is_full_frontier_ai {
+            let f_prob = frontier_entry
+                .map(|e| e.global_ai_prob)
+                .unwrap_or(global_consensus_prob);
+            (0.80 * f_prob + 0.20 * global_consensus_prob)
+                .max(global_consensus_prob)
+                .clamp(0.75, 0.995)
+        } else if high_global_model_count >= 2 {
+            let mut hi_w = 0.0_f32;
+            let mut hi_sum = 0.0_f32;
+            for e in &entries {
+                if e.global_ai_prob >= 0.72 {
+                    let w = e.specialty.global_weight();
+                    hi_w += w;
+                    hi_sum += e.global_ai_prob * w;
+                }
+            }
+            let hi_avg = if hi_w > 0.0 {
+                hi_sum / hi_w
+            } else {
+                global_consensus_prob
+            };
+            global_consensus_prob
+                .max(0.90 * hi_avg + 0.10 * global_consensus_prob)
+                .clamp(0.72, 0.995)
+        } else {
+            global_consensus_prob.clamp(0.70, 0.995)
+        };
+        let conf = (eff * 100.0).clamp(70.0, 99.0);
+
+        let (r_zh, r_en) = if is_full_frontier_ai {
+            let fe = frontier_entry.unwrap();
+            if lo_entry.specialty == ModelSpecialty::LegacyDiffusion
+                && lo_entry.global_ai_prob <= 0.25
+                && entries.len() >= 2
+            {
+                (
+                    format!(
+                        "2026 前沿取证模型 {} 在全图（{:.0}%）与背景区域（{:.0}%）均检出强生成特征，符合新一代 FLUX.2 / 前沿扩散模型全图生成表现；旧代模型 {} 仅给出 {:.0}% 属跨代架构盲区，已按专精权重消除稀释。",
+                        fe.model_name,
+                        fe.global_ai_prob * 100.0,
+                        fe.background_median_prob * 100.0,
+                        lo_entry.model_name,
+                        lo_entry.global_ai_prob * 100.0
+                    ),
+                    format!(
+                        "Frontier 2026 detector {} strongly flagged both the full image ({:.0}%) and background ({:.0}%), consistent with full-image FLUX.2 or frontier-model generation; legacy model {} reading {:.0}% reflects a known generational blind spot.",
+                        fe.model_name,
+                        fe.global_ai_prob * 100.0,
+                        fe.background_median_prob * 100.0,
+                        lo_entry.model_name,
+                        lo_entry.global_ai_prob * 100.0
+                    ),
+                )
+            } else {
+                (
+                    format!(
+                        "全图加权共识达 {:.0}%，前沿模型 {} 全图判定 {:.0}% 且背景区域同步呈现 {:.0}% 生成特征，指向整图 AI 生成。",
+                        global_consensus_prob * 100.0,
+                        fe.model_name,
+                        fe.global_ai_prob * 100.0,
+                        fe.background_median_prob * 100.0
+                    ),
+                    format!(
+                        "Weighted global consensus reached {:.0}%, led by frontier detector {} at {:.0}% global and {:.0}% background, pointing to full-image AI generation.",
+                        global_consensus_prob * 100.0,
+                        fe.model_name,
+                        fe.global_ai_prob * 100.0,
+                        fe.background_median_prob * 100.0
+                    ),
+                )
+            }
+        } else {
+            (
+                format!(
+                    "共 {} 个模型参与联合评估，全图加权共识 {:.0}%（其中 {} 个模型全图概率超过 72%，背景共识 {:.0}%），整体一致指向全图 AI 生成。",
+                    entries.len(),
+                    global_consensus_prob * 100.0,
+                    high_global_model_count,
+                    background_consensus_prob * 100.0
+                ),
+                format!(
+                    "Across {} ensemble model(s), weighted global consensus reached {:.0}% ({} model(s) >= 72% global, background consensus {:.0}%), consistently indicating full-image AI generation.",
+                    entries.len(),
+                    global_consensus_prob * 100.0,
+                    high_global_model_count,
+                    background_consensus_prob * 100.0
+                ),
+            )
+        };
+        (rec, eff, conf, r_zh, r_en)
+    } else if cond_disagreement {
+        let rec = EnsembleRecommendationKind::ModelDisagreementReview;
+        let spec_e = strong_specialist_entry.unwrap_or(hi_entry);
+        let eff = (0.72 * spec_e.effective_prob
+            + 0.28 * global_consensus_prob.max(weighted_effective_prob))
+            .clamp(0.55, spec_e.effective_prob.max(0.55));
+        let conf = (eff * 100.0).clamp(55.0, 85.0);
+
+        let r_zh = format!(
+            "各模型结论跨度达 {:.0}%：专精模型 {} 给出 {:.0}% 高风险预警，而 {} 仅给出 {:.0}%。为避免简单算术平均将新一代生成或未检出人脸的局部合成误判为真实照片，已保留高召回专精风险（{:.0}%），建议切换画布热力图并结合 8 维元数据证据复核。",
+            max_model_spread * 100.0,
+            spec_e.model_name,
+            spec_e.effective_prob * 100.0,
+            lo_entry.model_name,
+            lo_entry.effective_prob * 100.0,
+            eff * 100.0
+        );
+        let r_en = format!(
+            "Ensemble models diverge by {:.0}%: specialist {} flagged {:.0}% risk while {} read only {:.0}%. Rather than naively averaging into a false 'real' verdict, the consensus retains an elevated {:.0}% suspicious risk; inspect canvas overlays and 8-pillar provenance evidence.",
+            max_model_spread * 100.0,
+            spec_e.model_name,
+            spec_e.effective_prob * 100.0,
+            lo_entry.model_name,
+            lo_entry.effective_prob * 100.0,
+            eff * 100.0
+        );
+        (rec, eff, conf, r_zh, r_en)
+    } else if candidate_eff >= 0.45 || strong_specialist_max >= 0.65 {
+        let rec = EnsembleRecommendationKind::SuspiciousSynthetic;
+        let eff = candidate_eff.clamp(0.45, 0.695);
+        let conf = (eff * 100.0).clamp(45.0, 74.0);
+        let r_zh = format!(
+            "多模型联合综合合成倾向为 {:.0}%（全图共识 {:.0}% · 局部峰值 {:.0}% · 背景共识 {:.0}%），处于中度疑似区间，建议结合神经局部热力图、ELA 与元数据交叉核验。",
+            eff * 100.0,
+            global_consensus_prob * 100.0,
+            local_peak_prob * 100.0,
+            background_consensus_prob * 100.0
+        );
+        let r_en = format!(
+            "Combined synthetic likelihood is {:.0}% (global consensus {:.0}%, local peak {:.0}%, background {:.0}%), falling in a moderately suspicious band; verify with neural local heatmaps, ELA, and metadata.",
+            eff * 100.0,
+            global_consensus_prob * 100.0,
+            local_peak_prob * 100.0,
+            background_consensus_prob * 100.0
+        );
+        (rec, eff, conf, r_zh, r_en)
+    } else {
+        let rec = EnsembleRecommendationKind::ConsistentAuthentic;
+        let eff = candidate_eff.clamp(0.0, 0.449);
+        let base_auth = (1.0 - eff) * 100.0;
+        let conf = if entries.len() >= 2 {
+            (base_auth - max_model_spread * 20.0).clamp(55.0, 98.0)
+        } else {
+            base_auth.clamp(55.0, 92.0)
+        };
+        let face_clause_zh = match face_consensus_prob {
+            Some(fc) => format!("、人脸区域共识 {:.0}%", fc * 100.0),
+            None => String::new(),
+        };
+        let face_clause_en = match face_consensus_prob {
+            Some(fc) => format!(", face consensus {:.0}%", fc * 100.0),
+            None => String::new(),
+        };
+        let r_zh = format!(
+            "共 {} 个离线模型在全图（共识 {:.0}%）{}与局部区块（峰值 {:.0}%）上均保持低伪造风险，各模型间最大分歧仅 {:.0}%，整体一致偏向真实拍摄或常规图像。",
+            entries.len(),
+            global_consensus_prob * 100.0,
+            face_clause_zh,
+            local_peak_prob * 100.0,
+            max_model_spread * 100.0
+        );
+        let r_en = format!(
+            "All {} offline model(s) agree on low synthetic probability across global ({:.0}%){face_clause_en} and local tiles (peak {:.0}%), with max spread {:.0}%, consistently leaning authentic.",
+            entries.len(),
+            global_consensus_prob * 100.0,
+            local_peak_prob * 100.0,
+            max_model_spread * 100.0
+        );
+        (rec, eff, conf, r_zh, r_en)
+    };
+
+    // 5. Disagreement explanation note whenever spread >= 0.35 across >= 2 models
+    let (disagreement_note_zh, disagreement_note_en) =
+        if entries.len() >= 2 && max_model_spread >= 0.35 {
+            if lo_entry.specialty == ModelSpecialty::LegacyDiffusion
+                && hi_entry.specialty == ModelSpecialty::FrontierModernAi
+            {
+                (
+                    Some(format!(
+                        "分歧溯源：{}（{}，{:.0}%）针对 2026 前沿模型（FLUX.2 / Seedream / MJ7）训练，而 {}（{}，{:.0}%）主要覆盖早期扩散模型，对新一代生成器常出现接近 0% 的漏检。",
+                        hi_entry.model_name,
+                        hi_entry.specialty_zh,
+                        hi_entry.effective_prob * 100.0,
+                        lo_entry.model_name,
+                        lo_entry.specialty_zh,
+                        lo_entry.effective_prob * 100.0
+                    )),
+                    Some(format!(
+                        "Disagreement cause: {} ({}, {:.0}%) covers 2026 frontier generators (FLUX.2 / Seedream / MJ7), whereas {} ({}, {:.0}%) targets earlier diffusion models and frequently misses modern generators near 0%.",
+                        hi_entry.model_name,
+                        hi_entry.specialty_en,
+                        hi_entry.effective_prob * 100.0,
+                        lo_entry.model_name,
+                        lo_entry.specialty_en,
+                        lo_entry.effective_prob * 100.0
+                    )),
+                )
+            } else if recommendation == EnsembleRecommendationKind::LocalFaceSwapOrInpaint {
+                (
+                    Some(format!(
+                        "分歧溯源：{} 在局部/人脸视角检出 {:.0}% 高风险，而 {} 综合仅 {:.0}%。局部换脸或重绘仅占画面较小面积，非人脸专精或传统全图模型极易被真实背景稀释。",
+                        hi_entry.model_name,
+                        hi_entry.effective_prob * 100.0,
+                        lo_entry.model_name,
+                        lo_entry.effective_prob * 100.0
+                    )),
+                    Some(format!(
+                        "Disagreement cause: {} flagged {:.0}% on local/face views while {} read {:.0}%. Localized face-swaps occupy a small area, causing legacy whole-image models to be diluted by authentic background pixels.",
+                        hi_entry.model_name,
+                        hi_entry.effective_prob * 100.0,
+                        lo_entry.model_name,
+                        lo_entry.effective_prob * 100.0
+                    )),
+                )
+            } else if lo_entry.specialty == ModelSpecialty::LegacyDiffusion {
+                (
+                    Some(format!(
+                        "分歧溯源：专精模型 {} 给出 {:.0}%，经典扩散模型 {} 给出 {:.0}%（跨度 {:.0}%）。不同训练年代与架构的检测盲区差异显著，建议优先参考高召回专精模型及画布热力图。",
+                        hi_entry.model_name,
+                        hi_entry.effective_prob * 100.0,
+                        lo_entry.model_name,
+                        lo_entry.effective_prob * 100.0,
+                        max_model_spread * 100.0
+                    )),
+                    Some(format!(
+                        "Disagreement cause: specialist {} read {:.0}% vs legacy diffusion detector {} at {:.0}% (spread {:.0}%). Prefer high-recall specialist models and visual heatmaps over legacy blind spots.",
+                        hi_entry.model_name,
+                        hi_entry.effective_prob * 100.0,
+                        lo_entry.model_name,
+                        lo_entry.effective_prob * 100.0,
+                        max_model_spread * 100.0
+                    )),
+                )
+            } else {
+                (
+                    Some(format!(
+                        "模型分歧提示：{}（{:.0}%）与 {}（{:.0}%）相差 {:.0}%，不同骨干网络对压缩、磨皮与局部合成的敏感度存在差异，建议结合画布热力图人工复核。",
+                        hi_entry.model_name,
+                        hi_entry.effective_prob * 100.0,
+                        lo_entry.model_name,
+                        lo_entry.effective_prob * 100.0,
+                        max_model_spread * 100.0
+                    )),
+                    Some(format!(
+                        "Model spread notice: {} ({:.0}%) and {} ({:.0}%) differ by {:.0}% due to distinct backbones and training distributions; review visual overlays alongside this result.",
+                        hi_entry.model_name,
+                        hi_entry.effective_prob * 100.0,
+                        lo_entry.model_name,
+                        lo_entry.effective_prob * 100.0,
+                        max_model_spread * 100.0
+                    )),
+                )
+            }
+        } else {
+            (None, None)
+        };
+
+    NeuralEnsembleReport {
+        recommendation,
+        recommended_confidence,
+        effective_ai_probability,
+        global_consensus_prob,
+        face_consensus_prob,
+        local_peak_prob,
+        background_consensus_prob,
+        local_vs_bg_delta,
+        face_detector_used,
+        detected_faces: faces,
+        local_tiles: tiles,
+        model_entries: entries,
+        max_model_spread,
+        total_inference_ms,
+        title_zh: recommendation.label_zh().to_string(),
+        title_en: recommendation.label_en().to_string(),
+        reason_zh,
+        reason_en,
+        disagreement_note_zh,
+        disagreement_note_en,
+    }
+}
+
 fn build_summary_strings(
     verdict: AiVerdict,
     confidence: f32,
@@ -5364,5 +6447,534 @@ mod tests {
         let legacy: AiDetectionReport = serde_json::from_value(val).unwrap();
         assert_eq!(legacy.source_format, ImageSourceFormat::Png);
         assert!(legacy.neural_result.is_none());
+    }
+
+    fn assert_no_exclamation_in_ensemble(report: &NeuralEnsembleReport) {
+        let check = |s: &str, field: &str| {
+            assert!(
+                !s.contains('!') && !s.contains('！'),
+                "Unexpected exclamation mark in {field}: {s}"
+            );
+        };
+        check(report.recommendation.label_zh(), "recommendation.label_zh");
+        check(report.recommendation.label_en(), "recommendation.label_en");
+        check(&report.title_zh, "title_zh");
+        check(&report.title_en, "title_en");
+        check(&report.reason_zh, "reason_zh");
+        check(&report.reason_en, "reason_en");
+        if let Some(ref d) = report.disagreement_note_zh {
+            check(d, "disagreement_note_zh");
+        }
+        if let Some(ref d) = report.disagreement_note_en {
+            check(d, "disagreement_note_en");
+        }
+        for e in &report.model_entries {
+            check(&e.model_name, "entry.model_name");
+            check(&e.specialty_zh, "entry.specialty_zh");
+            check(&e.specialty_en, "entry.specialty_en");
+            check(&e.verdict_zh, "entry.verdict_zh");
+            check(&e.verdict_en, "entry.verdict_en");
+        }
+    }
+
+    #[test]
+    fn neural_ensemble_covers_all_five_recommendation_scenarios() {
+        // Scenario 1A (Exact user FLUX.2 face-swap case):
+        // SMOGY = 0% + Deepfake v2 = 73% global / 91% face crop / 4% background
+        let smogy_fs = build_per_model_ensemble_entry(
+            "smogy_int8",
+            "SMOGY Swin AI Detector",
+            ModelSpecialty::LegacyDiffusion,
+            0.00,
+            Some(0.02),
+            0.03,
+            0.00,
+            None,
+            None,
+            6,
+            120,
+        );
+        let deepfake_fs = build_per_model_ensemble_entry(
+            "deepfake_v2_int8",
+            "Deepfake v2 Face Specialist",
+            ModelSpecialty::FaceDeepfake,
+            0.73,
+            Some(0.91),
+            0.91,
+            0.04,
+            None,
+            None,
+            6,
+            140,
+        );
+        let face_region = DetectedFaceRegion {
+            x: 80,
+            y: 40,
+            width: 96,
+            height: 96,
+            detect_score: 0.97,
+            best_fake_prob: 0.91,
+            mean_fake_prob: 0.465,
+            top_model_name: "Deepfake v2 Face Specialist".to_string(),
+        };
+        let rep_fs = summarize_neural_ensemble(
+            vec![smogy_fs, deepfake_fs],
+            vec![face_region],
+            vec![
+                NeuralTileScore {
+                    x: 0,
+                    y: 0,
+                    width: 128,
+                    height: 128,
+                    is_face_region: false,
+                    fake_prob: 0.04,
+                    top_model_name: "Deepfake v2 Face Specialist".to_string(),
+                },
+                NeuralTileScore {
+                    x: 64,
+                    y: 32,
+                    width: 128,
+                    height: 128,
+                    is_face_region: true,
+                    fake_prob: 0.91,
+                    top_model_name: "Deepfake v2 Face Specialist".to_string(),
+                },
+            ],
+            true,
+        );
+        assert_eq!(
+            rep_fs.recommendation,
+            EnsembleRecommendationKind::LocalFaceSwapOrInpaint
+        );
+        assert!(
+            rep_fs.effective_ai_probability >= 0.80,
+            "local face-swap must not be diluted to ~36%: {}",
+            rep_fs.effective_ai_probability
+        );
+        assert!(rep_fs.local_vs_bg_delta >= 0.70);
+        assert!(rep_fs.reason_zh.contains("SMOGY"));
+        assert!(rep_fs.disagreement_note_zh.is_some());
+        assert_no_exclamation_in_ensemble(&rep_fs);
+
+        // Scenario 1B: 3-class model Deepfake >= 55% on face crop with real background
+        let three_class_fs = build_per_model_ensemble_entry(
+            "ai_deepfake_real_3class",
+            "AI / Deepfake / Real 3-Class",
+            ModelSpecialty::ThreeClassSynthetic,
+            0.36,
+            Some(0.83),
+            0.83,
+            0.06,
+            Some(ThreeClassProbs {
+                artificial: 0.08,
+                deepfake: 0.28,
+                real: 0.64,
+            }),
+            Some(ThreeClassProbs {
+                artificial: 0.05,
+                deepfake: 0.78,
+                real: 0.17,
+            }),
+            5,
+            150,
+        );
+        let rep_3c = summarize_neural_ensemble(
+            vec![three_class_fs],
+            vec![DetectedFaceRegion {
+                x: 60,
+                y: 30,
+                width: 80,
+                height: 80,
+                detect_score: 0.95,
+                best_fake_prob: 0.83,
+                mean_fake_prob: 0.83,
+                top_model_name: "AI / Deepfake / Real 3-Class".to_string(),
+            }],
+            vec![],
+            true,
+        );
+        assert_eq!(
+            rep_3c.recommendation,
+            EnsembleRecommendationKind::LocalFaceSwapOrInpaint
+        );
+        assert!(rep_3c.reason_zh.contains("Deepfake"));
+        assert_no_exclamation_in_ensemble(&rep_3c);
+
+        // Scenario 1C: Non-face local AI inpainting hotspot (>= 0.75 vs <= 0.35 bg)
+        let frontier_inpaint = build_per_model_ensemble_entry(
+            "frontier_2026_fp16",
+            "Frontier 2026 FLUX.2",
+            ModelSpecialty::FrontierModernAi,
+            0.35,
+            None,
+            0.88,
+            0.06,
+            None,
+            None,
+            6,
+            210,
+        );
+        let rep_inpaint = summarize_neural_ensemble(
+            vec![frontier_inpaint],
+            vec![],
+            vec![
+                NeuralTileScore {
+                    x: 0,
+                    y: 0,
+                    width: 128,
+                    height: 128,
+                    is_face_region: false,
+                    fake_prob: 0.06,
+                    top_model_name: "Frontier 2026 FLUX.2".to_string(),
+                },
+                NeuralTileScore {
+                    x: 128,
+                    y: 128,
+                    width: 128,
+                    height: 128,
+                    is_face_region: false,
+                    fake_prob: 0.88,
+                    top_model_name: "Frontier 2026 FLUX.2".to_string(),
+                },
+            ],
+            true,
+        );
+        assert_eq!(
+            rep_inpaint.recommendation,
+            EnsembleRecommendationKind::LocalFaceSwapOrInpaint
+        );
+        assert!(rep_inpaint.effective_ai_probability >= 0.80);
+        assert_no_exclamation_in_ensemble(&rep_inpaint);
+
+        // Scenario 2: Full-image FLUX.2 where Frontier2026 = 99% and SMOGY = 1%
+        let frontier_full = build_per_model_ensemble_entry(
+            "frontier_2026_fp16",
+            "Frontier 2026 FLUX.2",
+            ModelSpecialty::FrontierModernAi,
+            0.99,
+            None,
+            0.98,
+            0.92,
+            None,
+            None,
+            5,
+            260,
+        );
+        let smogy_full = build_per_model_ensemble_entry(
+            "smogy_int8",
+            "SMOGY Swin AI Detector",
+            ModelSpecialty::LegacyDiffusion,
+            0.01,
+            None,
+            0.02,
+            0.01,
+            None,
+            None,
+            5,
+            110,
+        );
+        let rep_full = summarize_neural_ensemble(vec![frontier_full, smogy_full], vec![], vec![], true);
+        assert_eq!(
+            rep_full.recommendation,
+            EnsembleRecommendationKind::FullImageAiGenerated
+        );
+        assert!(rep_full.effective_ai_probability >= 0.85);
+        assert!(rep_full.disagreement_note_zh.is_some());
+        assert_no_exclamation_in_ensemble(&rep_full);
+
+        // Scenario 3: SMOGY = 0% + Deepfake v2 = 73% with NO face detected -> ModelDisagreementReview
+        let smogy_dis = build_per_model_ensemble_entry(
+            "smogy_int8",
+            "SMOGY Swin AI Detector",
+            ModelSpecialty::LegacyDiffusion,
+            0.00,
+            None,
+            0.02,
+            0.00,
+            None,
+            None,
+            5,
+            105,
+        );
+        let deepfake_dis = build_per_model_ensemble_entry(
+            "deepfake_v2_int8",
+            "Deepfake v2 Face Specialist",
+            ModelSpecialty::FaceDeepfake,
+            0.73,
+            None,
+            0.73,
+            0.55,
+            None,
+            None,
+            5,
+            130,
+        );
+        let rep_dis = summarize_neural_ensemble(vec![smogy_dis, deepfake_dis], vec![], vec![], false);
+        assert_eq!(
+            rep_dis.recommendation,
+            EnsembleRecommendationKind::ModelDisagreementReview
+        );
+        assert!(
+            rep_dis.effective_ai_probability >= 0.55,
+            "must NOT average 0% and 73% down to 36% real: {}",
+            rep_dis.effective_ai_probability
+        );
+        assert!(rep_dis.max_model_spread >= 0.70);
+        assert!(rep_dis.disagreement_note_zh.is_some());
+        assert_no_exclamation_in_ensemble(&rep_dis);
+
+        // Scenario 4: SuspiciousSynthetic (borderline moderate consensus ~56%)
+        let mod_a = build_per_model_ensemble_entry(
+            "commfor",
+            "Community Forensics ViT",
+            ModelSpecialty::CrossGeneratorForensics,
+            0.56,
+            None,
+            0.58,
+            0.50,
+            None,
+            None,
+            4,
+            180,
+        );
+        let mod_b = build_per_model_ensemble_entry(
+            "distilled",
+            "Distilled Lightweight",
+            ModelSpecialty::GeneralLightweight,
+            0.54,
+            None,
+            0.55,
+            0.48,
+            None,
+            None,
+            4,
+            80,
+        );
+        let rep_sus = summarize_neural_ensemble(vec![mod_a, mod_b], vec![], vec![], true);
+        assert_eq!(
+            rep_sus.recommendation,
+            EnsembleRecommendationKind::SuspiciousSynthetic
+        );
+        assert!((0.45..0.70).contains(&rep_sus.effective_ai_probability));
+        assert_no_exclamation_in_ensemble(&rep_sus);
+
+        // Scenario 5: ConsistentAuthentic (all models < 10%)
+        let auth_a = build_per_model_ensemble_entry(
+            "frontier_2026_fp16",
+            "Frontier 2026 FLUX.2",
+            ModelSpecialty::FrontierModernAi,
+            0.03,
+            Some(0.05),
+            0.06,
+            0.03,
+            None,
+            None,
+            5,
+            200,
+        );
+        let auth_b = build_per_model_ensemble_entry(
+            "deepfake_v2_int8",
+            "Deepfake v2 Face Specialist",
+            ModelSpecialty::FaceDeepfake,
+            0.06,
+            Some(0.08),
+            0.08,
+            0.04,
+            None,
+            None,
+            5,
+            130,
+        );
+        let auth_c = build_per_model_ensemble_entry(
+            "smogy_int8",
+            "SMOGY Swin AI Detector",
+            ModelSpecialty::LegacyDiffusion,
+            0.01,
+            Some(0.02),
+            0.02,
+            0.01,
+            None,
+            None,
+            5,
+            100,
+        );
+        let rep_auth = summarize_neural_ensemble(vec![auth_a, auth_b, auth_c], vec![], vec![], true);
+        assert_eq!(
+            rep_auth.recommendation,
+            EnsembleRecommendationKind::ConsistentAuthentic
+        );
+        assert!(rep_auth.effective_ai_probability < 0.10);
+        assert!(rep_auth.recommended_confidence >= 85.0);
+        assert!(rep_auth.disagreement_note_zh.is_none());
+        assert_no_exclamation_in_ensemble(&rep_auth);
+    }
+
+    #[test]
+    fn neural_ensemble_flat_legacy_outlier_cannot_manufacture_phantom_local_delta() {
+        // Reproduces the exact 6-model live profile on real human portrait `portrait_face.jpg`:
+        // - Frontier2026: global 1%, face 0%, local 0%, bg 0% (delta 0%)
+        // - CVPR25:       global 0%, face 0%, local 0%, bg 0% (delta 0%)
+        // - DeepfakeV2:   global 57%, face 67%, local 67%, bg 60% (delta +7%)
+        // - 3-Class:      global 69%, face 60%, local 75%, bg 68% (delta +7%)
+        // - Distilled:    global 47%, face 49%, local 53%, bg 42% (delta +11%)
+        // - SMOGY (LegacyDiffusion): flat 100% everywhere (delta 0%)
+        let frontier = build_per_model_ensemble_entry(
+            "frontier_2026_fp16",
+            "Frontier 2026 FLUX.2 (FP16)",
+            ModelSpecialty::FrontierModernAi,
+            0.01,
+            Some(0.00),
+            0.00,
+            0.00,
+            None,
+            None,
+            7,
+            1580,
+        );
+        let cvpr25 = build_per_model_ensemble_entry(
+            "community_forensics_vit",
+            "CommunityForensics CVPR25 (FP32)",
+            ModelSpecialty::CrossGeneratorForensics,
+            0.00,
+            Some(0.00),
+            0.00,
+            0.00,
+            None,
+            None,
+            7,
+            1160,
+        );
+        let deepfake = build_per_model_ensemble_entry(
+            "deepfake_v2_int8",
+            "Deepfake Detector v2 (INT8)",
+            ModelSpecialty::FaceDeepfake,
+            0.57,
+            Some(0.67),
+            0.67,
+            0.60,
+            None,
+            None,
+            7,
+            665,
+        );
+        let three_class = build_per_model_ensemble_entry(
+            "ai_deepfake_real_3class",
+            "AI / Deepfake / Real 3-Class (INT8)",
+            ModelSpecialty::ThreeClassSynthetic,
+            0.69,
+            Some(0.60),
+            0.75,
+            0.68,
+            Some(ThreeClassProbs {
+                artificial: 0.37,
+                deepfake: 0.32,
+                real: 0.31,
+            }),
+            Some(ThreeClassProbs {
+                artificial: 0.27,
+                deepfake: 0.32,
+                real: 0.40,
+            }),
+            7,
+            680,
+        );
+        let distilled = build_per_model_ensemble_entry(
+            "distilled_int8",
+            "AI Image Detect Distilled (INT8)",
+            ModelSpecialty::GeneralLightweight,
+            0.47,
+            Some(0.49),
+            0.53,
+            0.42,
+            None,
+            None,
+            7,
+            228,
+        );
+        let smogy = build_per_model_ensemble_entry(
+            "smogy_int8",
+            "SMOGY AI Detector (INT8)",
+            ModelSpecialty::LegacyDiffusion,
+            1.00,
+            Some(1.00),
+            1.00,
+            1.00,
+            None,
+            None,
+            7,
+            3050,
+        );
+
+        let report = summarize_neural_ensemble(
+            vec![frontier, cvpr25, deepfake, three_class, distilled, smogy],
+            vec![DetectedFaceRegion {
+                x: 227,
+                y: 93,
+                width: 30,
+                height: 39,
+                detect_score: 0.91,
+                best_fake_prob: 0.67,
+                mean_fake_prob: 0.42,
+                top_model_name: "Deepfake Detector v2 (INT8)".to_string(),
+            }],
+            vec![NeuralTileScore {
+                x: 0,
+                y: 0,
+                width: 274,
+                height: 171,
+                is_face_region: true,
+                fake_prob: 0.51,
+                top_model_name: "AI / Deepfake / Real 3-Class (INT8)".to_string(),
+            }],
+            true,
+        );
+
+        assert!(
+            report.local_vs_bg_delta <= 0.12,
+            "flat-100% LegacyDiffusion outlier must NOT manufacture a phantom +62% local delta, got {}",
+            report.local_vs_bg_delta
+        );
+        assert!(
+            report.local_peak_prob <= 0.76,
+            "local_peak_prob must reflect non-legacy entries (<= 0.76), not flat-100% SMOGY, got {}",
+            report.local_peak_prob
+        );
+        assert!(
+            (report.local_peak_prob - 0.75).abs() < 1e-4,
+            "expected local_peak_prob == 0.75 from 3-Class, got {}",
+            report.local_peak_prob
+        );
+        assert_ne!(
+            report.recommendation,
+            EnsembleRecommendationKind::LocalFaceSwapOrInpaint,
+            "real human portrait with <= 11% same-model delta must NOT trigger LocalFaceSwapOrInpaint"
+        );
+        assert_eq!(
+            report.recommendation,
+            EnsembleRecommendationKind::ModelDisagreementReview
+        );
+        assert_no_exclamation_in_ensemble(&report);
+
+        // Fallback check: when ONLY LegacyDiffusion models ran, local_peak_prob & delta still work
+        let legacy_only = summarize_neural_ensemble(
+            vec![build_per_model_ensemble_entry(
+                "smogy_int8",
+                "SMOGY AI Detector (INT8)",
+                ModelSpecialty::LegacyDiffusion,
+                0.20,
+                Some(0.85),
+                0.85,
+                0.10,
+                None,
+                None,
+                5,
+                150,
+            )],
+            vec![],
+            vec![],
+            true,
+        );
+        assert!((legacy_only.local_peak_prob - 0.85).abs() < 1e-4);
+        assert!((legacy_only.local_vs_bg_delta - 0.75).abs() < 1e-4);
     }
 }
