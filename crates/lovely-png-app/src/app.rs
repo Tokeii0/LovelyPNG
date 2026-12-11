@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,9 +12,11 @@ use gpui::{
 };
 use lovely_png_core::metadata::scan_privacy_report;
 use lovely_png_core::{
-    AiVerdict, EditSafetyMode, ImageSourceFormat, PNG_SIGNATURE, PreviewOptions, RgbaImageBuffer,
-    ValidationSeverity, auto_repair_png, decode_document, diagnose_png_repair, generate_sample_png,
-    list_sample_presets, repair_raw_file_bytes, validate_document,
+    AiVerdict, AuthenticityVerdict, EditSafetyMode, FileContextHint, ImageSourceFormat,
+    PNG_SIGNATURE, PreviewOptions, RgbaImageBuffer, ValidationSeverity, auto_repair_png,
+    decode_document, diagnose_png_repair, export_authenticity_report_html,
+    export_authenticity_report_json, generate_sample_png, list_sample_presets, render_ela_overlay,
+    repair_raw_file_bytes, validate_document,
 };
 
 use crate::components::{
@@ -22,9 +24,11 @@ use crate::components::{
     rgba_to_render_image,
 };
 use crate::i18n::{Lang, format_bytes, tr};
+use crate::onnx_ai::{self, AiModelPreset, DownloadStage};
 use crate::state::{
-    AppStore, CanvasOverlayMode, CompareMode, ExpertInspectorTab, ToolRailTab, UpdateState,
-    WorkspaceMode, detect_image_format,
+    AiModelDownloadState, AppStore, CanvasOverlayMode, CompareMode, ExpertInspectorTab,
+    PendingAppAction, ToolRailTab, UpdateState, WorkspaceMode, detect_image_format,
+    file_context_from_path,
 };
 use crate::theme::{
     RADIUS_CARD, RADIUS_PILL, ThemeColors, ThemeMode, mono_font, ui_font, ui_font_medium,
@@ -37,7 +41,9 @@ use crate::views::expert_mode::ExpertInspectorView;
 use crate::views::settings_modal::render_settings_modal;
 use crate::views::topbar::render_topbar;
 use crate::views::welcome::render_welcome_view;
-use crate::views::{ChunkEditorModalView, ScanlineModalView, SimilarityModalView};
+use crate::views::{
+    AuthenticityModalView, ChunkEditorModalView, ScanlineModalView, SimilarityModalView,
+};
 
 /// Localized native window title matching the active UI language.
 pub fn localized_window_title(lang: Lang) -> &'static str {
@@ -155,6 +161,7 @@ pub struct LovelyPngApp {
     pub chunk_editor_modal: Entity<ChunkEditorModalView>,
     pub scanline_modal: Entity<ScanlineModalView>,
     pub similarity_modal: Entity<SimilarityModalView>,
+    pub authenticity_modal: Entity<AuthenticityModalView>,
     pub focus_handle: FocusHandle,
     pub(crate) logo_img: Arc<RenderImage>,
     pub sample_thumbs: Vec<(String, Arc<RenderImage>)>,
@@ -168,6 +175,7 @@ pub struct LovelyPngApp {
     _update_check_task: Option<Task<()>>,
     _update_download_task: Option<Task<()>>,
     _auto_update_task: Option<Task<()>>,
+    _onnx_download_task: Option<Task<()>>,
     last_toast_id: Option<u64>,
     last_workspace_mode: WorkspaceMode,
     last_active_tab_id: Option<u64>,
@@ -177,6 +185,7 @@ pub struct LovelyPngApp {
     last_chunk_editor_open: bool,
     last_scanline_modal_open: bool,
     last_similarity_modal_open: bool,
+    last_authenticity_modal_open: bool,
 }
 
 impl LovelyPngApp {
@@ -359,6 +368,7 @@ impl LovelyPngApp {
         let chunk_editor_modal = cx.new(|cx| ChunkEditorModalView::new(store.clone(), window, cx));
         let scanline_modal = cx.new(|cx| ScanlineModalView::new(store.clone(), window, cx));
         let similarity_modal = cx.new(|cx| SimilarityModalView::new(store.clone(), window, cx));
+        let authenticity_modal = cx.new(|cx| AuthenticityModalView::new(store.clone(), window, cx));
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
@@ -368,6 +378,7 @@ impl LovelyPngApp {
 
         cx.observe(&store, |this, store, cx| {
             this.sync_toast_timer(&store, cx);
+            this.drain_pending_app_actions(cx);
             cx.notify();
         })
         .detach();
@@ -383,6 +394,7 @@ impl LovelyPngApp {
             initial_chunk_editor_open,
             initial_scanline_modal_open,
             initial_similarity_modal_open,
+            initial_authenticity_modal_open,
         ) = {
             let s = store.read(cx);
             (
@@ -396,6 +408,7 @@ impl LovelyPngApp {
                 s.prefs.chunk_editor_modal.is_some(),
                 s.prefs.scanline_modal_open,
                 s.prefs.similarity_modal_open,
+                s.show_authenticity_modal,
             )
         };
 
@@ -409,6 +422,7 @@ impl LovelyPngApp {
             chunk_editor_modal,
             scanline_modal,
             similarity_modal,
+            authenticity_modal,
             focus_handle,
             logo_img,
             sample_thumbs,
@@ -422,6 +436,7 @@ impl LovelyPngApp {
             _update_check_task: None,
             _update_download_task: None,
             _auto_update_task: None,
+            _onnx_download_task: None,
             last_toast_id: None,
             last_workspace_mode: initial_mode,
             last_active_tab_id: initial_tab_id,
@@ -431,6 +446,7 @@ impl LovelyPngApp {
             last_chunk_editor_open: initial_chunk_editor_open,
             last_scanline_modal_open: initial_scanline_modal_open,
             last_similarity_modal_open: initial_similarity_modal_open,
+            last_authenticity_modal_open: initial_authenticity_modal_open,
         };
 
         app.sync_toast_timer(&store, cx);
@@ -639,6 +655,7 @@ impl LovelyPngApp {
                 s.close_chunk_editor_modal();
                 s.close_scanline_modal();
                 s.close_similarity_modal();
+                s.close_authenticity_modal();
             }
             cx.notify();
         });
@@ -1369,6 +1386,598 @@ impl LovelyPngApp {
         .detach();
     }
 
+    /// Drains deferred shell actions queued on `AppStore::pending_app_actions` by child views.
+    fn drain_pending_app_actions(&mut self, cx: &mut Context<Self>) {
+        if self.store.read(cx).pending_app_actions.is_empty() {
+            return;
+        }
+        let actions = self.store.update(cx, |s, _| s.take_pending_app_actions());
+        for action in actions {
+            match action {
+                PendingAppAction::ExportAuthenticityHtml => {
+                    self.export_authenticity_html_report(cx);
+                }
+                PendingAppAction::ExportAuthenticityJson => {
+                    self.export_authenticity_json_report(cx);
+                }
+                PendingAppAction::RunAuthenticityOnnxInference => {
+                    self.trigger_authenticity_onnx_inference(cx);
+                }
+                PendingAppAction::DownloadAuthenticityOnnxModel => {
+                    self.start_authenticity_onnx_download(cx);
+                }
+                PendingAppAction::PickCustomOnnxModel => {
+                    self.pick_custom_onnx_model_dialog(cx);
+                }
+            }
+        }
+    }
+
+    /// Exports a self-contained HTML5 forensic report for the active tab via a native STA file
+    /// save dialog (`rfd::FileDialog` inside `std::thread::spawn`).
+    pub fn export_authenticity_html_report(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.store.update(cx, |s, _| {
+            let lang = s.prefs.lang;
+            let _ = s.ensure_authenticity_report()?;
+            let tab = s.active_tab()?;
+            let cache = tab.authenticity_cache.as_ref()?;
+            let main_preview = tab.mod_decode.as_ref().map(|d| d.image.clone()).or_else(|| {
+                tab.is_png()
+                    .then(|| {
+                        decode_document(&tab.doc, &tab.preview_options)
+                            .ok()
+                            .map(|d| d.image)
+                    })
+                    .flatten()
+            });
+            let ela_overlay = cache.cached_ela_rgba.clone().or_else(|| {
+                main_preview
+                    .as_ref()
+                    .map(|img| render_ela_overlay(img, tab.ela_quality, tab.ela_scale))
+            });
+            Some((
+                lang,
+                tab.title.clone(),
+                tab.file_path.clone(),
+                cache.report.clone(),
+                main_preview,
+                ela_overlay,
+            ))
+        });
+
+        let Some((lang, title, file_path, report, main_preview, ela_overlay)) = snapshot else {
+            return;
+        };
+
+        let dialog_title = tr(
+            lang,
+            "导出真伪与溯源 HTML 取证报告",
+            "Export Authenticity HTML Forensic Report",
+        )
+        .to_string();
+        let suggested_name = sanitize_report_export_filename(&title, "html");
+        let initial_dir = file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+
+        cx.spawn(async move |this, cx| {
+            let target_path = cx
+                .background_executor()
+                .spawn(async move {
+                    std::thread::spawn(move || {
+                        let mut dialog = rfd::FileDialog::new()
+                            .set_title(&dialog_title)
+                            .add_filter("HTML Forensic Report", &["html", "htm"])
+                            .set_file_name(&suggested_name);
+                        if let Some(dir) = initial_dir {
+                            if dir.exists() {
+                                dialog = dialog.set_directory(dir);
+                            }
+                        }
+                        dialog
+                            .save_file()
+                            .map(|p| ensure_file_extension(p, "html", &["html", "htm"]))
+                    })
+                    .join()
+                    .ok()
+                    .flatten()
+                })
+                .await;
+
+            let Some(dest_path) = target_path else {
+                return;
+            };
+
+            let write_path = dest_path.clone();
+            let write_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let html = export_authenticity_report_html(
+                        &report,
+                        main_preview.as_ref(),
+                        ela_overlay.as_ref(),
+                    );
+                    let byte_len = html.len();
+                    std::fs::write(&write_path, html.as_bytes()).map(|()| byte_len)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.store.update(cx, |s, cx| {
+                    let lang = s.prefs.lang;
+                    match write_res {
+                        Ok(byte_len) => {
+                            let display_path = dest_path.display().to_string();
+                            let size_str = format_bytes(byte_len);
+                            let msg = match lang {
+                                Lang::Zh => {
+                                    format!("已导出 HTML 取证报告至 {display_path}（{size_str}）")
+                                }
+                                Lang::En => {
+                                    format!(
+                                        "Exported HTML forensic report to {display_path} ({size_str})"
+                                    )
+                                }
+                            };
+                            s.prefs.show_toast(ToastLevel::Success, msg);
+                        }
+                        Err(err) => {
+                            let msg = match lang {
+                                Lang::Zh => format!("导出 HTML 取证报告失败：{err}"),
+                                Lang::En => format!("Failed to export HTML forensic report: {err}"),
+                            };
+                            s.prefs.show_toast(ToastLevel::Error, msg);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Exports a structured JSON forensic report for the active tab via a native STA file save
+    /// dialog (`rfd::FileDialog` inside `std::thread::spawn`).
+    pub fn export_authenticity_json_report(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.store.update(cx, |s, _| {
+            let lang = s.prefs.lang;
+            let _ = s.ensure_authenticity_report()?;
+            let tab = s.active_tab()?;
+            let cache = tab.authenticity_cache.as_ref()?;
+            Some((
+                lang,
+                tab.title.clone(),
+                tab.file_path.clone(),
+                cache.report.clone(),
+            ))
+        });
+
+        let Some((lang, title, file_path, report)) = snapshot else {
+            return;
+        };
+
+        let json_payload = match export_authenticity_report_json(&report) {
+            Ok(json) => json,
+            Err(err) => {
+                self.store.update(cx, |s, cx| {
+                    let msg = match s.prefs.lang {
+                        Lang::Zh => format!("序列化 JSON 取证报告失败：{err}"),
+                        Lang::En => format!("Failed to serialize JSON forensic report: {err}"),
+                    };
+                    s.prefs.show_toast(ToastLevel::Error, msg);
+                    cx.notify();
+                });
+                return;
+            }
+        };
+
+        let dialog_title = tr(
+            lang,
+            "导出真伪与溯源 JSON 取证报告",
+            "Export Authenticity JSON Forensic Report",
+        )
+        .to_string();
+        let suggested_name = sanitize_report_export_filename(&title, "json");
+        let initial_dir = file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+
+        cx.spawn(async move |this, cx| {
+            let target_path = cx
+                .background_executor()
+                .spawn(async move {
+                    std::thread::spawn(move || {
+                        let mut dialog = rfd::FileDialog::new()
+                            .set_title(&dialog_title)
+                            .add_filter("JSON Forensic Report", &["json"])
+                            .set_file_name(&suggested_name);
+                        if let Some(dir) = initial_dir {
+                            if dir.exists() {
+                                dialog = dialog.set_directory(dir);
+                            }
+                        }
+                        dialog
+                            .save_file()
+                            .map(|p| ensure_file_extension(p, "json", &["json"]))
+                    })
+                    .join()
+                    .ok()
+                    .flatten()
+                })
+                .await;
+
+            let Some(dest_path) = target_path else {
+                return;
+            };
+
+            let byte_len = json_payload.len();
+            let write_path = dest_path.clone();
+            let write_res = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(&write_path, json_payload.as_bytes()) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.store.update(cx, |s, cx| {
+                    let lang = s.prefs.lang;
+                    match write_res {
+                        Ok(()) => {
+                            let display_path = dest_path.display().to_string();
+                            let size_str = format_bytes(byte_len);
+                            let msg = match lang {
+                                Lang::Zh => {
+                                    format!("已导出 JSON 取证报告至 {display_path}（{size_str}）")
+                                }
+                                Lang::En => {
+                                    format!(
+                                        "Exported JSON forensic report to {display_path} ({size_str})"
+                                    )
+                                }
+                            };
+                            s.prefs.show_toast(ToastLevel::Success, msg);
+                        }
+                        Err(err) => {
+                            let msg = match lang {
+                                Lang::Zh => format!("导出 JSON 取证报告失败：{err}"),
+                                Lang::En => format!("Failed to export JSON forensic report: {err}"),
+                            };
+                            s.prefs.show_toast(ToastLevel::Error, msg);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Runs offline ONNX neural inference in the background for the active tab and fuses the
+    /// result into both `authenticity_cache` and `ai_detect_cache` via
+    /// `AppStore::apply_authenticity_neural_result`.
+    pub fn trigger_authenticity_onnx_inference(&mut self, cx: &mut Context<Self>) {
+        let job = self.store.update(cx, |s, _| {
+            if matches!(
+                s.prefs.ai_model_download_state,
+                AiModelDownloadState::Downloading { .. }
+            ) {
+                return None;
+            }
+            let preset = s.prefs.ai_model_preset;
+            let custom_path = s.prefs.ai_custom_model_path.clone();
+            let custom_logit_idx = s.prefs.ai_custom_logit_index;
+            let tta_enabled = s.prefs.ai_tta_enabled;
+            let desired_key = s.prefs.ai_neural_config_key();
+
+            if !onnx_ai::is_runtime_installed()
+                || !onnx_ai::is_model_installed(preset, custom_path.as_deref())
+            {
+                return None;
+            }
+
+            let _ = s.ensure_authenticity_report()?;
+            let tab = s.active_tab_mut()?;
+            let tab_id = tab.id;
+            let (revision, should_skip) = tab
+                .authenticity_cache
+                .as_ref()
+                .map(|c| (c.revision, c.neural_running || c.neural_config_key == desired_key))?;
+            if should_skip {
+                return None;
+            }
+            let decoded = tab.mod_decode.as_ref().map(|d| d.image.clone()).or_else(|| {
+                tab.is_png()
+                    .then(|| {
+                        decode_document(&tab.doc, &tab.preview_options)
+                            .ok()
+                            .map(|d| d.image)
+                    })
+                    .flatten()
+            })?;
+
+            if let Some(cache) = tab.authenticity_cache.as_mut() {
+                cache.neural_running = true;
+                cache.neural_error = None;
+            }
+            if let Some(ai_cache) = tab.ai_detect_cache.as_mut() {
+                ai_cache.neural_running = true;
+                ai_cache.neural_error = None;
+            }
+
+            Some((
+                tab_id,
+                revision,
+                desired_key,
+                decoded,
+                preset,
+                custom_path,
+                custom_logit_idx,
+                tta_enabled,
+            ))
+        });
+
+        let Some((
+            tab_id,
+            revision,
+            desired_key,
+            img_clone,
+            preset,
+            custom_path,
+            custom_logit_idx,
+            tta_enabled,
+        )) = job
+        else {
+            return;
+        };
+
+        cx.notify();
+
+        let store = self.store.clone();
+        cx.spawn(async move |_this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    onnx_ai::run_onnx_ai_inference(
+                        &img_clone,
+                        preset,
+                        custom_path.as_deref(),
+                        custom_logit_idx,
+                        tta_enabled,
+                    )
+                })
+                .await;
+
+            let _ = store.update(cx, |s, cx| {
+                let current_key = s.prefs.ai_neural_config_key();
+                if current_key == desired_key {
+                    match outcome {
+                        Ok(neural_out) => {
+                            s.apply_authenticity_neural_result(
+                                tab_id,
+                                revision,
+                                desired_key,
+                                neural_out.into(),
+                            );
+                        }
+                        Err(err) => {
+                            s.apply_authenticity_neural_error(tab_id, revision, desired_key, err);
+                        }
+                    }
+                } else if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if let Some(cache) = tab.authenticity_cache.as_mut() {
+                        if cache.revision == revision {
+                            cache.neural_running = false;
+                        }
+                    }
+                    if let Some(ai_cache) = tab.ai_detect_cache.as_mut() {
+                        ai_cache.neural_running = false;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Streams the ONNX Runtime DLL and selected neural model preset in the background with live
+    /// progress polling, then automatically triggers `trigger_authenticity_onnx_inference`.
+    pub fn start_authenticity_onnx_download(&mut self, cx: &mut Context<Self>) {
+        let (preset, use_cn_mirror, custom_path) = {
+            let store = self.store.read(cx);
+            if matches!(
+                store.prefs.ai_model_download_state,
+                AiModelDownloadState::Downloading { .. }
+            ) {
+                return;
+            }
+            (
+                store.prefs.ai_model_preset,
+                store.prefs.ai_use_cn_mirror,
+                store.prefs.ai_custom_model_path.clone(),
+            )
+        };
+
+        self.store.update(cx, |s, cx| {
+            s.prefs.ai_model_download_state = AiModelDownloadState::Downloading {
+                preset,
+                stage: DownloadStage::RuntimeProbe,
+                downloaded_bytes: 0,
+                total_bytes: None,
+            };
+            cx.notify();
+        });
+
+        let stage_atomic = Arc::new(AtomicU8::new(0));
+        let downloaded_atomic = Arc::new(AtomicU64::new(0));
+        let total_atomic = Arc::new(AtomicU64::new(0));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let result_slot: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+
+        let st_bg = stage_atomic.clone();
+        let dl_bg = downloaded_atomic.clone();
+        let tot_bg = total_atomic.clone();
+        let done_bg = done_flag.clone();
+        let res_bg = result_slot.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let outcome = onnx_ai::download_runtime_and_model(
+                    preset,
+                    use_cn_mirror,
+                    custom_path.as_deref(),
+                    |stage, downloaded, total| {
+                        let code = match stage {
+                            DownloadStage::RuntimeProbe => 0,
+                            DownloadStage::RuntimeDownload => 1,
+                            DownloadStage::RuntimeExtract => 2,
+                            DownloadStage::ModelDownload => 3,
+                            DownloadStage::Completed => 4,
+                        };
+                        st_bg.store(code, Ordering::Relaxed);
+                        dl_bg.store(downloaded, Ordering::Relaxed);
+                        tot_bg.store(total.unwrap_or(0), Ordering::Relaxed);
+                    },
+                );
+                if let Ok(mut guard) = res_bg.lock() {
+                    *guard = Some(outcome);
+                }
+                done_bg.store(true, Ordering::Release);
+            })
+            .detach();
+
+        self._onnx_download_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+
+                let stage = match stage_atomic.load(Ordering::Relaxed) {
+                    0 => DownloadStage::RuntimeProbe,
+                    1 => DownloadStage::RuntimeDownload,
+                    2 => DownloadStage::RuntimeExtract,
+                    3 => DownloadStage::ModelDownload,
+                    _ => DownloadStage::Completed,
+                };
+                let dl = downloaded_atomic.load(Ordering::Relaxed);
+                let tot_raw = total_atomic.load(Ordering::Relaxed);
+                let tot = (tot_raw > 0).then_some(tot_raw);
+                let finished = done_flag.load(Ordering::Acquire);
+
+                if finished {
+                    let outcome = result_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take())
+                        .unwrap_or_else(|| {
+                            Err("Model download ended without a result.".to_string())
+                        });
+                    let _ = this.update(cx, |this, cx| {
+                        let ok = this.store.update(cx, |s, cx| {
+                            let lang = s.prefs.lang;
+                            match outcome {
+                                Ok(()) => {
+                                    s.prefs.ai_model_download_state = AiModelDownloadState::Idle;
+                                    let meta = onnx_ai::preset_meta(preset);
+                                    let msg = match lang {
+                                        Lang::Zh => {
+                                            format!("ONNX 模型已就绪：{}，正在离线推理", meta.name)
+                                        }
+                                        Lang::En => {
+                                            format!("ONNX model ready: {}, running inference", meta.name)
+                                        }
+                                    };
+                                    s.prefs.show_toast(ToastLevel::Success, msg);
+                                    cx.notify();
+                                    true
+                                }
+                                Err(err) => {
+                                    s.prefs.ai_model_download_state =
+                                        AiModelDownloadState::Error(err.clone());
+                                    let msg = match lang {
+                                        Lang::Zh => format!("下载 ONNX 模型失败：{err}"),
+                                        Lang::En => format!("ONNX model download failed: {err}"),
+                                    };
+                                    s.prefs.show_toast(ToastLevel::Error, msg);
+                                    cx.notify();
+                                    false
+                                }
+                            }
+                        });
+                        if ok {
+                            this.trigger_authenticity_onnx_inference(cx);
+                        }
+                    });
+                    break;
+                }
+
+                let keep_going = this.update(cx, |this, cx| {
+                    this.store.update(cx, |s, cx| {
+                        if let AiModelDownloadState::Downloading {
+                            stage: cur_stage,
+                            downloaded_bytes,
+                            total_bytes,
+                            ..
+                        } = &mut s.prefs.ai_model_download_state
+                        {
+                            if *cur_stage != stage
+                                || *downloaded_bytes != dl
+                                || *total_bytes != tot
+                            {
+                                *cur_stage = stage;
+                                *downloaded_bytes = dl;
+                                *total_bytes = tot;
+                                cx.notify();
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Opens a native STA file picker for a custom local `.onnx` model, updates preferences,
+    /// and triggers neural inference if runtime is installed.
+    pub fn pick_custom_onnx_model_dialog(&mut self, cx: &mut Context<Self>) {
+        let lang = self.store.read(cx).prefs.lang;
+        let dialog_title = tr(lang, "选择本地 ONNX 模型文件", "Select Local ONNX Model").to_string();
+
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    std::thread::spawn(move || {
+                        rfd::FileDialog::new()
+                            .set_title(&dialog_title)
+                            .add_filter("ONNX Model (*.onnx)", &["onnx"])
+                            .pick_file()
+                    })
+                    .join()
+                    .ok()
+                    .flatten()
+                })
+                .await;
+
+            if let Some(path) = picked {
+                let _ = this.update(cx, |this, cx| {
+                    this.store.update(cx, |s, cx| {
+                        s.prefs.ai_model_preset = AiModelPreset::Custom;
+                        s.prefs.ai_custom_model_path = Some(path);
+                        s.persist_prefs();
+                        cx.notify();
+                    });
+                    this.trigger_authenticity_onnx_inference(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     fn handle_key_down(
         &mut self,
         ev: &KeyDownEvent,
@@ -1487,6 +2096,7 @@ impl LovelyPngApp {
                             || s.prefs.chunk_editor_modal.is_some()
                             || s.prefs.scanline_modal_open
                             || s.prefs.similarity_modal_open
+                            || s.show_authenticity_modal
                             || s.show_welcome_overlay
                         {
                             return false;
@@ -1522,6 +2132,10 @@ impl LovelyPngApp {
                             true
                         } else if s.prefs.similarity_modal_open {
                             s.close_similarity_modal();
+                            cx.notify();
+                            true
+                        } else if s.show_authenticity_modal {
+                            s.close_authenticity_modal();
                             cx.notify();
                             true
                         } else {
@@ -1569,6 +2183,7 @@ impl LovelyPngApp {
         has_tabs: bool,
         active_health: TabHealthStatus,
         active_ai_confirmed: bool,
+        active_forensics_alert: bool,
         viewport_h: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1630,6 +2245,9 @@ impl LovelyPngApp {
                 let badge_dot = match tab {
                     ToolRailTab::Privacy if has_tabs && active_health.has_privacy => {
                         Some(theme.warning)
+                    }
+                    ToolRailTab::AiDetect if has_tabs && active_forensics_alert => {
+                        Some(theme.danger)
                     }
                     ToolRailTab::AiDetect if has_tabs && active_ai_confirmed => Some(theme.accent),
                     ToolRailTab::Repair if has_tabs && active_health.is_damaged => {
@@ -1940,8 +2558,8 @@ fn rail_tab_meta(tab: ToolRailTab) -> (IconName, &'static str, &'static str, &'s
         ToolRailTab::Forensics => (IconName::Scan, "深度分析", "Deep Analysis", "Ctrl+5"),
         ToolRailTab::AiDetect => (
             IconName::Cpu,
-            "AI 生成图片识别",
-            "AI Image Detection",
+            ToolRailTab::AiDetect.tooltip_zh(),
+            ToolRailTab::AiDetect.tooltip_en(),
             "Ctrl+6",
         ),
         ToolRailTab::Repair => (IconName::Wrench, "智能修复", "Smart Repair", "Ctrl+7"),
@@ -1976,15 +2594,27 @@ impl Render for LovelyPngApp {
             chunk_editor_open,
             scanline_modal_open,
             similarity_modal_open,
+            authenticity_modal_open,
             has_update_badge,
             has_tabs,
             active_tab_id,
             active_ai_confirmed,
+            active_forensics_alert,
             show_welcome,
             mode_seq,
             toast,
         ) = {
             let store = self.store.read(cx);
+            let active_tab = store.active_tab();
+            let auth_verdict = active_tab
+                .and_then(|t| t.authenticity_cache.as_ref())
+                .map(|c| c.report.verdict);
+            let ai_confirmed = auth_verdict == Some(AuthenticityVerdict::AiGeneratedConfirmed)
+                || active_tab
+                    .and_then(|t| t.ai_detect_cache.as_ref())
+                    .is_some_and(|c| c.report.verdict == AiVerdict::ConfirmedAi);
+            let forensics_alert =
+                auth_verdict == Some(AuthenticityVerdict::TamperedOrContradictory);
             (
                 store.prefs.theme_colors(),
                 store.prefs.lang,
@@ -1995,13 +2625,12 @@ impl Render for LovelyPngApp {
                 store.prefs.chunk_editor_modal.is_some(),
                 store.prefs.scanline_modal_open,
                 store.prefs.similarity_modal_open,
+                store.show_authenticity_modal,
                 store.prefs.update_state.has_actionable_update(),
                 !store.tabs.is_empty(),
-                store.active_tab().map(|t| t.id),
-                store
-                    .active_tab()
-                    .and_then(|t| t.ai_detect_cache.as_ref())
-                    .is_some_and(|c| c.report.verdict == AiVerdict::ConfirmedAi),
+                active_tab.map(|t| t.id),
+                ai_confirmed,
+                forensics_alert,
                 store.show_welcome_overlay,
                 store.mode_transition_seq,
                 store.prefs.toast.clone(),
@@ -2011,9 +2640,12 @@ impl Render for LovelyPngApp {
         // Prevent dangling focus on an unmounted `BentoTextInput` whenever the active panel,
         // drawer visibility, modal state, tab, or welcome gallery changes.
         let similarity_just_closed = self.last_similarity_modal_open && !similarity_modal_open;
+        let authenticity_just_closed =
+            self.last_authenticity_modal_open && !authenticity_modal_open;
         let modal_closed = (self.last_chunk_editor_open && !chunk_editor_open)
             || (self.last_scanline_modal_open && !scanline_modal_open)
-            || similarity_just_closed;
+            || similarity_just_closed
+            || authenticity_just_closed;
         if mode != self.last_workspace_mode
             || active_tab_id != self.last_active_tab_id
             || show_welcome != self.last_show_welcome
@@ -2031,6 +2663,7 @@ impl Render for LovelyPngApp {
         self.last_chunk_editor_open = chunk_editor_open;
         self.last_scanline_modal_open = scanline_modal_open;
         self.last_similarity_modal_open = similarity_modal_open;
+        self.last_authenticity_modal_open = authenticity_modal_open;
 
         let welcome_visible = show_welcome || !has_tabs;
         let active_health = active_tab_id
@@ -2058,6 +2691,7 @@ impl Render for LovelyPngApp {
             has_tabs,
             active_health,
             active_ai_confirmed,
+            active_forensics_alert,
             viewport_h,
             cx,
         );
@@ -2174,7 +2808,9 @@ impl Render for LovelyPngApp {
                     .child(right_stage),
             )
             // Subtle floating OS file-drop banner when dragging external files over the window
-            .when(self.is_dragging_external && !similarity_modal_open, |root| {
+            .when(
+                self.is_dragging_external && !similarity_modal_open && !authenticity_modal_open,
+                |root| {
                 root.child(
                     div()
                         .absolute()
@@ -2230,6 +2866,9 @@ impl Render for LovelyPngApp {
             .when(similarity_modal_open || similarity_just_closed, |root| {
                 root.child(self.similarity_modal.clone())
             })
+            .when(authenticity_modal_open || authenticity_just_closed, |root| {
+                root.child(self.authenticity_modal.clone())
+            })
             // Floating Toast Overlay (top-right below titlebar, collision-free with canvas bottom pill)
             .when_some(toast, |root, toast_msg| {
                 let toast_id = toast_msg.id;
@@ -2270,9 +2909,19 @@ fn open_bytes_with_raw_rescue(
                 || bytes.windows(4).take(1024).any(|w| w == b"\x89PNG");
             if maybe_damaged_png {
                 if let Ok((recovered_doc, actions)) = repair_raw_file_bytes(bytes) {
+                    let file_ctx = match path.as_deref() {
+                        Some(p) => file_context_from_path(p, Some(bytes.len() as u64)),
+                        None => FileContextHint {
+                            file_name: Some(title.clone()),
+                            file_size: Some(bytes.len() as u64),
+                            os_created_utc: None,
+                            os_modified_utc: None,
+                        },
+                    };
                     let idx = store.open_document(title, path, false, recovered_doc);
                     if let Some(tab) = store.tabs.get_mut(idx) {
                         tab.raw_source_bytes = Some(bytes.to_vec());
+                        tab.file_context = file_ctx;
                     }
                     return Ok(OpenBytesOutcome::RescuedByRawRepair(actions.len()));
                 }
@@ -2343,6 +2992,46 @@ fn ensure_png_extension(path: PathBuf) -> PathBuf {
     }
 }
 
+fn ensure_file_extension(path: PathBuf, default_ext: &str, allowed: &[&str]) -> PathBuf {
+    let matches_allowed = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| allowed.iter().any(|a| ext.eq_ignore_ascii_case(a)));
+    if matches_allowed {
+        path
+    } else if path.extension().is_none() {
+        path.with_extension(default_ext)
+    } else {
+        path
+    }
+}
+
+fn sanitize_report_export_filename(title: &str, ext: &str) -> String {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let known_exts = [
+        ".png", ".apng", ".jpeg", ".jpg", ".webp", ".bmp", ".gif", ".tiff", ".tif",
+    ];
+    let stem = known_exts
+        .iter()
+        .find_map(|e| lower.strip_suffix(e).map(|s| &trimmed[..s.len()]))
+        .unwrap_or(trimmed);
+    let cleaned: String = stem
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            other if other.is_whitespace() => '_',
+            other => other,
+        })
+        .collect();
+    let base = cleaned.trim_matches(|c| c == '_' || c == '.');
+    if base.is_empty() {
+        format!("authenticity_report.{ext}")
+    } else {
+        format!("{base}_authenticity_report.{ext}")
+    }
+}
+
 fn sanitize_suggested_filename(title: &str) -> String {
     let cleaned: String = title
         .chars()
@@ -2398,8 +3087,27 @@ mod tests {
             assert!(!en.contains('!') && !en.contains('！'));
             if *tab == ToolRailTab::AiDetect {
                 assert_eq!(icon_name, IconName::Cpu);
+                assert_eq!(zh, "真伪取证 · AI 识别 · 溯源分析");
+                assert_eq!(tab.label_zh(), "真伪取证");
+                assert_eq!(tab.label_en(), "Forensics");
             }
         }
+    }
+
+    #[test]
+    fn sanitize_report_export_filename_strips_image_ext_and_adds_target_ext() {
+        assert_eq!(
+            sanitize_report_export_filename("sample_photo.jpg", "html"),
+            "sample_photo_authenticity_report.html"
+        );
+        assert_eq!(
+            sanitize_report_export_filename("disguised.png", "json"),
+            "disguised_authenticity_report.json"
+        );
+        assert_eq!(
+            sanitize_report_export_filename("   ", "html"),
+            "authenticity_report.html"
+        );
     }
 
     #[test]

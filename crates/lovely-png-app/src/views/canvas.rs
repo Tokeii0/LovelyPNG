@@ -35,8 +35,9 @@ use crate::components::toast::ToastLevel;
 use crate::i18n::{Lang, filter_short_name, format_bytes, tr};
 use crate::state::{
     ActiveStegoSpotlight, AppStore, CanvasOverlayMode, CompareMode, CompareSimilaritySummary,
-    DocumentTab, DragInsertionTone, DraggedApngFrame, DraggedPresetBlock, HoverPreviewEffect,
-    LIVE_ALIGN_MAX_DIM, LiveDimensionAlign, LiveDragPreview, ToolRailTab, detect_image_format,
+    DocumentTab, DragInsertionTone, DraggedApngFrame, DraggedPresetBlock, ForensicCanvasOverlay,
+    HoverPreviewEffect, LIVE_ALIGN_MAX_DIM, LiveDimensionAlign, LiveDragPreview, ToolRailTab,
+    detect_image_format,
 };
 use crate::theme::{
     RADIUS_CARD, RADIUS_PILL, ThemeColors, mono_font, ui_font_medium, ui_font_semibold,
@@ -129,6 +130,10 @@ struct ActiveCanvasSnapshot {
     hold_original: bool,
     overlay_mode: CanvasOverlayMode,
     effective_overlay: CanvasOverlayMode,
+    forensic_overlay: ForensicCanvasOverlay,
+    ela_quality: u8,
+    ela_scale: f32,
+    copy_move_match_count: Option<usize>,
     hover_preview: HoverPreviewEffect,
     live_align: Option<LiveDimensionAlign>,
     live_align_rendering: bool,
@@ -209,6 +214,8 @@ type StegoOverlayCacheEntry = (
     (u32, u32),
 );
 type StegoCarvedCacheEntry = ((u64, u64, u64), Arc<RenderImage>, (u32, u32));
+type ForensicOverlayCacheKey = (u64, u64, ForensicCanvasOverlay, u8, u32);
+type ForensicOverlayCacheEntry = (ForensicOverlayCacheKey, Arc<RenderImage>, (u32, u32));
 type AlignedDiffCacheEntry = (
     (u64, u64, SimilarityAlignMode, (u32, u32), (u32, u32)),
     Arc<RenderImage>,
@@ -336,6 +343,7 @@ pub struct CanvasView {
     align_render_cache: Option<AlignRenderCacheEntry>,
     stego_overlay_cache: Option<StegoOverlayCacheEntry>,
     stego_carved_cache: Option<StegoCarvedCacheEntry>,
+    forensic_overlay_cache: Option<ForensicOverlayCacheEntry>,
     aligned_diff_cache: Option<AlignedDiffCacheEntry>,
     similarity_sync_key: Option<SimilaritySyncKey>,
 
@@ -373,6 +381,7 @@ impl CanvasView {
             align_render_cache: None,
             stego_overlay_cache: None,
             stego_carved_cache: None,
+            forensic_overlay_cache: None,
             aligned_diff_cache: None,
             similarity_sync_key: None,
             apng_task: None,
@@ -417,6 +426,12 @@ impl CanvasView {
         }
     }
 
+    fn clear_forensic_overlay_cache(&mut self, window: &mut Window) {
+        if let Some((_, old_img, _)) = self.forensic_overlay_cache.take() {
+            let _ = window.drop_image(old_img);
+        }
+    }
+
     fn clear_aligned_diff_cache(&mut self, window: &mut Window) {
         if let Some((_, old_img, _)) = self.aligned_diff_cache.take() {
             let _ = window.drop_image(old_img);
@@ -435,6 +450,7 @@ impl CanvasView {
             self.clear_align_render_cache(window);
             self.clear_stego_overlay_cache(window);
             self.clear_stego_carved_cache(window);
+            self.clear_forensic_overlay_cache(window);
             self.clear_aligned_diff_cache(window);
         }
 
@@ -451,21 +467,37 @@ impl CanvasView {
                     tab.id,
                     tab.is_png(),
                     tab.render_revision,
+                    tab.content_revision,
                     tab.hover_revision,
                     tab.overlay_mode,
+                    tab.forensic_overlay,
+                    tab.ela_quality,
+                    tab.ela_scale,
                     tab.apng_frame_index,
                     tab.live_align,
                 )
             })
         };
 
-        let Some((tab_id, is_png, render_rev, hover_rev, overlay_mode, raw_apng_idx, live_align)) =
-            active_meta
+        let Some((
+            tab_id,
+            is_png,
+            render_rev,
+            content_rev,
+            hover_rev,
+            overlay_mode,
+            raw_forensic_overlay,
+            ela_quality,
+            ela_scale,
+            raw_apng_idx,
+            live_align,
+        )) = active_meta
         else {
             self.clear_apng_cache(window);
             self.clear_align_render_cache(window);
             self.clear_stego_overlay_cache(window);
             self.clear_stego_carved_cache(window);
+            self.clear_forensic_overlay_cache(window);
             self.clear_aligned_diff_cache(window);
             self.similarity_sync_key = None;
             self.align_stream_cache = None;
@@ -608,12 +640,31 @@ impl CanvasView {
             None
         };
 
-        // 4. Rebuild `overlay_img` when overlay mode, revision, tab, or APNG frame changes
+        // Reconcile legacy `CanvasOverlayMode::AiVisual(_)` with `tab.forensic_overlay`
+        // so all 6 forensic pixel overlays flow through the single VRAM-safe cache slot.
+        let active_forensic_overlay =
+            resolve_active_forensic_overlay(raw_forensic_overlay, overlay_mode);
+        if active_forensic_overlay.is_active() && !raw_forensic_overlay.is_active() {
+            self.store.update(cx, |store, _| {
+                if let Some(tab) = store.active_tab_mut() {
+                    tab.forensic_overlay = active_forensic_overlay;
+                }
+            });
+        }
+
+        // 4. Rebuild `overlay_img` when non-forensic overlay mode, revision, tab, or APNG frame changes
+        let standard_overlay_mode = if active_forensic_overlay.is_active()
+            || matches!(overlay_mode, CanvasOverlayMode::AiVisual(_))
+        {
+            CanvasOverlayMode::Normal
+        } else {
+            overlay_mode
+        };
         let desired_overlay_key = (
             tab_id,
             render_rev,
-            overlay_mode,
-            match overlay_mode {
+            standard_overlay_mode,
+            match standard_overlay_mode {
                 CanvasOverlayMode::Channel(_)
                 | CanvasOverlayMode::BitPlane { .. }
                 | CanvasOverlayMode::LsbHighlight
@@ -627,15 +678,15 @@ impl CanvasView {
 
         let overlay_supported_for_format = is_png
             || !matches!(
-                overlay_mode,
+                standard_overlay_mode,
                 CanvasOverlayMode::FilterHeatmap
                     | CanvasOverlayMode::BitPlane { .. }
                     | CanvasOverlayMode::LsbHighlight
                     | CanvasOverlayMode::ApngOffsetPlot
             );
-        let overlay_should_exist = is_overlay_active(overlay_mode)
+        let overlay_should_exist = is_overlay_active(standard_overlay_mode)
             && overlay_supported_for_format
-            && (overlay_mode != CanvasOverlayMode::ApngOffsetPlot
+            && (standard_overlay_mode != CanvasOverlayMode::ApngOffsetPlot
                 || active_apng_forensics.is_some());
 
         let needs_overlay_rebuild = self.overlay_cache_key != Some(desired_overlay_key)
@@ -659,9 +710,9 @@ impl CanvasView {
                         .as_ref()
                         .filter(|c| c.has_decoded_image)
                         .map(|c| &c.report);
-                    let built = if is_overlay_active(tab.overlay_mode) {
+                    let built = if is_overlay_active(standard_overlay_mode) {
                         build_overlay_image(
-                            tab.overlay_mode,
+                            standard_overlay_mode,
                             tab.source_format,
                             tab.raw_source_bytes.as_deref(),
                             &tab.doc,
@@ -1056,6 +1107,31 @@ impl CanvasView {
             }
         }
 
+        // 5f. Synchronize VRAM-safe forensic pixel overlay GPU texture for all 6 active modes
+        //     (`Ela`, `BlockGrid`, `CopyMove`, `PatchHeatmap`, `NoiseResidual`, `FftSpectrum`).
+        let desired_forensic_key = active_forensic_overlay.is_active().then(|| {
+            forensic_overlay_cache_key(
+                tab_id,
+                content_rev,
+                active_forensic_overlay,
+                ela_quality,
+                ela_scale,
+            )
+        });
+        if let Some(old_img) = sync_forensic_overlay_gpu_slot(
+            &mut self.forensic_overlay_cache,
+            desired_forensic_key,
+            || {
+                let mut rendered: Option<RgbaImageBuffer> = None;
+                self.store.update(cx, |store, _| {
+                    rendered = store.active_forensic_overlay_rgba();
+                });
+                rendered
+            },
+        ) {
+            let _ = window.drop_image(old_img);
+        }
+
         // 6. CRITICAL: Drain all queued stale GPU textures on the active window to prevent VRAM leaks
         self.store.update(cx, |store, _| {
             if let Some(tab) = store.active_tab_mut() {
@@ -1428,7 +1504,10 @@ impl CanvasView {
                             }
                         )
                 });
+            let active_forensic =
+                resolve_active_forensic_overlay(tab.forensic_overlay, effective_overlay);
             let next_sample = if overlay_suppresses_pixel_inspector(effective_overlay)
+                || active_forensic == ForensicCanvasOverlay::FftSpectrum
                 || live_align_suppresses_pixel
                 || stego_carved_suppresses_pixel
             {
@@ -2319,6 +2398,7 @@ impl CanvasView {
                                 tab.compare_mode = CompareMode::DiffHeatmap;
                                 tab.hold_original = false;
                                 tab.overlay_mode = CanvasOverlayMode::Normal;
+                                tab.forensic_overlay = ForensicCanvasOverlay::None;
                                 cx.notify();
                             }
                         });
@@ -2365,6 +2445,7 @@ impl CanvasView {
         compare_mode: CompareMode,
         hold_original: bool,
         overlay_mode: CanvasOverlayMode,
+        forensic_overlay: ForensicCanvasOverlay,
         live_align_rendering: bool,
         fit_to_view: bool,
         effective_scale: f32,
@@ -2613,12 +2694,17 @@ impl CanvasView {
             .border_color(theme.border_subtle)
             .flex_shrink_0()
             .child(
-                ov_chip("ov-normal", tr(lang, "原色", "RGB"), is_normal_overlay && !is_diff)
+                ov_chip(
+                    "ov-normal",
+                    tr(lang, "原色", "RGB"),
+                    is_normal_overlay && !is_diff && !forensic_overlay.is_active(),
+                )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.store.update(cx, |store, cx| {
                             if let Some(tab) = store.active_tab_mut() {
                                 tab.clear_stego_spotlight();
                                 tab.overlay_mode = CanvasOverlayMode::Normal;
+                                tab.forensic_overlay = ForensicCanvasOverlay::None;
                                 if tab.compare_mode == CompareMode::DiffHeatmap {
                                     tab.compare_mode = CompareMode::SingleModified;
                                 }
@@ -2638,6 +2724,7 @@ impl CanvasView {
                         this.store.update(cx, |store, cx| {
                             if let Some(tab) = store.active_tab_mut() {
                                 tab.clear_stego_spotlight();
+                                tab.forensic_overlay = ForensicCanvasOverlay::None;
                                 if tab.overlay_mode == CanvasOverlayMode::FilterHeatmap
                                     && tab.compare_mode != CompareMode::DiffHeatmap
                                 {
@@ -2659,6 +2746,7 @@ impl CanvasView {
                             this.store.update(cx, |store, cx| {
                                 if let Some(tab) = store.active_tab_mut() {
                                     tab.clear_stego_spotlight();
+                                    tab.forensic_overlay = ForensicCanvasOverlay::None;
                                     let cur_bits = matches!(
                                         tab.overlay_mode,
                                         CanvasOverlayMode::BitPlane { .. }
@@ -2685,6 +2773,7 @@ impl CanvasView {
                         this.store.update(cx, |store, cx| {
                             if let Some(tab) = store.active_tab_mut() {
                                 tab.clear_stego_spotlight();
+                                tab.forensic_overlay = ForensicCanvasOverlay::None;
                                 if tab.compare_mode == CompareMode::DiffHeatmap
                                     && !tab.hold_original
                                 {
@@ -3271,25 +3360,57 @@ impl CanvasView {
             )
     }
 
-    fn render_ai_visual_micro_pill(
+    #[allow(clippy::too_many_arguments)]
+    fn render_forensic_overlay_hud(
         &self,
-        mode: AiCanvasVisualMode,
+        mode: ForensicCanvasOverlay,
+        ela_quality: u8,
+        ela_scale: f32,
+        copy_move_match_count: Option<usize>,
         stage_w: f32,
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
         let teal: Hsla = rgb(0x14B8A6).into();
+        let accent_dot = match mode {
+            ForensicCanvasOverlay::Ela => theme.warning,
+            ForensicCanvasOverlay::BlockGrid => theme.indigo,
+            ForensicCanvasOverlay::CopyMove => {
+                if copy_move_match_count.unwrap_or(0) > 0 {
+                    theme.danger
+                } else {
+                    teal
+                }
+            }
+            ForensicCanvasOverlay::PatchHeatmap
+            | ForensicCanvasOverlay::NoiseResidual
+            | ForensicCanvasOverlay::FftSpectrum
+            | ForensicCanvasOverlay::None => teal,
+        };
         let track_bg = if theme.is_dark {
             theme.input_bg
         } else {
             theme.subcard_bg
         };
         let primary_fg = theme.text_primary;
-        let pill_max_w = (stage_w - 24.0).clamp(260.0, 584.0);
-        let guide_max_w = (stage_w - 48.0).clamp(236.0, 560.0);
+        let ghost_hover = theme.surface_hover;
+        let pill_max_w = (stage_w - 24.0).clamp(280.0, 740.0);
+        let guide_max_w = (pill_max_w - 24.0).max(240.0);
 
-        let mode_chip = |id: &'static str, label: &'static str, next_mode: AiCanvasVisualMode| {
+        let mut mode_seg = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(8.0))
+            .bg(track_bg)
+            .border_1()
+            .border_color(theme.border_subtle);
+
+        for (idx, &next_mode) in ForensicCanvasOverlay::ACTIVE_MODES.iter().enumerate() {
             let selected = mode == next_mode;
             let (bg, fg, border) = if selected {
                 if theme.is_dark {
@@ -3306,88 +3427,70 @@ impl CanvasView {
             };
             let hover_fg = if selected { fg } else { primary_fg };
 
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(22.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .when(selected, |el| el.shadow(theme.chip_shadow()))
-                .font(if selected {
-                    ui_font_semibold()
-                } else {
-                    ui_font_medium()
-                })
-                .text_size(px(11.0))
-                .text_color(fg)
-                .whitespace_nowrap()
-                .flex_shrink_0()
-                .cursor_pointer()
-                .hover(move |s| s.text_color(hover_fg))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |store, cx| {
-                        if let Some(tab) = store.active_tab_mut() {
-                            let target = CanvasOverlayMode::AiVisual(next_mode);
-                            if tab.overlay_mode != target {
-                                tab.overlay_mode = target;
-                                tab.mark_dirty_render();
+            mode_seg = mode_seg.child(
+                div()
+                    .id(("forensic-overlay-mode", idx))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(22.0))
+                    .px(px(7.5))
+                    .rounded(px(6.0))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .when(selected, |el| el.shadow(theme.chip_shadow()))
+                    .font(if selected {
+                        ui_font_semibold()
+                    } else {
+                        ui_font_medium()
+                    })
+                    .text_size(px(11.0))
+                    .text_color(fg)
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(hover_fg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |store, cx| {
+                            let already = store
+                                .active_tab()
+                                .is_some_and(|t| t.forensic_overlay == next_mode);
+                            if !already {
+                                store.set_forensic_overlay(next_mode);
                                 cx.notify();
                             }
-                        }
-                    });
-                }))
-                .child(label)
-        };
+                        });
+                    }))
+                    .child(forensic_overlay_chip_label(next_mode, lang)),
+            );
+        }
 
-        let mode_seg = div()
+        let close_hover_bg = theme.danger_soft;
+        let close_hover_fg = theme.danger;
+        let close_btn = div()
+            .id("forensic-overlay-close")
+            .group("forensic-overlay-close")
             .flex()
             .items_center()
-            .gap(px(2.0))
-            .p(px(2.0))
-            .rounded(px(8.0))
-            .bg(track_bg)
-            .border_1()
-            .border_color(theme.border_subtle)
+            .justify_center()
+            .size(px(22.0))
+            .rounded(px(6.0))
             .flex_shrink_0()
-            .child(mode_chip(
-                "ai-visual-mode-patch",
-                tr(lang, "局部热力图", "Patch Heatmap"),
-                AiCanvasVisualMode::PatchHeatmap,
-            ))
-            .child(mode_chip(
-                "ai-visual-mode-noise",
-                tr(lang, "噪声残差", "Noise Residual"),
-                AiCanvasVisualMode::NoiseResidual,
-            ))
-            .child(mode_chip(
-                "ai-visual-mode-fft",
-                tr(lang, "2D 频谱", "2D FFT"),
-                AiCanvasVisualMode::FftSpectrum,
-            ));
-
-        let exit_btn = compact_button(
-            "ai-visual-exit",
-            tr(lang, "退出", "Exit"),
-            ButtonVariant::Ghost,
-            false,
-            theme,
-        )
-        .h(px(22.0))
-        .px(px(7.0))
-        .rounded(px(6.0))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.store.update(cx, |store, cx| {
-                if let Some(tab) = store.active_tab_mut() {
-                    tab.clear_ai_visual_overlay();
+            .cursor_pointer()
+            .hover(move |s| s.bg(close_hover_bg))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.store.update(cx, |store, cx| {
+                    store.set_forensic_overlay(ForensicCanvasOverlay::None);
                     cx.notify();
-                }
-            });
-        }));
+                });
+            }))
+            .child(
+                icon(IconName::X, 12.0, theme.text_secondary)
+                    .group_hover("forensic-overlay-close", move |s| {
+                        s.text_color(close_hover_fg)
+                    }),
+            );
 
         let row_controls = div()
             .flex()
@@ -3395,12 +3498,265 @@ impl CanvasView {
             .items_center()
             .justify_center()
             .gap(px(6.0))
-            .child(status_dot(teal))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .flex_shrink_0()
+                    .child(status_dot(accent_dot))
+                    .child(
+                        div()
+                            .font(ui_font_semibold())
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .whitespace_nowrap()
+                            .child(tr(lang, mode.label_zh(), mode.label_en())),
+                    ),
+            )
+            .child(bento_vdivider(theme).h(px(14.0)))
             .child(mode_seg)
-            .child(exit_btn);
+            .child(close_btn);
+
+        let stepper_btn = |id: &'static str, symbol: &'static str, enabled: bool| {
+            let fg = if enabled {
+                theme.text_secondary
+            } else {
+                theme.text_muted.opacity(0.38)
+            };
+            let btn = div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(5.0))
+                .font(mono_font())
+                .text_xs()
+                .text_color(fg)
+                .flex_shrink_0()
+                .child(symbol);
+            if enabled {
+                btn.cursor_pointer()
+                    .hover(move |s| s.bg(ghost_hover).text_color(primary_fg))
+            } else {
+                btn
+            }
+        };
+
+        let row_contextual: Option<Div> = match mode {
+            ForensicCanvasOverlay::Ela => {
+                let q_can_dec = ela_quality > ELA_HUD_QUALITY_MIN;
+                let q_can_inc = ela_quality < ELA_HUD_QUALITY_MAX;
+                let s_can_dec = ela_scale > ELA_HUD_SCALE_MIN + 0.01;
+                let s_can_inc = ela_scale < ELA_HUD_SCALE_MAX - 0.01;
+
+                let mut q_dec = stepper_btn("forensic-ela-q-dec", "−", q_can_dec);
+                if q_can_dec {
+                    q_dec = q_dec.on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |store, cx| {
+                            if let Some((cur_q, cur_s)) = store
+                                .active_tab()
+                                .map(|t| (t.ela_quality, t.ela_scale))
+                            {
+                                let next_q = step_ela_quality(cur_q, -ELA_HUD_QUALITY_STEP);
+                                if next_q != cur_q {
+                                    store.set_ela_params(next_q, cur_s);
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }));
+                }
+
+                let mut q_inc = stepper_btn("forensic-ela-q-inc", "+", q_can_inc);
+                if q_can_inc {
+                    q_inc = q_inc.on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |store, cx| {
+                            if let Some((cur_q, cur_s)) = store
+                                .active_tab()
+                                .map(|t| (t.ela_quality, t.ela_scale))
+                            {
+                                let next_q = step_ela_quality(cur_q, ELA_HUD_QUALITY_STEP);
+                                if next_q != cur_q {
+                                    store.set_ela_params(next_q, cur_s);
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }));
+                }
+
+                let mut s_dec = stepper_btn("forensic-ela-scale-dec", "−", s_can_dec);
+                if s_can_dec {
+                    s_dec = s_dec.on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |store, cx| {
+                            if let Some((cur_q, cur_s)) = store
+                                .active_tab()
+                                .map(|t| (t.ela_quality, t.ela_scale))
+                            {
+                                let next_s = step_ela_scale(cur_s, -ELA_HUD_SCALE_STEP);
+                                if (next_s - cur_s).abs() > 0.01 {
+                                    store.set_ela_params(cur_q, next_s);
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }));
+                }
+
+                let mut s_inc = stepper_btn("forensic-ela-scale-inc", "+", s_can_inc);
+                if s_can_inc {
+                    s_inc = s_inc.on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |store, cx| {
+                            if let Some((cur_q, cur_s)) = store
+                                .active_tab()
+                                .map(|t| (t.ela_quality, t.ela_scale))
+                            {
+                                let next_s = step_ela_scale(cur_s, ELA_HUD_SCALE_STEP);
+                                if (next_s - cur_s).abs() > 0.01 {
+                                    store.set_ela_params(cur_q, next_s);
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }));
+                }
+
+                let quality_control = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .font(ui_font_medium())
+                            .text_size(px(11.0))
+                            .text_color(theme.text_secondary)
+                            .whitespace_nowrap()
+                            .child(tr(lang, "质量 Q", "Quality Q")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .p(px(1.5))
+                            .rounded(px(7.0))
+                            .bg(track_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(q_dec)
+                            .child(
+                                div()
+                                    .min_w(px(28.0))
+                                    .font(mono_font())
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .text_center()
+                                    .whitespace_nowrap()
+                                    .child(format!("{ela_quality}")),
+                            )
+                            .child(q_inc),
+                    );
+
+                let scale_control = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .font(ui_font_medium())
+                            .text_size(px(11.0))
+                            .text_color(theme.text_secondary)
+                            .whitespace_nowrap()
+                            .child(tr(lang, "增益", "Gain")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .p(px(1.5))
+                            .rounded(px(7.0))
+                            .bg(track_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(s_dec)
+                            .child(
+                                div()
+                                    .min_w(px(32.0))
+                                    .font(mono_font())
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .text_center()
+                                    .whitespace_nowrap()
+                                    .child(format!("{}x", ela_scale.round() as u32)),
+                            )
+                            .child(s_inc),
+                    );
+
+                Some(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .child(quality_control)
+                        .child(bento_vdivider(theme).h(px(14.0)))
+                        .child(scale_control),
+                )
+            }
+            ForensicCanvasOverlay::CopyMove => {
+                let pair_count = copy_move_match_count.unwrap_or(0);
+                let (bg, fg, border_col, badge_icon) = if pair_count > 0 {
+                    (
+                        theme.danger_soft,
+                        theme.danger,
+                        theme.danger.opacity(if theme.is_dark { 0.48 } else { 0.34 }),
+                        IconName::AlertTriangle,
+                    )
+                } else {
+                    (
+                        theme.success_soft,
+                        theme.success,
+                        theme.success.opacity(if theme.is_dark { 0.45 } else { 0.32 }),
+                        IconName::CheckCircle,
+                    )
+                };
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .px(px(9.0))
+                        .py(px(2.5))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border_col)
+                        .child(icon(badge_icon, 11.5, fg))
+                        .child(
+                            div()
+                                .font(ui_font_semibold())
+                                .text_size(px(11.0))
+                                .line_height(px(15.0))
+                                .text_color(fg)
+                                .whitespace_nowrap()
+                                .child(format_copy_move_badge(pair_count, lang)),
+                        ),
+                )
+            }
+            _ => None,
+        };
 
         let row_guide = div()
             .w_full()
+            .min_w_0()
             .max_w(px(guide_max_w))
             .text_size(px(11.0))
             .line_height(px(16.0))
@@ -3416,10 +3772,11 @@ impl CanvasView {
             .py(px(6.5))
             .rounded(px(12.0))
             .bg(theme.card_bg.opacity(if theme.is_dark { 0.94 } else { 0.96 }))
-            .border_color(teal.opacity(if theme.is_dark { 0.50 } else { 0.36 }))
+            .border_color(accent_dot.opacity(if theme.is_dark { 0.50 } else { 0.36 }))
             .max_w(px(pill_max_w))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(row_controls)
+            .when_some(row_contextual, |el, ctx_row| el.child(ctx_row))
             .child(row_guide)
     }
 
@@ -4972,9 +5329,16 @@ impl CanvasView {
 
     fn set_overlay_mode(&mut self, mode: CanvasOverlayMode, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| {
+            let next_forensic = match mode {
+                CanvasOverlayMode::AiVisual(ai_mode) => {
+                    ForensicCanvasOverlay::from_ai_visual_mode(ai_mode)
+                }
+                _ => ForensicCanvasOverlay::None,
+            };
             if let Some(tab) = store.active_tab_mut() {
-                if tab.overlay_mode != mode {
+                if tab.overlay_mode != mode || tab.forensic_overlay != next_forensic {
                     tab.overlay_mode = mode;
+                    tab.forensic_overlay = next_forensic;
                     cx.notify();
                 }
             }
@@ -4997,6 +5361,7 @@ impl CanvasView {
         external_name: Option<String>,
         hover_preview: HoverPreviewEffect,
         effective_overlay: CanvasOverlayMode,
+        active_forensic_overlay: ForensicCanvasOverlay,
         top_floating: AnyElement,
         bottom_stack: Div,
         lang: Lang,
@@ -5061,33 +5426,42 @@ impl CanvasView {
             tr(lang, "改前 · Before", "Before").into()
         };
 
-        let after_label: SharedString = match effective_overlay {
-            CanvasOverlayMode::Normal | CanvasOverlayMode::Channel(ChannelView::Rgba) => {
-                tr(lang, "改后 · After", "After").into()
+        let after_label: SharedString = if active_forensic_overlay.is_active() {
+            tr(
+                lang,
+                active_forensic_overlay.label_zh(),
+                active_forensic_overlay.label_en(),
+            )
+            .into()
+        } else {
+            match effective_overlay {
+                CanvasOverlayMode::Normal | CanvasOverlayMode::Channel(ChannelView::Rgba) => {
+                    tr(lang, "改后 · After", "After").into()
+                }
+                CanvasOverlayMode::Channel(ChannelView::Red) => tr(lang, "红通道 (R)", "Red (R)").into(),
+                CanvasOverlayMode::Channel(ChannelView::Green) => {
+                    tr(lang, "绿通道 (G)", "Green (G)").into()
+                }
+                CanvasOverlayMode::Channel(ChannelView::Blue) => {
+                    tr(lang, "蓝通道 (B)", "Blue (B)").into()
+                }
+                CanvasOverlayMode::Channel(ChannelView::Alpha) => {
+                    tr(lang, "透明通道 (A)", "Alpha (A)").into()
+                }
+                CanvasOverlayMode::Channel(ChannelView::Matte(_)) => {
+                    tr(lang, "衬底预览", "Matte").into()
+                }
+                CanvasOverlayMode::FilterHeatmap => tr(lang, "滤波热图", "Filter Heatmap").into(),
+                CanvasOverlayMode::BitPlane { channel, bit } => {
+                    format!("BitPlane {} · b{}", bitplane_channel_short(channel), bit).into()
+                }
+                CanvasOverlayMode::LsbHighlight => tr(lang, "LSB 隐写透视", "LSB Highlight").into(),
+                CanvasOverlayMode::SubtleDiff => tr(lang, "微差高亮", "Subtle Diff").into(),
+                CanvasOverlayMode::ApngOffsetPlot => {
+                    tr(lang, "APNG 偏移散点图", "APNG Offset Plot").into()
+                }
+                CanvasOverlayMode::AiVisual(mode) => tr(lang, mode.label_zh(), mode.label_en()).into(),
             }
-            CanvasOverlayMode::Channel(ChannelView::Red) => tr(lang, "红通道 (R)", "Red (R)").into(),
-            CanvasOverlayMode::Channel(ChannelView::Green) => {
-                tr(lang, "绿通道 (G)", "Green (G)").into()
-            }
-            CanvasOverlayMode::Channel(ChannelView::Blue) => {
-                tr(lang, "蓝通道 (B)", "Blue (B)").into()
-            }
-            CanvasOverlayMode::Channel(ChannelView::Alpha) => {
-                tr(lang, "透明通道 (A)", "Alpha (A)").into()
-            }
-            CanvasOverlayMode::Channel(ChannelView::Matte(_)) => {
-                tr(lang, "衬底预览", "Matte").into()
-            }
-            CanvasOverlayMode::FilterHeatmap => tr(lang, "滤波热图", "Filter Heatmap").into(),
-            CanvasOverlayMode::BitPlane { channel, bit } => {
-                format!("BitPlane {} · b{}", bitplane_channel_short(channel), bit).into()
-            }
-            CanvasOverlayMode::LsbHighlight => tr(lang, "LSB 隐写透视", "LSB Highlight").into(),
-            CanvasOverlayMode::SubtleDiff => tr(lang, "微差高亮", "Subtle Diff").into(),
-            CanvasOverlayMode::ApngOffsetPlot => {
-                tr(lang, "APNG 偏移散点图", "APNG Offset Plot").into()
-            }
-            CanvasOverlayMode::AiVisual(mode) => tr(lang, mode.label_zh(), mode.label_en()).into(),
         };
 
         let drag_ring_color: Option<Hsla> = match &hover_preview {
@@ -5728,6 +6102,7 @@ impl CanvasView {
                             tab.overlay_mode = CanvasOverlayMode::Normal;
                         } else {
                             tab.overlay_mode = CanvasOverlayMode::ApngOffsetPlot;
+                            tab.forensic_overlay = ForensicCanvasOverlay::None;
                             tab.hold_original = false;
                             if matches!(
                                 tab.compare_mode,
@@ -6140,6 +6515,29 @@ impl Render for CanvasView {
                     _ => Vec::new(),
                 };
 
+                let active_forensic =
+                    resolve_active_forensic_overlay(tab.forensic_overlay, tab.overlay_mode);
+                let forensic_overlay_preview = if !is_holding_tab && active_forensic.is_active() {
+                    let expected_key = forensic_overlay_cache_key(
+                        tab.id,
+                        tab.content_revision,
+                        active_forensic,
+                        tab.ela_quality,
+                        tab.ela_scale,
+                    );
+                    self.forensic_overlay_cache
+                        .as_ref()
+                        .filter(|(k, _, _)| *k == expected_key)
+                        .map(|(_, img, sz)| (img.clone(), *sz))
+                } else {
+                    None
+                };
+
+                let copy_move_match_count = tab
+                    .authenticity_cache
+                    .as_ref()
+                    .map(|c| c.report.copy_move.matches.len());
+
                 let (after_img, after_size) = if is_hover_preview {
                     let sz = self
                         .hover_img_size
@@ -6156,6 +6554,8 @@ impl Render for CanvasView {
                     (Some(ov_img), ov_sz)
                 } else if let Some((carved_img, carved_sz)) = stego_carved_preview {
                     (Some(carved_img), carved_sz)
+                } else if let Some((f_img, f_sz)) = forensic_overlay_preview {
+                    (Some(f_img), f_sz)
                 } else if is_overlay_active(tab.overlay_mode) && tab.overlay_img.is_some() {
                     let sz = self
                         .overlay_img_size
@@ -6302,6 +6702,10 @@ impl Render for CanvasView {
                     hold_original: tab.hold_original,
                     overlay_mode: tab.overlay_mode,
                     effective_overlay,
+                    forensic_overlay: active_forensic,
+                    ela_quality: tab.ela_quality,
+                    ela_scale: tab.ela_scale,
+                    copy_move_match_count,
                     hover_preview: tab.hover_preview.clone(),
                     live_align: if is_png { resolved_live_align } else { None },
                     live_align_rendering: is_png && live_align_rendering,
@@ -6319,6 +6723,7 @@ impl Render for CanvasView {
                     split_ratio: tab.split_ratio,
                     pixel_sample: if (is_png && (live_align_rendering || stego_carved_size.is_some()))
                         || overlay_suppresses_pixel_inspector(effective_overlay)
+                        || active_forensic == ForensicCanvasOverlay::FftSpectrum
                     {
                         None
                     } else {
@@ -6554,8 +6959,15 @@ impl Render for CanvasView {
         };
 
         let stego_spotlight_active = snap.is_png && snap.stego_spotlight.is_some();
+        let hud_forensic_overlay = if snap.forensic_overlay.is_active() {
+            snap.forensic_overlay
+        } else if let CanvasOverlayMode::AiVisual(ai_mode) = snap.effective_overlay {
+            ForensicCanvasOverlay::from_ai_visual_mode(ai_mode)
+        } else {
+            ForensicCanvasOverlay::None
+        };
 
-        // Contextual floating micro-pill above the bottom bar (Live Align, Deep Search Spotlight, Bit-Plane, Filter Legend, Subtle Diff, APNG Offset Plot, Diff Legend, AI Visual Forensics, or Channel)
+        // Contextual floating micro-pill above the bottom bar (Live Align, Deep Search Spotlight, Bit-Plane, Filter Legend, Subtle Diff, APNG Offset Plot, Diff Legend, Forensic Canvas HUD, or Channel)
         let context_micro_pill: Option<Div> = if let Some(align) = snap.live_align.filter(|_| snap.is_png) {
             Some(self.render_live_align_micro_pill(align, lang, &theme, cx))
         } else if let Some(sp) = snap.stego_spotlight.as_ref().filter(|_| snap.is_png) {
@@ -6585,8 +6997,17 @@ impl Render for CanvasView {
             Some(self.render_apng_offset_plot_micro_pill(point_count, lang, &theme, cx))
         } else if is_diff && !show_static_decode_error {
             Some(render_diff_legend(lang, &theme))
-        } else if let CanvasOverlayMode::AiVisual(ai_mode) = snap.effective_overlay {
-            Some(self.render_ai_visual_micro_pill(ai_mode, stage_w, lang, &theme, cx))
+        } else if hud_forensic_overlay.is_active() && !is_diff {
+            Some(self.render_forensic_overlay_hud(
+                hud_forensic_overlay,
+                snap.ela_quality,
+                snap.ela_scale,
+                snap.copy_move_match_count,
+                stage_w,
+                lang,
+                &theme,
+                cx,
+            ))
         } else if let CanvasOverlayMode::Channel(view) = snap.effective_overlay {
             if view != ChannelView::Rgba {
                 Some(self.render_channel_micro_pill(view, lang, &theme, cx))
@@ -6719,6 +7140,7 @@ impl Render for CanvasView {
             snap.compare_mode,
             snap.hold_original,
             snap.overlay_mode,
+            hud_forensic_overlay,
             snap.live_align_rendering || snap.stego_carved_size.is_some(),
             snap.fit_to_view,
             display_scale,
@@ -6731,13 +7153,22 @@ impl Render for CanvasView {
             cx,
         );
 
-        let is_ai_visual_mode = matches!(snap.effective_overlay, CanvasOverlayMode::AiVisual(_));
+        let forensic_hud_has_extra_row = matches!(
+            hud_forensic_overlay,
+            ForensicCanvasOverlay::Ela | ForensicCanvasOverlay::CopyMove
+        );
 
         // Compute optical clearance so fitted images stay cleanly framed between top and bottom pills
         let mut extra_bottom_clearance = 0.0f32;
         if context_micro_pill.is_some() {
-            extra_bottom_clearance += if is_ai_visual_mode && !is_diff {
-                if stage_w < 680.0 { 88.0 } else { 72.0 }
+            extra_bottom_clearance += if hud_forensic_overlay.is_active() && !is_diff {
+                if forensic_hud_has_extra_row {
+                    if stage_w < 760.0 { 118.0 } else { 100.0 }
+                } else if stage_w < 760.0 {
+                    94.0
+                } else {
+                    76.0
+                }
             } else if ((snap.live_align.is_some() || stego_spotlight_active)
                 && stage_w < 720.0)
                 || (is_bits_mode && snap.bit_depth == 16 && stage_w < 820.0)
@@ -6856,6 +7287,7 @@ impl Render for CanvasView {
             snap.external_name,
             snap.hover_preview,
             snap.effective_overlay,
+            hud_forensic_overlay,
             top_floating,
             bottom_stack,
             lang,
@@ -8507,6 +8939,124 @@ fn bitplane_max_bit_for_depth(bit_depth: u8) -> u8 {
         4 => 3,
         16 => 15,
         _ => 7,
+    }
+}
+
+const ELA_HUD_QUALITY_MIN: u8 = 70;
+const ELA_HUD_QUALITY_MAX: u8 = 95;
+const ELA_HUD_QUALITY_STEP: i16 = 5;
+const ELA_HUD_SCALE_MIN: f32 = 5.0;
+const ELA_HUD_SCALE_MAX: f32 = 30.0;
+const ELA_HUD_SCALE_STEP: f32 = 5.0;
+
+const fn resolve_active_forensic_overlay(
+    forensic_overlay: ForensicCanvasOverlay,
+    overlay_mode: CanvasOverlayMode,
+) -> ForensicCanvasOverlay {
+    if forensic_overlay.is_active() {
+        forensic_overlay
+    } else if let CanvasOverlayMode::AiVisual(ai_mode) = overlay_mode {
+        ForensicCanvasOverlay::from_ai_visual_mode(ai_mode)
+    } else {
+        ForensicCanvasOverlay::None
+    }
+}
+
+fn forensic_overlay_cache_key(
+    tab_id: u64,
+    content_revision: u64,
+    forensic_overlay: ForensicCanvasOverlay,
+    ela_quality: u8,
+    ela_scale: f32,
+) -> ForensicOverlayCacheKey {
+    let scale_tenths = if ela_scale.is_finite() && ela_scale > 0.0 {
+        (ela_scale * 10.0).round() as u32
+    } else {
+        0
+    };
+    (
+        tab_id,
+        content_revision,
+        forensic_overlay,
+        ela_quality,
+        scale_tenths,
+    )
+}
+
+/// Synchronizes the single active forensic overlay GPU texture slot with `desired_key`,
+/// returning any displaced `Arc<RenderImage>` that must be immediately evicted via
+/// `window.drop_image`.
+fn sync_forensic_overlay_gpu_slot<F>(
+    cache: &mut Option<ForensicOverlayCacheEntry>,
+    desired_key: Option<ForensicOverlayCacheKey>,
+    build_rgba: F,
+) -> Option<Arc<RenderImage>>
+where
+    F: FnOnce() -> Option<RgbaImageBuffer>,
+{
+    match desired_key {
+        Some(key) if key.2.is_active() => {
+            if cache
+                .as_ref()
+                .is_some_and(|(cur_key, _, _)| *cur_key == key)
+            {
+                return None;
+            }
+            match build_rgba() {
+                Some(rgba_buf) => {
+                    let sz = (rgba_buf.width.max(1), rgba_buf.height.max(1));
+                    let new_img = rgba_to_render_image(&rgba_buf);
+                    cache
+                        .replace((key, new_img, sz))
+                        .map(|(_, old_img, _)| old_img)
+                }
+                None => cache.take().map(|(_, old_img, _)| old_img),
+            }
+        }
+        _ => cache.take().map(|(_, old_img, _)| old_img),
+    }
+}
+
+fn forensic_overlay_chip_label(mode: ForensicCanvasOverlay, lang: Lang) -> &'static str {
+    match mode {
+        ForensicCanvasOverlay::None => tr(lang, "原图", "Original"),
+        ForensicCanvasOverlay::Ela => "ELA",
+        ForensicCanvasOverlay::BlockGrid => tr(lang, "块网格", "Grid"),
+        ForensicCanvasOverlay::CopyMove => tr(lang, "克隆检测", "Clone"),
+        ForensicCanvasOverlay::PatchHeatmap => tr(lang, "异常热图", "Patch"),
+        ForensicCanvasOverlay::NoiseResidual => tr(lang, "噪声残差", "Noise"),
+        ForensicCanvasOverlay::FftSpectrum => tr(lang, "2D 频谱", "2D FFT"),
+    }
+}
+
+fn step_ela_quality(current: u8, delta: i16) -> u8 {
+    (current as i16 + delta)
+        .clamp(ELA_HUD_QUALITY_MIN as i16, ELA_HUD_QUALITY_MAX as i16) as u8
+}
+
+fn step_ela_scale(current: f32, delta: f32) -> f32 {
+    let base = if current.is_finite() { current } else { 15.0 };
+    (base + delta).clamp(ELA_HUD_SCALE_MIN, ELA_HUD_SCALE_MAX)
+}
+
+fn format_copy_move_badge(pair_count: usize, lang: Lang) -> String {
+    match lang {
+        Lang::Zh => {
+            if pair_count > 0 {
+                format!("发现 {pair_count} 组克隆区域")
+            } else {
+                "未检测到高置信度克隆复制".to_string()
+            }
+        }
+        Lang::En => {
+            if pair_count == 1 {
+                "1 cloned region pair detected".to_string()
+            } else if pair_count > 1 {
+                format!("{pair_count} cloned region pairs detected")
+            } else {
+                "No high-confidence copy-move clones detected".to_string()
+            }
+        }
     }
 }
 
@@ -11007,5 +11557,179 @@ mod tests {
             };
             assert_eq!(cached_sz, expected);
         }
+    }
+
+    #[test]
+    fn forensic_overlay_gpu_slot_caches_reuploads_and_evicts_all_six_modes() {
+        use image::{ImageEncoder, RgbImage, codecs::jpeg::JpegEncoder};
+
+        let (w, h) = (128u32, 96u32);
+        let mut rgb_img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                rgb_img.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([
+                        ((x * 255 / w) as u8).wrapping_add((y & 7) as u8 * 8),
+                        ((y * 255 / h) as u8).wrapping_add((x & 7) as u8 * 8),
+                        140,
+                    ]),
+                );
+            }
+        }
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg_bytes, 88)
+            .write_image(rgb_img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+            .expect("encode forensic test JPEG");
+
+        let mut store = AppStore::new();
+        let tab_idx = store
+            .open_any_image_bytes(
+                "forensic_canvas.jpg",
+                Some(PathBuf::from("forensic_canvas.jpg")),
+                &jpeg_bytes,
+            )
+            .expect("open JPEG tab");
+        let tab_id = store.tabs[tab_idx].id;
+
+        let mut slot: Option<ForensicOverlayCacheEntry> = None;
+        let mut prev_ptr: Option<usize> = None;
+
+        for &mode in ForensicCanvasOverlay::ACTIVE_MODES {
+            store.set_forensic_overlay(mode);
+            let tab = store.active_tab().expect("active tab");
+            let key = forensic_overlay_cache_key(
+                tab_id,
+                tab.content_revision,
+                tab.forensic_overlay,
+                tab.ela_quality,
+                tab.ela_scale,
+            );
+            let displaced = sync_forensic_overlay_gpu_slot(&mut slot, Some(key), || {
+                store.active_forensic_overlay_rgba()
+            });
+            if let Some(expected_old_ptr) = prev_ptr {
+                let evicted = displaced.expect("switching forensic mode must evict old GPU image");
+                assert_eq!(Arc::as_ptr(&evicted) as usize, expected_old_ptr);
+            } else {
+                assert!(displaced.is_none());
+            }
+
+            let (cached_key, cached_img, cached_sz) = slot.as_ref().expect("slot populated");
+            assert_eq!(*cached_key, key);
+            if mode == ForensicCanvasOverlay::FftSpectrum {
+                assert_eq!(*cached_sz, (512, 512));
+            } else {
+                assert_eq!(*cached_sz, (w, h));
+            }
+            let cur_ptr = Arc::as_ptr(cached_img) as usize;
+
+            // Repeating the same key must hit cache without rebuilding or evicting
+            let mut rebuilt = false;
+            let hit_evicted = sync_forensic_overlay_gpu_slot(&mut slot, Some(key), || {
+                rebuilt = true;
+                store.active_forensic_overlay_rgba()
+            });
+            assert!(!rebuilt);
+            assert!(hit_evicted.is_none());
+            prev_ptr = Some(cur_ptr);
+        }
+
+        // Adjusting ELA quality/scale re-uploads and immediately returns the old GPU handle
+        store.set_forensic_overlay(ForensicCanvasOverlay::Ela);
+        let tab = store.active_tab().expect("active tab");
+        let ela_key_1 = forensic_overlay_cache_key(
+            tab_id,
+            tab.content_revision,
+            tab.forensic_overlay,
+            tab.ela_quality,
+            tab.ela_scale,
+        );
+        let displaced_to_ela = sync_forensic_overlay_gpu_slot(&mut slot, Some(ela_key_1), || {
+            store.active_forensic_overlay_rgba()
+        });
+        assert!(displaced_to_ela.is_some());
+        let ela_ptr_1 = Arc::as_ptr(&slot.as_ref().expect("ELA slot").1) as usize;
+
+        store.set_ela_params(80, 25.0);
+        let tab = store.active_tab().expect("active tab");
+        let ela_key_2 = forensic_overlay_cache_key(
+            tab_id,
+            tab.content_revision,
+            tab.forensic_overlay,
+            tab.ela_quality,
+            tab.ela_scale,
+        );
+        assert_ne!(ela_key_1, ela_key_2);
+        let displaced_ela = sync_forensic_overlay_gpu_slot(&mut slot, Some(ela_key_2), || {
+            store.active_forensic_overlay_rgba()
+        })
+        .expect("updating ELA params must evict previous ELA texture");
+        assert_eq!(Arc::as_ptr(&displaced_ela) as usize, ela_ptr_1);
+
+        // Switching to None immediately drops the cached texture and leaves the slot empty
+        store.set_forensic_overlay(ForensicCanvasOverlay::None);
+        let evicted_on_close = sync_forensic_overlay_gpu_slot(&mut slot, None, || {
+            panic!("None overlay must never invoke RGBA renderer")
+        });
+        assert!(evicted_on_close.is_some());
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn forensic_hud_helpers_ela_steppers_copy_move_badge_and_chip_labels() {
+        assert_eq!(step_ela_quality(90, 5), 95);
+        assert_eq!(step_ela_quality(95, 5), 95);
+        assert_eq!(step_ela_quality(75, -5), 70);
+        assert_eq!(step_ela_quality(70, -5), 70);
+
+        assert!((step_ela_scale(15.0, 5.0) - 20.0).abs() < 0.01);
+        assert!((step_ela_scale(30.0, 5.0) - 30.0).abs() < 0.01);
+        assert!((step_ela_scale(10.0, -5.0) - 5.0).abs() < 0.01);
+        assert!((step_ela_scale(5.0, -5.0) - 5.0).abs() < 0.01);
+
+        let zh_zero = format_copy_move_badge(0, Lang::Zh);
+        let zh_three = format_copy_move_badge(3, Lang::Zh);
+        let en_zero = format_copy_move_badge(0, Lang::En);
+        let en_one = format_copy_move_badge(1, Lang::En);
+        let en_four = format_copy_move_badge(4, Lang::En);
+        assert_eq!(zh_zero, "未检测到高置信度克隆复制");
+        assert_eq!(zh_three, "发现 3 组克隆区域");
+        assert!(en_zero.contains("No high-confidence"));
+        assert!(en_one.contains("1 cloned region pair"));
+        assert!(en_four.contains("4 cloned region pairs"));
+        for text in [&zh_zero, &zh_three, &en_zero, &en_one, &en_four] {
+            assert!(!text.contains('!'));
+            assert!(!text.contains('！'));
+        }
+
+        // Verify all 6 quick-switcher chips and legacy AiVisual reconciliation
+        for &mode in ForensicCanvasOverlay::ACTIVE_MODES {
+            for lang in [Lang::Zh, Lang::En] {
+                let chip = forensic_overlay_chip_label(mode, lang);
+                assert!(!chip.is_empty());
+                assert!(!chip.contains('!'));
+                assert!(!chip.contains('！'));
+            }
+            assert_eq!(
+                resolve_active_forensic_overlay(mode, CanvasOverlayMode::Normal),
+                mode
+            );
+        }
+        assert_eq!(
+            resolve_active_forensic_overlay(
+                ForensicCanvasOverlay::None,
+                CanvasOverlayMode::AiVisual(AiCanvasVisualMode::PatchHeatmap),
+            ),
+            ForensicCanvasOverlay::PatchHeatmap
+        );
+        assert_eq!(
+            resolve_active_forensic_overlay(
+                ForensicCanvasOverlay::None,
+                CanvasOverlayMode::AiVisual(AiCanvasVisualMode::FftSpectrum),
+            ),
+            ForensicCanvasOverlay::FftSpectrum
+        );
     }
 }

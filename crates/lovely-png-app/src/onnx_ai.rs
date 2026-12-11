@@ -27,7 +27,9 @@ pub const ORT_RUNTIME_ZIP_ENTRY: &str = "onnxruntime-win-x64-1.31.1/lib/onnxrunt
 pub const HF_OFFICIAL_BASE: &str = "https://huggingface.co";
 pub const HF_CN_MIRROR_BASE: &str = "https://hf-mirror.com";
 
-const INPUT_IMAGE_SIZE: u32 = 224;
+const DEFAULT_INPUT_IMAGE_SIZE: u32 = 224;
+const COMMUNITY_FORENSICS_INPUT_SIZE: u32 = 384;
+const COMMUNITY_FORENSICS_SHORTEST_EDGE: u32 = 440;
 const TTA_MULTI_CROP_MIN_DIM: u32 = 320;
 const MIN_VALID_DLL_BYTES: u64 = 100 * 1024;
 const MIN_VALID_MODEL_BYTES: u64 = 1024 * 1024;
@@ -39,10 +41,13 @@ const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum AiModelPreset {
-    #[default]
-    DistilledInt8,
     SmogyInt8,
+    DeepfakeV2Int8,
+    CommunityForensicsViT,
     Custom,
+    #[default]
+    #[serde(other)]
+    DistilledInt8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -142,6 +147,32 @@ pub fn preset_meta(preset: AiModelPreset) -> AiModelMeta {
             local_filename: Some("ai_smogy_int8.onnx"),
             ai_logit_index: 0,
         },
+        AiModelPreset::DeepfakeV2Int8 => AiModelMeta {
+            id: "deepfake_v2_int8",
+            name: "Deepfake Detector v2 (INT8 · 83 MB)",
+            approx_mb: 83.3,
+            size_bytes: 87_333_629,
+            license: "Apache-2.0",
+            desc_zh: "专注人脸深度伪造与换脸检测（ViT-Base INT8，Apache-2.0，97.1% 召回率）",
+            desc_en: "Face deepfake and face-swap detector (ViT-Base INT8, Apache-2.0, 97.1% recall).",
+            repo: Some("onnx-community/Deep-Fake-Detector-v2-Model-ONNX"),
+            remote_file: Some("onnx/model_int8.onnx"),
+            local_filename: Some("deepfake_v2_int8.onnx"),
+            ai_logit_index: 1,
+        },
+        AiModelPreset::CommunityForensicsViT => AiModelMeta {
+            id: "community_forensics_vit",
+            name: "CommunityForensics CVPR25 (FP32 · 83 MB)",
+            approx_mb: 83.4,
+            size_bytes: 87_442_080,
+            license: "MIT",
+            desc_zh: "CVPR 2025 通用深度伪造与跨模型取证（覆盖 4,803 种生成器，MIT）",
+            desc_en: "CVPR 2025 general deepfake and cross-generator forensics (4,803 generators, MIT).",
+            repo: Some("buildborderless/CommunityForensics-DeepfakeDet-ViT"),
+            remote_file: Some("onnx/model.onnx"),
+            local_filename: Some("community_forensics_vit.onnx"),
+            ai_logit_index: 0,
+        },
         AiModelPreset::Custom => AiModelMeta {
             id: "custom_onnx",
             name: "Custom Local ONNX",
@@ -199,7 +230,10 @@ pub fn model_file_path(preset: AiModelPreset, custom_path: Option<&Path>) -> Opt
         AiModelPreset::Custom => custom_path
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf),
-        AiModelPreset::DistilledInt8 | AiModelPreset::SmogyInt8 => {
+        AiModelPreset::DistilledInt8
+        | AiModelPreset::SmogyInt8
+        | AiModelPreset::DeepfakeV2Int8
+        | AiModelPreset::CommunityForensicsViT => {
             preset_meta(preset).local_filename.map(|f| models_dir().join(f))
         }
     }
@@ -232,7 +266,10 @@ pub fn is_model_installed(preset: AiModelPreset, custom_path: Option<&Path>) -> 
     }
     match preset {
         AiModelPreset::Custom => meta.len() > 0,
-        AiModelPreset::DistilledInt8 | AiModelPreset::SmogyInt8 => {
+        AiModelPreset::DistilledInt8
+        | AiModelPreset::SmogyInt8
+        | AiModelPreset::DeepfakeV2Int8
+        | AiModelPreset::CommunityForensicsViT => {
             meta.len() >= MIN_VALID_MODEL_BYTES
         }
     }
@@ -259,6 +296,11 @@ pub fn delete_cached_model(preset: AiModelPreset) -> Result<(), String> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PreprocessConfig {
+    input_size: u32,
+    /// When `Some(edge)`, the primary view preserves aspect ratio by resizing the shortest edge
+    /// to `edge` (at least `input_size`) and then center-cropping to `input_size x input_size`.
+    /// When `None`, the primary view directly resizes to `input_size x input_size`.
+    resize_shortest_edge: Option<u32>,
     resize_filter: FilterType,
     mean: [f32; 3],
     std: [f32; 3],
@@ -266,15 +308,26 @@ struct PreprocessConfig {
 
 fn preprocess_config(preset: AiModelPreset) -> PreprocessConfig {
     match preset {
-        AiModelPreset::DistilledInt8 => PreprocessConfig {
+        AiModelPreset::DistilledInt8 | AiModelPreset::DeepfakeV2Int8 => PreprocessConfig {
+            input_size: DEFAULT_INPUT_IMAGE_SIZE,
+            resize_shortest_edge: None,
             resize_filter: FilterType::Triangle,
             mean: [0.5, 0.5, 0.5],
             std: [0.5, 0.5, 0.5],
         },
         AiModelPreset::SmogyInt8 | AiModelPreset::Custom => PreprocessConfig {
+            input_size: DEFAULT_INPUT_IMAGE_SIZE,
+            resize_shortest_edge: None,
             resize_filter: FilterType::CatmullRom,
             mean: [0.485, 0.456, 0.406],
             std: [0.229, 0.224, 0.225],
+        },
+        AiModelPreset::CommunityForensicsViT => PreprocessConfig {
+            input_size: COMMUNITY_FORENSICS_INPUT_SIZE,
+            resize_shortest_edge: Some(COMMUNITY_FORENSICS_SHORTEST_EDGE),
+            resize_filter: FilterType::CatmullRom,
+            mean: [0.48145466, 0.4578275, 0.40821073],
+            std: [0.26862954, 0.261_302_6, 0.275_777_1],
         },
     }
 }
@@ -312,53 +365,118 @@ fn crop_and_resize(
     y: u32,
     w: u32,
     h: u32,
+    target_size: u32,
     filter: FilterType,
 ) -> RgbImage {
     let sub = imageops::crop_imm(rgb, x, y, w, h).to_image();
-    imageops::resize(&sub, INPUT_IMAGE_SIZE, INPUT_IMAGE_SIZE, filter)
+    imageops::resize(&sub, target_size, target_size, filter)
 }
 
-/// Generates deterministic `224x224` RGB views according to the Multi-Crop TTA policy:
-/// - `!tta_enabled`: 1 full-image resized view
-/// - `tta_enabled && min(w, h) >= 320`: 5 views (full image + center `min_dim×min_dim` +
-///   3 strategic corner/quadrant crops)
-/// - `tta_enabled && min(w, h) < 320`: 2 views (original + horizontal flip)
-fn generate_tta_views(rgb: &RgbImage, tta_enabled: bool, filter: FilterType) -> Vec<RgbImage> {
-    let full = imageops::resize(rgb, INPUT_IMAGE_SIZE, INPUT_IMAGE_SIZE, filter);
+/// Resizes `rgb` while preserving aspect ratio so its shortest edge equals `shortest_edge`
+/// (clamped to at least `crop_size`), then extracts a centered `crop_size x crop_size` crop.
+fn resize_shortest_edge_and_center_crop(
+    rgb: &RgbImage,
+    shortest_edge: u32,
+    crop_size: u32,
+    filter: FilterType,
+) -> RgbImage {
+    let (w, h) = rgb.dimensions();
+    let target_short = shortest_edge.max(crop_size);
+
+    // Bound extreme aspect ratios before upscaling so pathological banner images do not allocate
+    // huge intermediate buffers when only the central square is cropped.
+    let (src_w, src_h, cropped_storage);
+    let src: &RgbImage = if w > h.saturating_mul(8) {
+        let keep_w = h.saturating_mul(8).max(1);
+        let x0 = (w - keep_w) / 2;
+        cropped_storage = imageops::crop_imm(rgb, x0, 0, keep_w, h).to_image();
+        src_w = keep_w;
+        src_h = h;
+        &cropped_storage
+    } else if h > w.saturating_mul(8) {
+        let keep_h = w.saturating_mul(8).max(1);
+        let y0 = (h - keep_h) / 2;
+        cropped_storage = imageops::crop_imm(rgb, 0, y0, w, keep_h).to_image();
+        src_w = w;
+        src_h = keep_h;
+        &cropped_storage
+    } else {
+        src_w = w;
+        src_h = h;
+        rgb
+    };
+
+    let (new_w, new_h) = if src_w <= src_h {
+        let scaled_h =
+            ((f64::from(src_h) * f64::from(target_short)) / f64::from(src_w.max(1))).round() as u32;
+        (target_short, scaled_h.max(target_short))
+    } else {
+        let scaled_w =
+            ((f64::from(src_w) * f64::from(target_short)) / f64::from(src_h.max(1))).round() as u32;
+        (scaled_w.max(target_short), target_short)
+    };
+
+    let resized = imageops::resize(src, new_w, new_h, filter);
+    let crop_x = (new_w - crop_size) / 2;
+    let crop_y = (new_h - crop_size) / 2;
+    imageops::crop_imm(&resized, crop_x, crop_y, crop_size, crop_size).to_image()
+}
+
+fn build_primary_view(rgb: &RgbImage, cfg: PreprocessConfig) -> RgbImage {
+    match cfg.resize_shortest_edge {
+        Some(shortest_edge) => {
+            resize_shortest_edge_and_center_crop(rgb, shortest_edge, cfg.input_size, cfg.resize_filter)
+        }
+        None => imageops::resize(rgb, cfg.input_size, cfg.input_size, cfg.resize_filter),
+    }
+}
+
+/// Generates deterministic `input_size x input_size` RGB views according to the Multi-Crop TTA policy:
+/// - `!tta_enabled`: 1 primary view (direct resize or aspect-preserving shortest-edge + center crop)
+/// - `tta_enabled && min(w, h) >= multi_crop_min_dim`: 5 views (primary view + center
+///   `min_dim×min_dim` + 3 strategic corner/quadrant crops)
+/// - `tta_enabled && min(w, h) < multi_crop_min_dim`: 2 views (primary view + horizontal flip)
+fn generate_tta_views(rgb: &RgbImage, tta_enabled: bool, cfg: PreprocessConfig) -> Vec<RgbImage> {
+    let side = cfg.input_size;
+    let filter = cfg.resize_filter;
+    let primary = build_primary_view(rgb, cfg);
     if !tta_enabled {
-        return vec![full];
+        return vec![primary];
     }
 
     let (w, h) = rgb.dimensions();
     let min_dim = w.min(h);
-    if min_dim >= TTA_MULTI_CROP_MIN_DIM {
+    let multi_crop_min_dim = TTA_MULTI_CROP_MIN_DIM.max(side.saturating_add(side / 3));
+    if min_dim >= multi_crop_min_dim {
         let center_x = (w - min_dim) / 2;
         let center_y = (h - min_dim) / 2;
-        let center_square = crop_and_resize(rgb, center_x, center_y, min_dim, min_dim, filter);
+        let center_square = crop_and_resize(rgb, center_x, center_y, min_dim, min_dim, side, filter);
 
-        let sub_side = ((min_dim * 2) / 3).max(INPUT_IMAGE_SIZE).min(min_dim);
-        let top_left = crop_and_resize(rgb, 0, 0, sub_side, sub_side, filter);
-        let top_right = crop_and_resize(rgb, w - sub_side, 0, sub_side, sub_side, filter);
+        let sub_side = ((min_dim * 2) / 3).max(side).min(min_dim);
+        let top_left = crop_and_resize(rgb, 0, 0, sub_side, sub_side, side, filter);
+        let top_right = crop_and_resize(rgb, w - sub_side, 0, sub_side, sub_side, side, filter);
         let bottom_center = crop_and_resize(
             rgb,
             (w - sub_side) / 2,
             h - sub_side,
             sub_side,
             sub_side,
+            side,
             filter,
         );
 
-        vec![full, center_square, top_left, top_right, bottom_center]
+        vec![primary, center_square, top_left, top_right, bottom_center]
     } else {
-        let flipped = imageops::flip_horizontal(&full);
-        vec![full, flipped]
+        let flipped = imageops::flip_horizontal(&primary);
+        vec![primary, flipped]
     }
 }
 
-/// Converts a `224x224` RGB8 image to an NCHW `f32` tensor (`[1, 3, 224, 224]`) normalized with
-/// `(pixel / 255.0 - mean) / std`.
-fn rgb224_to_nchw_tensor(img: &RgbImage, cfg: PreprocessConfig) -> Vec<f32> {
-    let side = INPUT_IMAGE_SIZE as usize;
+/// Converts a `cfg.input_size x cfg.input_size` RGB8 image to an NCHW `f32` tensor
+/// (`[1, 3, H, W]`) normalized with `(pixel / 255.0 - mean) / std`.
+fn rgb_to_nchw_tensor(img: &RgbImage, cfg: PreprocessConfig) -> Vec<f32> {
+    let side = cfg.input_size as usize;
+    debug_assert_eq!(img.dimensions(), (cfg.input_size, cfg.input_size));
     let plane_len = side * side;
     let mut tensor = vec![0.0f32; 3 * plane_len];
 
@@ -372,6 +490,23 @@ fn rgb224_to_nchw_tensor(img: &RgbImage, cfg: PreprocessConfig) -> Vec<f32> {
         plane_b[idx] = (px[2] as f32 * inv_255 - cfg.mean[2]) / cfg.std[2];
     }
     tensor
+}
+
+/// Builds per-view NCHW `f32` tensors and returns their logical `[N, 3, H, W]` shape
+/// alongside the per-crop `[1, 3, H, W]` tensor buffers.
+fn build_tta_nchw_tensors(
+    rgb: &RgbImage,
+    tta_enabled: bool,
+    cfg: PreprocessConfig,
+) -> ([usize; 4], Vec<Vec<f32>>) {
+    let views = generate_tta_views(rgb, tta_enabled, cfg);
+    let side = cfg.input_size as usize;
+    let shape = [views.len(), 3, side, side];
+    let tensors = views
+        .iter()
+        .map(|view| rgb_to_nchw_tensor(view, cfg))
+        .collect();
+    (shape, tensors)
 }
 
 /// Numerically stable softmax over `logits` computed in `f64` and returned as `f32`.
@@ -576,19 +711,17 @@ pub fn run_onnx_ai_inference(
     let meta = preset_meta(preset);
     let ai_logit_index = match preset {
         AiModelPreset::Custom => custom_ai_logit_index,
-        AiModelPreset::DistilledInt8 | AiModelPreset::SmogyInt8 => meta.ai_logit_index,
+        AiModelPreset::DistilledInt8
+        | AiModelPreset::SmogyInt8
+        | AiModelPreset::DeepfakeV2Int8
+        | AiModelPreset::CommunityForensicsViT => meta.ai_logit_index,
     };
     let cfg = preprocess_config(preset);
 
     let start = Instant::now();
     let rgb = rgba_buffer_to_rgb_image(img)?;
-    let views = generate_tta_views(&rgb, tta_enabled, cfg.resize_filter);
-    let tta_crops = views.len();
-
-    let tensors: Vec<Vec<f32>> = views
-        .iter()
-        .map(|view| rgb224_to_nchw_tensor(view, cfg))
-        .collect();
+    let ([tta_crops, _channels, side, _width], tensors) =
+        build_tta_nchw_tensors(&rgb, tta_enabled, cfg);
 
     let cache = ONNX_RUNTIME_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache
@@ -598,7 +731,6 @@ pub fn run_onnx_ai_inference(
 
     let mut ai_prob_sum = 0.0f64;
     let mut real_prob_sum = 0.0f64;
-    let side = INPUT_IMAGE_SIZE as usize;
 
     for chw_vec in tensors {
         let input_tensor = Tensor::from_array(([1usize, 3, side, side], chw_vec))
@@ -1926,6 +2058,7 @@ mod tests {
     #[test]
     fn model_catalog_urls_logit_indices_and_preprocessing_tensors() {
         let distilled = preset_meta(AiModelPreset::DistilledInt8);
+        assert_eq!(distilled.id, "distilled_int8");
         assert_eq!(distilled.ai_logit_index, 0);
         assert_eq!(distilled.license, "MIT");
         assert_eq!(distilled.size_bytes, 15_258_532);
@@ -1943,6 +2076,7 @@ mod tests {
         );
 
         let smogy = preset_meta(AiModelPreset::SmogyInt8);
+        assert_eq!(smogy.id, "smogy_int8");
         assert_eq!(smogy.ai_logit_index, 0);
         assert_eq!(smogy.license, "CC-BY-NC-4.0");
         assert_eq!(smogy.size_bytes, 93_195_226);
@@ -1958,26 +2092,127 @@ mod tests {
                 "https://hf-mirror.com/onnx-community/SMOGY-Ai-images-detector-ONNX/resolve/main/onnx/model_int8.onnx"
             )
         );
+
+        let deepfake_v2 = preset_meta(AiModelPreset::DeepfakeV2Int8);
+        assert_eq!(deepfake_v2.id, "deepfake_v2_int8");
+        assert_eq!(deepfake_v2.name, "Deepfake Detector v2 (INT8 · 83 MB)");
+        assert_eq!(deepfake_v2.ai_logit_index, 1);
+        assert_eq!(deepfake_v2.license, "Apache-2.0");
+        assert_eq!(deepfake_v2.size_bytes, 87_333_629);
+        assert!((deepfake_v2.approx_mb - 83.3).abs() < 1e-4);
+        assert_eq!(deepfake_v2.local_filename, Some("deepfake_v2_int8.onnx"));
+        assert_eq!(
+            model_download_url(AiModelPreset::DeepfakeV2Int8, false).as_deref(),
+            Some(
+                "https://huggingface.co/onnx-community/Deep-Fake-Detector-v2-Model-ONNX/resolve/main/onnx/model_int8.onnx"
+            )
+        );
+        assert_eq!(
+            model_download_url(AiModelPreset::DeepfakeV2Int8, true).as_deref(),
+            Some(
+                "https://hf-mirror.com/onnx-community/Deep-Fake-Detector-v2-Model-ONNX/resolve/main/onnx/model_int8.onnx"
+            )
+        );
+
+        let cf_vit = preset_meta(AiModelPreset::CommunityForensicsViT);
+        assert_eq!(cf_vit.id, "community_forensics_vit");
+        assert_eq!(cf_vit.name, "CommunityForensics CVPR25 (FP32 · 83 MB)");
+        assert_eq!(cf_vit.ai_logit_index, 0);
+        assert_eq!(cf_vit.license, "MIT");
+        assert_eq!(cf_vit.size_bytes, 87_442_080);
+        assert!((cf_vit.approx_mb - 83.4).abs() < 1e-4);
+        assert_eq!(cf_vit.local_filename, Some("community_forensics_vit.onnx"));
+        assert_eq!(
+            model_download_url(AiModelPreset::CommunityForensicsViT, false).as_deref(),
+            Some(
+                "https://huggingface.co/buildborderless/CommunityForensics-DeepfakeDet-ViT/resolve/main/onnx/model.onnx"
+            )
+        );
+        assert_eq!(
+            model_download_url(AiModelPreset::CommunityForensicsViT, true).as_deref(),
+            Some(
+                "https://hf-mirror.com/buildborderless/CommunityForensics-DeepfakeDet-ViT/resolve/main/onnx/model.onnx"
+            )
+        );
+
+        let custom = preset_meta(AiModelPreset::Custom);
+        assert_eq!(custom.id, "custom_onnx");
+        assert_eq!(custom.ai_logit_index, 0);
         assert_eq!(model_download_url(AiModelPreset::Custom, false), None);
 
-        // Verify exact tensor normalization: [0.5, 0.5, 0.5] vs ImageNet
-        let mut img = RgbImage::new(224, 224);
-        for px in img.pixels_mut() {
+        // Verify PreprocessConfig for all 5 presets
+        let cfg_distilled = preprocess_config(AiModelPreset::DistilledInt8);
+        assert_eq!(cfg_distilled.input_size, 224);
+        assert_eq!(cfg_distilled.resize_shortest_edge, None);
+        assert_eq!(cfg_distilled.resize_filter, FilterType::Triangle);
+        assert_eq!(cfg_distilled.mean, [0.5, 0.5, 0.5]);
+        assert_eq!(cfg_distilled.std, [0.5, 0.5, 0.5]);
+
+        let cfg_deepfake = preprocess_config(AiModelPreset::DeepfakeV2Int8);
+        assert_eq!(cfg_deepfake, cfg_distilled);
+
+        let cfg_smogy = preprocess_config(AiModelPreset::SmogyInt8);
+        assert_eq!(cfg_smogy.input_size, 224);
+        assert_eq!(cfg_smogy.resize_shortest_edge, None);
+        assert_eq!(cfg_smogy.resize_filter, FilterType::CatmullRom);
+        assert_eq!(cfg_smogy.mean, [0.485, 0.456, 0.406]);
+        assert_eq!(cfg_smogy.std, [0.229, 0.224, 0.225]);
+        assert_eq!(preprocess_config(AiModelPreset::Custom), cfg_smogy);
+
+        let cfg_cf = preprocess_config(AiModelPreset::CommunityForensicsViT);
+        assert_eq!(cfg_cf.input_size, 384);
+        assert_eq!(cfg_cf.resize_shortest_edge, Some(440));
+        assert_eq!(cfg_cf.resize_filter, FilterType::CatmullRom);
+        assert_eq!(cfg_cf.mean, [0.48145466, 0.4578275, 0.40821073]);
+        assert_eq!(cfg_cf.std, [0.26862954, 0.261_302_6, 0.275_777_1]);
+
+        // Verify exact tensor normalization: [0.5, 0.5, 0.5], ImageNet, and CLIP 384x384
+        let mut img224 = RgbImage::new(224, 224);
+        for px in img224.pixels_mut() {
             *px = Rgb([255, 128, 0]);
         }
-        let plane = 224 * 224;
+        let plane224 = 224 * 224;
 
-        let t_distilled = rgb224_to_nchw_tensor(&img, preprocess_config(AiModelPreset::DistilledInt8));
-        assert_eq!(t_distilled.len(), 3 * plane);
+        let t_distilled = rgb_to_nchw_tensor(&img224, cfg_distilled);
+        assert_eq!(t_distilled.len(), 3 * plane224);
         assert!((t_distilled[0] - 1.0).abs() < 1e-5); // (1.0 - 0.5) / 0.5
-        assert!((t_distilled[plane] - ((128.0 / 255.0 - 0.5) / 0.5)).abs() < 1e-5);
-        assert!((t_distilled[2 * plane] - (-1.0)).abs() < 1e-5); // (0.0 - 0.5) / 0.5
+        assert!((t_distilled[plane224] - ((128.0 / 255.0 - 0.5) / 0.5)).abs() < 1e-5);
+        assert!((t_distilled[2 * plane224] - (-1.0)).abs() < 1e-5); // (0.0 - 0.5) / 0.5
 
-        let t_smogy = rgb224_to_nchw_tensor(&img, preprocess_config(AiModelPreset::SmogyInt8));
-        assert_eq!(t_smogy.len(), 3 * plane);
+        let t_deepfake = rgb_to_nchw_tensor(&img224, cfg_deepfake);
+        assert_eq!(t_deepfake, t_distilled);
+
+        let t_smogy = rgb_to_nchw_tensor(&img224, cfg_smogy);
+        assert_eq!(t_smogy.len(), 3 * plane224);
         assert!((t_smogy[0] - ((1.0 - 0.485) / 0.229)).abs() < 1e-5);
-        assert!((t_smogy[plane] - ((128.0 / 255.0 - 0.456) / 0.224)).abs() < 1e-5);
-        assert!((t_smogy[2 * plane] - ((0.0 - 0.406) / 0.225)).abs() < 1e-5);
+        assert!((t_smogy[plane224] - ((128.0 / 255.0 - 0.456) / 0.224)).abs() < 1e-5);
+        assert!((t_smogy[2 * plane224] - ((0.0 - 0.406) / 0.225)).abs() < 1e-5);
+
+        let mut img384 = RgbImage::new(384, 384);
+        for px in img384.pixels_mut() {
+            *px = Rgb([255, 128, 0]);
+        }
+        let plane384 = 384 * 384;
+        let t_cf = rgb_to_nchw_tensor(&img384, cfg_cf);
+        assert_eq!(t_cf.len(), 3 * plane384);
+        assert!((t_cf[0] - ((1.0 - 0.48145466) / 0.26862954)).abs() < 1e-5);
+        assert!((t_cf[plane384] - ((128.0 / 255.0 - 0.4578275) / 0.261_302_6)).abs() < 1e-5);
+        assert!((t_cf[2 * plane384] - ((0.0 - 0.40821073) / 0.275_777_1)).abs() < 1e-5);
+
+        // Verify serde backwards-compatibility & roundtrip for all 5 presets
+        for preset in [
+            AiModelPreset::DistilledInt8,
+            AiModelPreset::SmogyInt8,
+            AiModelPreset::DeepfakeV2Int8,
+            AiModelPreset::CommunityForensicsViT,
+            AiModelPreset::Custom,
+        ] {
+            let encoded = serde_json::to_string(&preset).unwrap();
+            let decoded: AiModelPreset = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, preset);
+        }
+        let fallback: AiModelPreset = serde_json::from_str("\"FutureUnknownPreset\"").unwrap();
+        assert_eq!(fallback, AiModelPreset::DistilledInt8);
     }
 
     #[test]
@@ -1999,50 +2234,114 @@ mod tests {
         assert!((sum - 1.0).abs() < 1e-6);
         assert!(mc[0] > mc[1] && mc[1] > mc[2]);
 
-        // Custom AI logit index extraction
+        // 2-logit extraction with ai_logit_index=0 (DistilledInt8 / SmogyInt8: [ai, real])
         let (ai0, real0) = extract_ai_real_probs(&[3.0, -1.0], 0).unwrap();
         assert!(ai0 > 0.95 && real0 < 0.05);
-        let (ai1, real1) = extract_ai_real_probs(&[3.0, -1.0], 1).unwrap();
-        assert!(ai1 < 0.05 && real1 > 0.95);
+        assert!((ai0 + real0 - 1.0).abs() < 1e-6);
 
-        // Single-logit sigmoid fallback
-        let (ai_sig, real_sig) = extract_ai_real_probs(&[0.0], 0).unwrap();
-        assert!((ai_sig - 0.5).abs() < 1e-6);
-        assert!((real_sig - 0.5).abs() < 1e-6);
+        // 2-logit extraction with ai_logit_index=1 (DeepfakeV2Int8: [real, fake])
+        let (ai1_real_high, real1_real_high) = extract_ai_real_probs(&[3.0, -1.0], 1).unwrap();
+        assert!(ai1_real_high < 0.05 && real1_real_high > 0.95);
+        assert!((ai1_real_high + real1_real_high - 1.0).abs() < 1e-6);
+
+        let (ai1_fake_high, real1_fake_high) = extract_ai_real_probs(&[-1.5, 2.5], 1).unwrap();
+        assert!(ai1_fake_high > 0.98 && real1_fake_high < 0.02);
+        assert!((ai1_fake_high + real1_fake_high - 1.0).abs() < 1e-6);
+
+        // 1-logit sigmoid extraction (CommunityForensicsViT: [logit] with ai_logit_index=0)
+        let (ai_sig0, real_sig0) = extract_ai_real_probs(&[0.0], 0).unwrap();
+        assert!((ai_sig0 - 0.5).abs() < 1e-6);
+        assert!((real_sig0 - 0.5).abs() < 1e-6);
+
+        let (ai_sig_pos, real_sig_pos) = extract_ai_real_probs(&[4.0], 0).unwrap();
+        assert!(ai_sig_pos > 0.98 && real_sig_pos < 0.02);
+        assert!((ai_sig_pos + real_sig_pos - 1.0).abs() < 1e-6);
+
+        let (ai_sig_neg, real_sig_neg) = extract_ai_real_probs(&[-4.0], 0).unwrap();
+        assert!(ai_sig_neg < 0.02 && real_sig_neg > 0.98);
+        assert!((ai_sig_neg + real_sig_neg - 1.0).abs() < 1e-6);
+
+        let (ai_sig_hi, real_sig_hi) = extract_ai_real_probs(&[100.0], 0).unwrap();
+        assert!((ai_sig_hi - 1.0).abs() < 1e-6 && real_sig_hi.abs() < 1e-6);
+
+        let (ai_sig_lo, real_sig_lo) = extract_ai_real_probs(&[-100.0], 0).unwrap();
+        assert!(ai_sig_lo.abs() < 1e-6 && (real_sig_lo - 1.0).abs() < 1e-6);
 
         // Invalid inputs
         assert!(softmax(&[]).is_err());
         assert!(softmax(&[f32::NAN, 1.0]).is_err());
         assert!(extract_ai_real_probs(&[1.0, 2.0], 2).is_err());
+        assert!(extract_ai_real_probs(&[1.0], 1).is_err());
     }
 
     #[test]
-    fn tta_view_generator_produces_expected_crop_counts_and_sizes() {
+    fn tta_view_generator_and_tensor_builder_produce_expected_shapes() {
         let large = RgbImage::from_fn(512, 512, |x, y| {
             Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
         });
         let small = RgbImage::from_fn(200, 200, |x, y| Rgb([x as u8, y as u8, 128]));
 
-        // Disabled -> 1 view
-        let v_disabled = generate_tta_views(&large, false, FilterType::Triangle);
-        assert_eq!(v_disabled.len(), 1);
-        assert_eq!(v_disabled[0].dimensions(), (224, 224));
+        // DeepfakeV2Int8 (224x224)
+        let cfg_df = preprocess_config(AiModelPreset::DeepfakeV2Int8);
+        let (shape_df_single, tensors_df_single) = build_tta_nchw_tensors(&large, false, cfg_df);
+        assert_eq!(shape_df_single, [1, 3, 224, 224]);
+        assert_eq!(tensors_df_single.len(), 1);
+        assert_eq!(tensors_df_single[0].len(), 3 * 224 * 224);
 
-        // Enabled on >= 320 -> 5 views
-        let v_large = generate_tta_views(&large, true, FilterType::CatmullRom);
-        assert_eq!(v_large.len(), 5);
-        for v in &v_large {
-            assert_eq!(v.dimensions(), (224, 224));
+        let (shape_df_tta, tensors_df_tta) = build_tta_nchw_tensors(&large, true, cfg_df);
+        assert_eq!(shape_df_tta, [5, 3, 224, 224]);
+        assert_eq!(tensors_df_tta.len(), 5);
+        for t in &tensors_df_tta {
+            assert_eq!(t.len(), 3 * 224 * 224);
         }
         // Top-left and top-right crops should differ on non-uniform gradient image
-        assert_ne!(v_large[2].as_raw(), v_large[3].as_raw());
+        assert_ne!(tensors_df_tta[2], tensors_df_tta[3]);
 
-        // Enabled on < 320 -> 2 views (original + horizontal flip)
-        let v_small = generate_tta_views(&small, true, FilterType::Triangle);
-        assert_eq!(v_small.len(), 2);
-        assert_eq!(v_small[0].dimensions(), (224, 224));
-        assert_eq!(v_small[1].dimensions(), (224, 224));
-        assert_ne!(v_small[0].as_raw(), v_small[1].as_raw());
+        let (shape_df_small, tensors_df_small) = build_tta_nchw_tensors(&small, true, cfg_df);
+        assert_eq!(shape_df_small, [2, 3, 224, 224]);
+        assert_eq!(tensors_df_small.len(), 2);
+        assert_ne!(tensors_df_small[0], tensors_df_small[1]);
+
+        // CommunityForensicsViT (384x384, shortest_edge=440 + center crop)
+        let cfg_cf = preprocess_config(AiModelPreset::CommunityForensicsViT);
+        let (shape_cf_single, tensors_cf_single) = build_tta_nchw_tensors(&large, false, cfg_cf);
+        assert_eq!(shape_cf_single, [1, 3, 384, 384]);
+        assert_eq!(tensors_cf_single.len(), 1);
+        assert_eq!(tensors_cf_single[0].len(), 3 * 384 * 384);
+
+        let (shape_cf_tta, tensors_cf_tta) = build_tta_nchw_tensors(&large, true, cfg_cf);
+        assert_eq!(shape_cf_tta, [5, 3, 384, 384]);
+        assert_eq!(tensors_cf_tta.len(), 5);
+        for t in &tensors_cf_tta {
+            assert_eq!(t.len(), 3 * 384 * 384);
+        }
+        assert_ne!(tensors_cf_tta[2], tensors_cf_tta[3]);
+
+        // Image smaller than 384 multi-crop threshold (512) -> 2 views (primary + horizontal flip)
+        let medium = RgbImage::from_fn(400, 400, |x, y| {
+            Rgb([(x % 256) as u8, (y % 256) as u8, 64])
+        });
+        let (shape_cf_med, tensors_cf_med) = build_tta_nchw_tensors(&medium, true, cfg_cf);
+        assert_eq!(shape_cf_med, [2, 3, 384, 384]);
+        assert_eq!(tensors_cf_med.len(), 2);
+        assert_ne!(tensors_cf_med[0], tensors_cf_med[1]);
+
+        // Aspect-preserving shortest-edge resize (440) + center crop (384x384):
+        // On an 880x440 image where the middle 440x440 region is pure green and the left/right
+        // 220px bands are pure red, resizing shortest edge -> 440 yields 880x440 and center-cropping
+        // 384x384 yields pure green (no red bands squashed in).
+        let wide = RgbImage::from_fn(880, 440, |x, _y| {
+            if (220..660).contains(&x) {
+                Rgb([0, 255, 0])
+            } else {
+                Rgb([255, 0, 0])
+            }
+        });
+        let cf_views = generate_tta_views(&wide, false, cfg_cf);
+        assert_eq!(cf_views.len(), 1);
+        assert_eq!(cf_views[0].dimensions(), (384, 384));
+        assert_eq!(*cf_views[0].get_pixel(0, 0), Rgb([0, 255, 0]));
+        assert_eq!(*cf_views[0].get_pixel(383, 383), Rgb([0, 255, 0]));
     }
 
     #[test]

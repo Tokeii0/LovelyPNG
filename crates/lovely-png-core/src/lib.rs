@@ -1,5 +1,9 @@
 pub mod ai_detect;
 pub mod apng;
+pub mod authenticity;
+pub mod authenticity_c2pa;
+pub mod authenticity_container;
+pub mod authenticity_tamper;
 pub mod carving;
 pub mod color_lab;
 pub mod decoder;
@@ -20,6 +24,38 @@ pub use ai_detect::{
     render_ai_visual_overlay, strip_all_ai_traces, AiCanvasVisualMode, AiDetectionReport,
     AiEvidenceItem, AiEvidenceKind, AiEvidenceStrength, AiSignalScores, AiStripSummary, AiVerdict,
     C2paInfo, ImageSourceFormat, NationalAigcInfo, NeuralModelResult, StealthWatermarkInfo,
+};
+pub use authenticity::{
+    analyze_authenticity_generic, analyze_authenticity_png, export_authenticity_report_html,
+    export_authenticity_report_json, fuse_authenticity_neural, parse_timestamp_to_epoch_secs,
+    refresh_authenticity_ela, AuthenticityReport, AuthenticityVerdict, ContradictionFinding,
+    ContradictionSeverity, EvidenceTier, FileContextHint, PillarStatus, PillarSummary,
+    ProvenanceNode, ProvenanceStageKind, TimelineAnomaly, TimelineEvent, ToolCategory,
+    ToolFingerprint, TransmissionPathReport, TransmissionPlatformHint,
+};
+pub use authenticity_c2pa::{
+    analyze_c2pa_bytes, analyze_c2pa_full, decode_cbor, decode_cbor_prefix,
+    detect_extended_platform_signatures, extract_jumbf_from_container, hex_encode,
+    parse_cose_sign1_certificate, parse_jumbf_boxes, probe_invisible_watermark_dwtdct, sha256,
+    sha384, sha512, ByteRange, C2paActionItem, C2paCertificateInfo, C2paFullReport,
+    C2paGeneratorInfo, C2paHashStatus, C2paIngredientItem, C2paManifestDetail, CborError,
+    CborValue, ExtractedJumbfContainer, InvisibleWatermarkFinding, JumbfBox, JumbfDesc,
+    PlatformRegion, PlatformSignatureHit, Sha256Hasher, Sha384Hasher, Sha512Hasher,
+    SignatureStrength, WatermarkConfidenceTier,
+};
+pub use authenticity_container::{
+    analyze_codec_fingerprint, detect_format_magic, inspect_container_forensics,
+    inspect_file_magic, parse_deep_exif, parse_iptc_and_8bim, parse_structured_xmp,
+    CodecFingerprintReport, ContainerForensicsReport, DeepExifInfo, DetectedFileFormat,
+    GpsCoordinates, Iptc8bimInfo, JpegCodecFingerprint, JpegQuantTable, MagicInspectionReport,
+    PhotoshopResourceEntry, PngCodecFingerprint, PolyglotTrailingInfo, StructuredXmpInfo,
+    XmpHistoryEntry,
+};
+pub use authenticity_tamper::{
+    analyze_ela, analyze_jpeg_block_grid, compare_exif_thumbnail, detect_copy_move,
+    render_block_grid_overlay, render_copy_move_overlay, render_ela_overlay, BlockGridReport,
+    CopyMoveMatch, CopyMoveReport, ElaReport, ExifThumbnailReport, TamperRegion,
+    DEFAULT_ELA_QUALITY, DEFAULT_ELA_SCALE,
 };
 pub use carving::*;
 pub use decoder::{

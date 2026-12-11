@@ -1,19 +1,24 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{RenderImage, Window};
 use lovely_png_core::ai_detect::{AiCanvasVisualMode, AiDetectionReport};
 use lovely_png_core::forensics::{CustomLsbConfig, CustomLsbResult, DeepSearchReport};
 use lovely_png_core::similarity::{SimilarityAlignMode, SimilarityReport, SimilarityVerdict};
 use lovely_png_core::{
-    CandidateSource, ChannelView, ChunkCategory, ChunkId, ChunkType, ColorType, CoreError,
-    DecodeOutput, DeepSearchFinding, DeepSearchTarget, DimensionCandidate, EditSafetyMode,
-    IhdrInfo, ImageSourceFormat, PixelInspectorSample, PngChunk, PngDocument, PresetBlockKind,
-    PreviewOptions, RepairActionLog, RgbaImageBuffer, StegoOverlayVisualMode,
-    apply_dimension_candidate, apply_preset_block_to_doc, decode_document, diagnose_png_repair,
-    encode_rgba_to_png_bytes, generate_sample_png, list_preset_blocks, list_sample_presets,
-    render_diff_heatmap, scanline_stride_bytes, transfer_chunk_to_doc,
+    AuthenticityReport, CandidateSource, ChannelView, ChunkCategory, ChunkId, ChunkType,
+    ColorType, CoreError, DEFAULT_ELA_QUALITY, DEFAULT_ELA_SCALE, DecodeOutput, DeepSearchFinding,
+    DeepSearchTarget, DimensionCandidate, EditSafetyMode, FileContextHint, IhdrInfo,
+    ImageSourceFormat, NeuralModelResult, PixelInspectorSample, PngChunk, PngDocument,
+    PresetBlockKind, PreviewOptions, RepairActionLog, RgbaImageBuffer, StegoOverlayVisualMode,
+    analyze_authenticity_generic, analyze_authenticity_png, apply_dimension_candidate,
+    apply_preset_block_to_doc, compute_crc, decode_document, diagnose_png_repair,
+    encode_rgba_to_png_bytes, fuse_authenticity_neural, fuse_neural_result, generate_sample_png,
+    list_preset_blocks, list_sample_presets, refresh_authenticity_ela, render_ai_visual_overlay,
+    render_block_grid_overlay, render_copy_move_overlay, render_diff_heatmap, render_ela_overlay,
+    scanline_stride_bytes, transfer_chunk_to_doc,
 };
 
 use crate::components::thumbnail::rgba_to_render_image;
@@ -103,6 +108,267 @@ impl ToolRailTab {
             ExpertInspectorTab::Structured | ExpertInspectorTab::Hex => Self::Blocks,
         }
     }
+
+    /// Short localized display label for this icon rail tab.
+    #[allow(dead_code)]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Blocks => "块管理",
+            Self::Privacy => "元数据与隐私",
+            Self::Palette => "色彩与调色板",
+            Self::Optimize => "优化与动图",
+            Self::Forensics => "深度分析",
+            Self::AiDetect => "真伪取证",
+            Self::Repair => "智能修复",
+        }
+    }
+
+    /// Short English display label for this icon rail tab.
+    #[allow(dead_code)]
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Blocks => "Chunks",
+            Self::Privacy => "Metadata",
+            Self::Palette => "Palette",
+            Self::Optimize => "Optimize & APNG",
+            Self::Forensics => "Deep Analysis",
+            Self::AiDetect => "Forensics",
+            Self::Repair => "Smart Repair",
+        }
+    }
+
+    /// Detailed localized hover tooltip for this icon rail tab.
+    #[allow(dead_code)]
+    pub const fn tooltip_zh(self) -> &'static str {
+        match self {
+            Self::Blocks => "块管理",
+            Self::Privacy => "元数据与隐私",
+            Self::Palette => "色彩与调色板",
+            Self::Optimize => "优化与动图",
+            Self::Forensics => "深度分析",
+            Self::AiDetect => "真伪取证 · AI 识别 · 溯源分析",
+            Self::Repair => "智能修复",
+        }
+    }
+
+    /// Detailed English hover tooltip for this icon rail tab.
+    #[allow(dead_code)]
+    pub const fn tooltip_en(self) -> &'static str {
+        match self {
+            Self::Blocks => "Chunks",
+            Self::Privacy => "Metadata & Privacy",
+            Self::Palette => "Color & Palette",
+            Self::Optimize => "Optimize & APNG",
+            Self::Forensics => "Deep Analysis",
+            Self::AiDetect => "Forensics · AI & Provenance",
+            Self::Repair => "Smart Repair",
+        }
+    }
+}
+
+/// Sub-tab inside the Authenticity Forensics side drawer (`ToolRailTab::AiDetect`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AuthenticitySubTab {
+    #[default]
+    Overview,
+    TamperCanvas,
+    Provenance,
+    AiModels,
+}
+
+#[allow(dead_code)]
+impl AuthenticitySubTab {
+    pub const ALL: &'static [AuthenticitySubTab] = &[
+        AuthenticitySubTab::Overview,
+        AuthenticitySubTab::TamperCanvas,
+        AuthenticitySubTab::Provenance,
+        AuthenticitySubTab::AiModels,
+    ];
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Overview => "总览与矛盾",
+            Self::TamperCanvas => "篡改画布",
+            Self::Provenance => "溯源链路",
+            Self::AiModels => "AI 与模型",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::TamperCanvas => "Tamper Canvas",
+            Self::Provenance => "Provenance",
+            Self::AiModels => "AI & Models",
+        }
+    }
+}
+
+/// Active tab inside the full-width Authenticity Forensics Workbench modal.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AuthenticityModalTab {
+    #[default]
+    ChainAndTimeline,
+    ContradictionsAndTamper,
+    MetadataAndC2pa,
+}
+
+#[allow(dead_code)]
+impl AuthenticityModalTab {
+    pub const ALL: &'static [AuthenticityModalTab] = &[
+        AuthenticityModalTab::ChainAndTimeline,
+        AuthenticityModalTab::ContradictionsAndTamper,
+        AuthenticityModalTab::MetadataAndC2pa,
+    ];
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::ChainAndTimeline => "溯源链与时间线",
+            Self::ContradictionsAndTamper => "矛盾与局部篡改",
+            Self::MetadataAndC2pa => "元数据与 C2PA 凭证",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::ChainAndTimeline => "Chain & Timeline",
+            Self::ContradictionsAndTamper => "Contradictions & Tamper",
+            Self::MetadataAndC2pa => "Metadata & C2PA",
+        }
+    }
+}
+
+/// Visual forensic overlay rendered on the main canvas for local tamper and AI inspection.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ForensicCanvasOverlay {
+    #[default]
+    None,
+    Ela,
+    BlockGrid,
+    CopyMove,
+    PatchHeatmap,
+    NoiseResidual,
+    FftSpectrum,
+}
+
+#[allow(dead_code)]
+impl ForensicCanvasOverlay {
+    pub const ACTIVE_MODES: &'static [ForensicCanvasOverlay] = &[
+        ForensicCanvasOverlay::Ela,
+        ForensicCanvasOverlay::BlockGrid,
+        ForensicCanvasOverlay::CopyMove,
+        ForensicCanvasOverlay::PatchHeatmap,
+        ForensicCanvasOverlay::NoiseResidual,
+        ForensicCanvasOverlay::FftSpectrum,
+    ];
+
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub const fn to_ai_visual_mode(self) -> Option<AiCanvasVisualMode> {
+        match self {
+            Self::PatchHeatmap => Some(AiCanvasVisualMode::PatchHeatmap),
+            Self::NoiseResidual => Some(AiCanvasVisualMode::NoiseResidual),
+            Self::FftSpectrum => Some(AiCanvasVisualMode::FftSpectrum),
+            Self::None | Self::Ela | Self::BlockGrid | Self::CopyMove => None,
+        }
+    }
+
+    pub const fn from_ai_visual_mode(mode: AiCanvasVisualMode) -> Self {
+        match mode {
+            AiCanvasVisualMode::PatchHeatmap => Self::PatchHeatmap,
+            AiCanvasVisualMode::NoiseResidual => Self::NoiseResidual,
+            AiCanvasVisualMode::FftSpectrum => Self::FftSpectrum,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::None => "原图",
+            Self::Ela => "ELA 误差热图",
+            Self::BlockGrid => "8×8 网格与幽灵",
+            Self::CopyMove => "复制移动克隆",
+            Self::PatchHeatmap => "局部异常热力图",
+            Self::NoiseResidual => "高频噪声残差",
+            Self::FftSpectrum => "2D 频谱图",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::None => "Original",
+            Self::Ela => "ELA Error Map",
+            Self::BlockGrid => "8x8 Grid & Ghost",
+            Self::CopyMove => "Copy-Move Clones",
+            Self::PatchHeatmap => "Patch Heatmap",
+            Self::NoiseResidual => "Noise Residual",
+            Self::FftSpectrum => "2D FFT Spectrum",
+        }
+    }
+
+    pub const fn guide_zh(self) -> &'static str {
+        match self {
+            Self::None => "显示原始图像画面，不叠加取证热力图。",
+            Self::Ela => {
+                "高亮亮斑表示该区域与周围压缩误差等级不一致，常见于局部拼接、涂改或后贴文字。"
+            }
+            Self::BlockGrid => {
+                "叠加 8×8 JPEG 宏块相位与多质量幽灵差异，偏离常规网格或局部块异常提示二次压缩或裁剪。"
+            }
+            Self::CopyMove => {
+                "高亮配对连线标出画面内部高度相似的复制粘贴纹理块，辅助识别克隆修图痕迹。"
+            }
+            Self::PatchHeatmap => {
+                "暖琥珀至珊瑚红区域表示局部噪声与纹理统计显著偏离整图基线，深蓝灰区域表示分布平稳。"
+            }
+            Self::NoiseResidual => {
+                "青白高亮显示像素级高频细节与颗粒分布，实拍通常颗粒均匀，过度平滑或合成拼接处会呈暗斑。"
+            }
+            Self::FftSpectrum => {
+                "中心为低频亮度、外围为高频纹理，琥珀色圆环标出偏离中心轴的周期性上采样尖峰。"
+            }
+        }
+    }
+
+    pub const fn guide_en(self) -> &'static str {
+        match self {
+            Self::None => "Displays the original image without a forensic overlay.",
+            Self::Ela => {
+                "Bright spots reveal regions with different JPEG recompression error levels, indicating local splicing or retouching."
+            }
+            Self::BlockGrid => {
+                "Visualizes 8x8 JPEG macroblock phase alignment and multi-quality Ghost divergence to surface cropping or double compression."
+            }
+            Self::CopyMove => {
+                "Highlights matched source and destination regions copied within the same image."
+            }
+            Self::PatchHeatmap => {
+                "Amber-to-coral regions highlight blocks whose noise and texture statistics deviate from the image baseline."
+            }
+            Self::NoiseResidual => {
+                "Cyan-white highlights high-frequency micro-noise; natural photos show even grain while over-smoothed areas stay dark."
+            }
+            Self::FftSpectrum => {
+                "Center represents low frequencies and edges high frequencies; amber rings mark off-axis periodic upsampler peaks."
+            }
+        }
+    }
+}
+
+/// Deferred shell-level actions requested by child views (`ExpertInspectorView`,
+/// `AuthenticityModalView`, `CanvasView`) and executed by `LovelyPngApp`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingAppAction {
+    ExportAuthenticityHtml,
+    ExportAuthenticityJson,
+    RunAuthenticityOnnxInference,
+    DownloadAuthenticityOnnxModel,
+    PickCustomOnnxModel,
 }
 
 /// Active editor tab inside the Dedicated Chunk Editor Modal.
@@ -493,6 +759,120 @@ fn title_with_png_extension(title: &str) -> String {
     }
 }
 
+/// Formats UTC Unix epoch seconds as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`) using Howard Hinnant's
+/// pure-Rust civil-from-days conversion.
+pub fn format_epoch_secs_utc(epoch_secs: i64) -> String {
+    let days = epoch_secs.div_euclid(86_400);
+    let sod = epoch_secs.rem_euclid(86_400) as u64;
+    let hour = (sod / 3_600) as u8;
+    let minute = ((sod % 3_600) / 60) as u8;
+    let second = (sod % 60) as u8;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Formats a `SystemTime` as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_system_time_utc(time: SystemTime) -> Option<String> {
+    let epoch_secs: i64 = match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok()?,
+        Err(e) => {
+            let secs = i64::try_from(e.duration().as_secs()).ok()?;
+            if e.duration().subsec_nanos() > 0 {
+                -(secs.checked_add(1)?)
+            } else {
+                -secs
+            }
+        }
+    };
+    Some(format_epoch_secs_utc(epoch_secs))
+}
+
+/// Captures OS filesystem metadata (`file_name`, `file_size`, `os_created_utc`, `os_modified_utc`)
+/// for a local file path, preserving the exact original filename (including spoofed extensions).
+pub fn file_context_from_path(path: &Path, fallback_size: Option<u64>) -> FileContextHint {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
+    let meta = std::fs::metadata(path).ok();
+    let file_size = meta.as_ref().map(|m| m.len()).or(fallback_size);
+    let os_created_utc = meta
+        .as_ref()
+        .and_then(|m| m.created().ok())
+        .and_then(format_system_time_utc);
+    let os_modified_utc = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(format_system_time_utc);
+    FileContextHint {
+        file_name,
+        file_size,
+        os_created_utc,
+        os_modified_utc,
+    }
+}
+
+fn compute_tab_content_fingerprint(tab: &DocumentTab) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    if tab.is_png() {
+        tab.doc.signature_valid.hash(&mut hasher);
+        tab.doc.chunks.len().hash(&mut hasher);
+        for chunk in &tab.doc.chunks {
+            chunk.id.hash(&mut hasher);
+            chunk.chunk_type.0.hash(&mut hasher);
+            chunk.crc.hash(&mut hasher);
+            chunk.crc_valid.hash(&mut hasher);
+            chunk.data.len().hash(&mut hasher);
+            compute_crc(&chunk.chunk_type.0, &chunk.data).hash(&mut hasher);
+        }
+        tab.doc.trailing_data.len().hash(&mut hasher);
+        compute_crc(b"TRAI", &tab.doc.trailing_data).hash(&mut hasher);
+    } else {
+        std::mem::discriminant(&tab.source_format).hash(&mut hasher);
+        if let Some(bytes) = tab.raw_source_bytes.as_deref() {
+            bytes.len().hash(&mut hasher);
+            compute_crc(b"GENI", bytes).hash(&mut hasher);
+        } else if let Some(dec) = tab.mod_decode.as_ref() {
+            dec.image.width.hash(&mut hasher);
+            dec.image.height.hash(&mut hasher);
+            dec.image.pixels.len().hash(&mut hasher);
+            compute_crc(b"RGBA", &dec.image.pixels).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Per-tab cached 8-pillar Authenticity Forensics report and rendered tamper overlay buffers.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct AuthenticityTabCache {
+    pub revision: u64,
+    pub doc_fingerprint: u64,
+    pub has_decoded_image: bool,
+    pub neural_config_key: String,
+    pub neural_running: bool,
+    pub neural_error: Option<String>,
+    pub ela_quality: u8,
+    pub ela_scale: f32,
+    pub report: AuthenticityReport,
+    pub cached_ela_rgba: Option<RgbaImageBuffer>,
+    pub cached_block_grid_rgba: Option<RgbaImageBuffer>,
+    pub cached_copy_move_rgba: Option<RgbaImageBuffer>,
+}
+
 /// Per-tab cached AI detection report and drawer UI state (persists across tab switches).
 #[allow(dead_code)]
 #[derive(Clone)]
@@ -568,6 +948,8 @@ pub struct DocumentTab {
     pub file_path: Option<PathBuf>,
     /// Original container format (`Png` for full chunk-editable tabs; `Jpeg`/`Webp`/etc. for generic image tabs).
     pub source_format: ImageSourceFormat,
+    /// External filesystem metadata hint (original filename, byte size, OS created/modified UTC).
+    pub file_context: FileContextHint,
     pub is_sample: bool,
     pub dirty: bool,
 
@@ -601,6 +983,23 @@ pub struct DocumentTab {
     /// Per-tab cached AI detection report and drawer toggle state (survives tab switches).
     #[allow(dead_code)]
     pub ai_detect_cache: Option<AiDetectTabCache>,
+    /// Per-tab cached 8-pillar Authenticity Forensics report and rendered tamper overlays.
+    #[allow(dead_code)]
+    pub authenticity_cache: Option<AuthenticityTabCache>,
+    /// Active sub-tab in the Authenticity Forensics drawer (persists per tab).
+    #[allow(dead_code)]
+    pub authenticity_subtab: AuthenticitySubTab,
+    /// Active forensic visual overlay rendered on the main canvas (persists per tab).
+    #[allow(dead_code)]
+    pub forensic_overlay: ForensicCanvasOverlay,
+    /// Per-tab ELA JPEG re-compression quality parameter (`50..=98`, default `90`).
+    #[allow(dead_code)]
+    pub ela_quality: u8,
+    /// Per-tab ELA visual amplification scale (`1.0..=40.0`, default `15.0`).
+    #[allow(dead_code)]
+    pub ela_scale: f32,
+    /// Monotonic document-content revision (bumped only on document edits, never on overlay toggles).
+    pub content_revision: u64,
     /// Per-tab Stegsolve-style custom LSB extraction configuration.
     #[allow(dead_code)]
     pub custom_lsb_config: CustomLsbConfig,
@@ -665,11 +1064,20 @@ impl DocumentTab {
         doc: PngDocument,
     ) -> Self {
         let initial_chunk = doc.chunks.first().map(|c| c.id);
+        let title_str = title.into();
+        let file_context = match file_path.as_deref() {
+            Some(path) => file_context_from_path(path, None),
+            None => FileContextHint {
+                file_name: Some(title_str.clone()),
+                ..FileContextHint::default()
+            },
+        };
         Self {
             id,
-            title: title.into(),
+            title: title_str,
             file_path,
             source_format: ImageSourceFormat::Png,
+            file_context,
             is_sample,
             dirty: false,
 
@@ -692,6 +1100,12 @@ impl DocumentTab {
             stego_spotlight: None,
             deep_search_cache: None,
             ai_detect_cache: None,
+            authenticity_cache: None,
+            authenticity_subtab: AuthenticitySubTab::Overview,
+            forensic_overlay: ForensicCanvasOverlay::None,
+            ela_quality: DEFAULT_ELA_QUALITY,
+            ela_scale: DEFAULT_ELA_SCALE,
+            content_revision: 1,
             custom_lsb_config: CustomLsbConfig::default(),
             custom_lsb_result: None,
             last_repair_actions: Vec::new(),
@@ -735,8 +1149,10 @@ impl DocumentTab {
 
     /// Invalidates per-tab derived forensics caches and canvas spotlight when `self.doc` changes.
     fn invalidate_forensics_caches(&mut self) {
+        self.content_revision = self.content_revision.saturating_add(1);
         self.deep_search_cache = None;
         self.ai_detect_cache = None;
+        self.authenticity_cache = None;
         self.custom_lsb_result = None;
         self.compare_similarity_summary = None;
         self.clear_stego_spotlight();
@@ -847,6 +1263,7 @@ impl DocumentTab {
             if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
                 self.title = name.to_string();
             }
+            self.file_context = file_context_from_path(&path, Some(self.estimated_disk_size() as u64));
             self.file_path = Some(path);
             self.is_sample = false;
         }
@@ -965,12 +1382,20 @@ impl DocumentTab {
         }
     }
 
-    /// Resets `CanvasOverlayMode::AiVisual(_)` back to `CanvasOverlayMode::Normal` and marks dirty
-    /// without clearing `ai_detect_cache`.
+    /// Resets `CanvasOverlayMode::AiVisual(_)` and `ForensicCanvasOverlay` back to normal
+    /// and marks dirty without clearing `ai_detect_cache` or `authenticity_cache`.
     #[allow(dead_code)]
     pub fn clear_ai_visual_overlay(&mut self) {
+        let mut dirty = false;
         if matches!(self.overlay_mode, CanvasOverlayMode::AiVisual(_)) {
             self.overlay_mode = CanvasOverlayMode::Normal;
+            dirty = true;
+        }
+        if self.forensic_overlay != ForensicCanvasOverlay::None {
+            self.forensic_overlay = ForensicCanvasOverlay::None;
+            dirty = true;
+        }
+        if dirty {
             self.mark_dirty_render();
         }
     }
@@ -1410,6 +1835,10 @@ impl GlobalUiPrefs {
             .as_str()
         {
             "smogy_int8" | "smogy" => AiModelPreset::SmogyInt8,
+            "deepfake_v2_int8" | "deepfake_v2" | "deepfake" => AiModelPreset::DeepfakeV2Int8,
+            "community_forensics_vit" | "community_forensics" | "commfor" => {
+                AiModelPreset::CommunityForensicsViT
+            }
             "custom_onnx" | "custom" => AiModelPreset::Custom,
             _ => AiModelPreset::DistilledInt8,
         };
@@ -1445,6 +1874,8 @@ impl GlobalUiPrefs {
             ai_model_preset: match self.ai_model_preset {
                 AiModelPreset::DistilledInt8 => "distilled_int8".to_string(),
                 AiModelPreset::SmogyInt8 => "smogy_int8".to_string(),
+                AiModelPreset::DeepfakeV2Int8 => "deepfake_v2_int8".to_string(),
+                AiModelPreset::CommunityForensicsViT => "community_forensics_vit".to_string(),
                 AiModelPreset::Custom => "custom_onnx".to_string(),
             },
             ai_use_cn_mirror: self.ai_use_cn_mirror,
@@ -1464,6 +1895,8 @@ impl GlobalUiPrefs {
         let preset_id = match self.ai_model_preset {
             AiModelPreset::DistilledInt8 => "distilled_int8",
             AiModelPreset::SmogyInt8 => "smogy_int8",
+            AiModelPreset::DeepfakeV2Int8 => "deepfake_v2_int8",
+            AiModelPreset::CommunityForensicsViT => "community_forensics_vit",
             AiModelPreset::Custom => "custom_onnx",
         };
         let custom = self
@@ -1506,6 +1939,13 @@ pub struct AppStore {
     pub theme_animating: bool,
     /// Monotonic sequence bumped when switching Easy <-> Expert so the shell can animate panels.
     pub mode_transition_seq: u64,
+    /// Whether the full-width Authenticity Forensics Workbench modal is currently open.
+    pub show_authenticity_modal: bool,
+    /// Active section tab inside the Authenticity Forensics Workbench modal.
+    pub authenticity_modal_tab: AuthenticityModalTab,
+    /// Deferred shell-level actions requested by child views and drained by `LovelyPngApp`.
+    #[allow(dead_code)]
+    pub pending_app_actions: Vec<PendingAppAction>,
 }
 
 impl Default for AppStore {
@@ -1524,6 +1964,9 @@ impl AppStore {
             show_welcome_overlay: true,
             theme_animating: false,
             mode_transition_seq: 0,
+            show_authenticity_modal: false,
+            authenticity_modal_tab: AuthenticityModalTab::ChainAndTimeline,
+            pending_app_actions: Vec::new(),
         }
     }
 
@@ -1572,7 +2015,7 @@ impl AppStore {
     }
 
     /// Parses raw PNG bytes via `PngDocument::from_bytes` and opens them in a new tab,
-    /// retaining exact `raw_source_bytes` for byte-level PNG repair engines.
+    /// retaining exact `raw_source_bytes` and `file_context` for raw repair and authenticity forensics.
     pub fn open_bytes(
         &mut self,
         title: impl Into<String>,
@@ -1580,9 +2023,40 @@ impl AppStore {
         bytes: &[u8],
     ) -> Result<usize, CoreError> {
         let doc = PngDocument::from_bytes(bytes)?;
-        let idx = self.open_document(title, path, false, doc);
+        let title_str = title.into();
+        let file_ctx = match path.as_deref() {
+            Some(p) => file_context_from_path(p, Some(bytes.len() as u64)),
+            None => FileContextHint {
+                file_name: Some(title_str.clone()),
+                file_size: Some(bytes.len() as u64),
+                os_created_utc: None,
+                os_modified_utc: None,
+            },
+        };
+        let idx = self.open_document(title_str, path, false, doc);
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.raw_source_bytes = Some(bytes.to_vec());
+            tab.file_context = file_ctx;
+        }
+        Ok(idx)
+    }
+
+    /// Reads a local image file from disk, captures OS filesystem metadata (`file_size`,
+    /// `os_created_utc`, `os_modified_utc`, exact `file_name` including disguised extensions),
+    /// inspects magic bytes, and opens it in a new tab.
+    #[allow(dead_code)]
+    pub fn open_path(&mut self, path: &Path) -> Result<usize, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|err| format!("Failed to read `{}`: {err}", path.display()))?;
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image.png")
+            .to_string();
+        let file_ctx = file_context_from_path(path, Some(bytes.len() as u64));
+        let idx = self.open_any_image_bytes(title, Some(path.to_path_buf()), &bytes)?;
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.file_context = file_ctx;
         }
         Ok(idx)
     }
@@ -1638,8 +2112,19 @@ impl AppStore {
 
         let id = self.next_tab_id;
         self.next_tab_id = self.next_tab_id.saturating_add(1);
-        let mut tab = DocumentTab::new(id, title, path, false, PngDocument::new_empty());
+        let title_str = title.into();
+        let file_ctx = match path.as_deref() {
+            Some(p) => file_context_from_path(p, Some(bytes.len() as u64)),
+            None => FileContextHint {
+                file_name: Some(title_str.clone()),
+                file_size: Some(bytes.len() as u64),
+                os_created_utc: None,
+                os_modified_utc: None,
+            },
+        };
+        let mut tab = DocumentTab::new(id, title_str, path, false, PngDocument::new_empty());
         tab.source_format = fmt;
+        tab.file_context = file_ctx;
         tab.safety_mode = self.prefs.default_safety_mode;
         tab.raw_source_bytes = Some(bytes.to_vec());
         tab.orig_decode = Some(dec.clone());
@@ -1775,6 +2260,8 @@ impl AppStore {
             self.show_welcome_overlay = true;
             self.prefs.chunk_editor_modal = None;
             self.prefs.scanline_modal_open = false;
+            self.prefs.similarity_modal_open = false;
+            self.show_authenticity_modal = false;
             return;
         }
 
@@ -1821,6 +2308,7 @@ impl AppStore {
         self.prefs.settings_open = false;
         self.prefs.scanline_modal_open = false;
         self.prefs.similarity_modal_open = false;
+        self.show_authenticity_modal = false;
         self.show_welcome_overlay = false;
         if let Some(active) = self.active_tab_mut() {
             active.selected_chunk_id = Some(chunk_id);
@@ -1849,6 +2337,7 @@ impl AppStore {
         self.prefs.settings_open = false;
         self.prefs.scanline_modal_open = false;
         self.prefs.similarity_modal_open = false;
+        self.show_authenticity_modal = false;
         self.show_welcome_overlay = false;
         if let Some(active) = self.active_tab_mut() {
             active.selected_chunk_id = Some(chunk_id);
@@ -1903,12 +2392,13 @@ impl AppStore {
     }
 
     /// Opens the Scanline Filter Workbench modal, closing any competing modal
-    /// (`settings_open`, `chunk_editor_modal`, `similarity_modal_open`).
+    /// (`settings_open`, `chunk_editor_modal`, `similarity_modal_open`, `show_authenticity_modal`).
     #[allow(dead_code)]
     pub fn open_scanline_modal(&mut self) {
         self.prefs.settings_open = false;
         self.prefs.chunk_editor_modal = None;
         self.prefs.similarity_modal_open = false;
+        self.show_authenticity_modal = false;
         self.prefs.scanline_modal_open = true;
     }
 
@@ -1919,12 +2409,13 @@ impl AppStore {
     }
 
     /// Opens the Image Similarity Comparison modal, closing any competing modal
-    /// (`settings_open`, `chunk_editor_modal`, `scanline_modal_open`).
+    /// (`settings_open`, `chunk_editor_modal`, `scanline_modal_open`, `show_authenticity_modal`).
     #[allow(dead_code)]
     pub fn open_similarity_modal(&mut self) {
         self.prefs.settings_open = false;
         self.prefs.chunk_editor_modal = None;
         self.prefs.scanline_modal_open = false;
+        self.show_authenticity_modal = false;
         self.prefs.similarity_modal_open = true;
     }
 
@@ -1932,6 +2423,496 @@ impl AppStore {
     #[allow(dead_code)]
     pub fn close_similarity_modal(&mut self) {
         self.prefs.similarity_modal_open = false;
+    }
+
+    /// Opens the wide Authenticity Forensics Workbench modal on `tab`, closing any competing modal
+    /// and lazily ensuring the active tab's 8-pillar authenticity report is populated.
+    #[allow(dead_code)]
+    pub fn open_authenticity_modal(&mut self, tab: AuthenticityModalTab) {
+        self.prefs.settings_open = false;
+        self.prefs.chunk_editor_modal = None;
+        self.prefs.scanline_modal_open = false;
+        self.prefs.similarity_modal_open = false;
+        self.show_welcome_overlay = false;
+        self.authenticity_modal_tab = tab;
+        self.show_authenticity_modal = true;
+        let _ = self.ensure_authenticity_report();
+    }
+
+    /// Closes the wide Authenticity Forensics Workbench modal.
+    #[allow(dead_code)]
+    pub fn close_authenticity_modal(&mut self) {
+        self.show_authenticity_modal = false;
+    }
+
+    /// Queues a deferred shell-level action (`ExportAuthenticityHtml`, `ExportAuthenticityJson`,
+    /// `RunAuthenticityOnnxInference`, etc.) for `LovelyPngApp` to execute outside view render.
+    #[allow(dead_code)]
+    pub fn request_app_action(&mut self, action: PendingAppAction) {
+        if self.pending_app_actions.last() != Some(&action) {
+            self.pending_app_actions.push(action);
+        }
+    }
+
+    /// Drains all queued deferred shell-level actions.
+    #[allow(dead_code)]
+    pub fn take_pending_app_actions(&mut self) -> Vec<PendingAppAction> {
+        std::mem::take(&mut self.pending_app_actions)
+    }
+
+    /// Lazily runs the unified 8-pillar authenticity forensics pipeline on the active tab when
+    /// missing or stale, caches the result on `DocumentTab::authenticity_cache`, and keeps
+    /// `DocumentTab::ai_detect_cache` cleanly synchronized from `report.ai_report`.
+    #[allow(dead_code)]
+    pub fn ensure_authenticity_report(&mut self) -> Option<&AuthenticityReport> {
+        let active_idx = self.active_tab?;
+        let current_neural_key = self.prefs.ai_neural_config_key();
+
+        let needs_compute = {
+            let tab = self.tabs.get(active_idx)?;
+            let has_decoded = tab.mod_decode.is_some();
+            !tab.authenticity_cache.as_ref().is_some_and(|c| {
+                c.revision == tab.content_revision && (!has_decoded || c.has_decoded_image)
+            })
+        };
+
+        if needs_compute {
+            let tab = self.tabs.get_mut(active_idx)?;
+            let tab_rev = tab.content_revision;
+            let doc_fp = compute_tab_content_fingerprint(tab);
+            let ela_q = tab.ela_quality.clamp(50, 98);
+            let ela_s = if tab.ela_scale.is_finite() {
+                tab.ela_scale.clamp(1.0, 40.0)
+            } else {
+                DEFAULT_ELA_SCALE
+            };
+            tab.ela_quality = ela_q;
+            tab.ela_scale = ela_s;
+
+            let mut file_ctx = tab.file_context.clone();
+            if file_ctx.file_name.is_none() {
+                file_ctx.file_name = Some(tab.title.clone());
+            }
+
+            // Preserve any existing neural result if it still matches this exact document & config.
+            let reusable_neural = tab
+                .ai_detect_cache
+                .as_ref()
+                .filter(|c| {
+                    c.doc_fingerprint == doc_fp
+                        && c.neural_config_key.as_deref() == Some(current_neural_key.as_str())
+                })
+                .and_then(|c| c.report.neural_result.clone());
+            let prev_details_expanded = tab
+                .ai_detect_cache
+                .as_ref()
+                .is_some_and(|c| c.details_expanded);
+            let prev_strip_stealth = tab
+                .ai_detect_cache
+                .as_ref()
+                .is_some_and(|c| c.strip_stealth_alpha);
+
+            let has_decoded = tab.mod_decode.is_some();
+            let mut report = if tab.is_png() {
+                let serialized;
+                let raw_bytes: &[u8] = if !tab.dirty {
+                    if let Some(raw) = tab.raw_source_bytes.as_deref() {
+                        raw
+                    } else {
+                        serialized = tab.doc.to_bytes();
+                        &serialized
+                    }
+                } else {
+                    serialized = tab.doc.to_bytes();
+                    &serialized
+                };
+                let decoded_ref = tab.mod_decode.as_ref().map(|d| &d.image);
+                analyze_authenticity_png(&tab.doc, raw_bytes, decoded_ref, file_ctx, ela_q, ela_s)
+            } else {
+                let decoded_ref = tab.mod_decode.as_ref().map(|d| &d.image)?;
+                let raw_bytes = tab.raw_source_bytes.as_deref().unwrap_or(&[]);
+                analyze_authenticity_generic(
+                    raw_bytes,
+                    decoded_ref,
+                    tab.source_format,
+                    file_ctx,
+                    ela_q,
+                    ela_s,
+                )
+            };
+
+            let mut applied_neural_key = String::new();
+            if let Some(nr) = reusable_neural {
+                fuse_authenticity_neural(&mut report, nr);
+                applied_neural_key = current_neural_key;
+            }
+
+            let mut ai_cache = AiDetectTabCache::new(
+                doc_fp,
+                has_decoded || report.image_width > 0,
+                report.ai_report.clone(),
+                prev_details_expanded,
+                prev_strip_stealth,
+            );
+            if !applied_neural_key.is_empty() {
+                ai_cache.neural_config_key = Some(applied_neural_key.clone());
+            }
+            tab.ai_detect_cache = Some(ai_cache);
+
+            tab.authenticity_cache = Some(AuthenticityTabCache {
+                revision: tab_rev,
+                doc_fingerprint: doc_fp,
+                has_decoded_image: has_decoded || report.image_width > 0,
+                neural_config_key: applied_neural_key,
+                neural_running: false,
+                neural_error: None,
+                ela_quality: ela_q,
+                ela_scale: ela_s,
+                report,
+                cached_ela_rgba: None,
+                cached_block_grid_rgba: None,
+                cached_copy_move_rgba: None,
+            });
+        }
+
+        self.tabs
+            .get(active_idx)
+            .and_then(|t| t.authenticity_cache.as_ref())
+            .map(|c| &c.report)
+    }
+
+    /// Forces a fresh 8-pillar authenticity analysis on the active tab and clears stale overlay caches.
+    #[allow(dead_code)]
+    pub fn recompute_authenticity_report(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.authenticity_cache = None;
+            tab.ai_detect_cache = None;
+            tab.mark_dirty_render();
+        }
+        let _ = self.ensure_authenticity_report();
+    }
+
+    /// Sets the active tab's forensic canvas overlay (`Ela`, `BlockGrid`, `CopyMove`,
+    /// `PatchHeatmap`, `NoiseResidual`, `FftSpectrum`, or `None`), lazily populating cached
+    /// tamper overlay RGBA buffers and keeping `overlay_mode` cleanly synchronized.
+    #[allow(dead_code)]
+    pub fn set_forensic_overlay(&mut self, mode: ForensicCanvasOverlay) {
+        if mode.is_active() {
+            let _ = self.ensure_authenticity_report();
+        }
+        let Some(active_idx) = self.active_tab else {
+            return;
+        };
+        let decoded_opt = {
+            let Some(tab) = self.tabs.get(active_idx) else {
+                return;
+            };
+            tab.mod_decode.as_ref().map(|d| d.image.clone()).or_else(|| {
+                tab.is_png()
+                    .then(|| {
+                        decode_document(&tab.doc, &tab.preview_options)
+                            .ok()
+                            .map(|d| d.image)
+                    })
+                    .flatten()
+            })
+        };
+
+        let Some(tab) = self.tabs.get_mut(active_idx) else {
+            return;
+        };
+        tab.forensic_overlay = mode;
+        match mode {
+            ForensicCanvasOverlay::None => {
+                if matches!(tab.overlay_mode, CanvasOverlayMode::AiVisual(_)) {
+                    tab.overlay_mode = CanvasOverlayMode::Normal;
+                }
+            }
+            ForensicCanvasOverlay::PatchHeatmap
+            | ForensicCanvasOverlay::NoiseResidual
+            | ForensicCanvasOverlay::FftSpectrum => {
+                tab.clear_stego_spotlight();
+                if let Some(ai_mode) = mode.to_ai_visual_mode() {
+                    tab.overlay_mode = CanvasOverlayMode::AiVisual(ai_mode);
+                }
+                if matches!(
+                    tab.compare_mode,
+                    CompareMode::DiffHeatmap | CompareMode::HoldOriginal
+                ) {
+                    tab.compare_mode = CompareMode::SingleModified;
+                }
+            }
+            ForensicCanvasOverlay::Ela
+            | ForensicCanvasOverlay::BlockGrid
+            | ForensicCanvasOverlay::CopyMove => {
+                tab.clear_stego_spotlight();
+                if matches!(tab.overlay_mode, CanvasOverlayMode::AiVisual(_)) {
+                    tab.overlay_mode = CanvasOverlayMode::Normal;
+                }
+                if matches!(
+                    tab.compare_mode,
+                    CompareMode::DiffHeatmap | CompareMode::HoldOriginal
+                ) {
+                    tab.compare_mode = CompareMode::SingleModified;
+                }
+                if let (Some(decoded), Some(cache)) =
+                    (decoded_opt.as_ref(), tab.authenticity_cache.as_mut())
+                {
+                    match mode {
+                        ForensicCanvasOverlay::Ela => {
+                            let stale = cache.cached_ela_rgba.is_none()
+                                || cache.ela_quality != tab.ela_quality
+                                || (cache.ela_scale - tab.ela_scale).abs() > 0.01;
+                            if stale {
+                                cache.cached_ela_rgba = Some(render_ela_overlay(
+                                    decoded,
+                                    tab.ela_quality,
+                                    tab.ela_scale,
+                                ));
+                                cache.ela_quality = tab.ela_quality;
+                                cache.ela_scale = tab.ela_scale;
+                            }
+                        }
+                        ForensicCanvasOverlay::BlockGrid => {
+                            if cache.cached_block_grid_rgba.is_none() {
+                                cache.cached_block_grid_rgba = Some(render_block_grid_overlay(
+                                    decoded,
+                                    &cache.report.block_grid,
+                                ));
+                            }
+                        }
+                        ForensicCanvasOverlay::CopyMove => {
+                            if cache.cached_copy_move_rgba.is_none() {
+                                cache.cached_copy_move_rgba = Some(render_copy_move_overlay(
+                                    decoded,
+                                    &cache.report.copy_move,
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        tab.mark_dirty_render();
+    }
+
+    /// Toggles `mode` on the active tab: clicking an already-active forensic overlay restores `None`.
+    #[allow(dead_code)]
+    pub fn toggle_forensic_overlay(&mut self, mode: ForensicCanvasOverlay) {
+        let is_same = self
+            .active_tab()
+            .is_some_and(|tab| tab.forensic_overlay == mode);
+        if is_same {
+            self.set_forensic_overlay(ForensicCanvasOverlay::None);
+        } else {
+            self.set_forensic_overlay(mode);
+        }
+    }
+
+    /// Updates the active tab's ELA quality (`50..=98`) and scale (`1.0..=40.0`), refreshes the
+    /// ELA statistics and derived contradictions via `refresh_authenticity_ela`, and re-renders
+    /// `cached_ela_rgba`.
+    #[allow(dead_code)]
+    pub fn set_ela_params(&mut self, quality: u8, scale: f32) {
+        let clamped_q = quality.clamp(50, 98);
+        let clamped_s = if scale.is_finite() {
+            scale.clamp(1.0, 40.0)
+        } else {
+            DEFAULT_ELA_SCALE
+        };
+
+        let Some(active_idx) = self.active_tab else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(active_idx) {
+            tab.ela_quality = clamped_q;
+            tab.ela_scale = clamped_s;
+        }
+
+        let _ = self.ensure_authenticity_report();
+
+        let decoded_opt = {
+            let Some(tab) = self.tabs.get(active_idx) else {
+                return;
+            };
+            tab.mod_decode.as_ref().map(|d| d.image.clone()).or_else(|| {
+                tab.is_png()
+                    .then(|| {
+                        decode_document(&tab.doc, &tab.preview_options)
+                            .ok()
+                            .map(|d| d.image)
+                    })
+                    .flatten()
+            })
+        };
+
+        if let Some(tab) = self.tabs.get_mut(active_idx) {
+            if let (Some(decoded), Some(cache)) =
+                (decoded_opt.as_ref(), tab.authenticity_cache.as_mut())
+            {
+                refresh_authenticity_ela(&mut cache.report, decoded, clamped_q, clamped_s);
+                cache.ela_quality = clamped_q;
+                cache.ela_scale = clamped_s;
+                cache.cached_ela_rgba = Some(render_ela_overlay(decoded, clamped_q, clamped_s));
+                if let Some(ai_cache) = tab.ai_detect_cache.as_mut() {
+                    ai_cache.report = cache.report.ai_report.clone();
+                }
+            }
+            tab.mark_dirty_render();
+        }
+    }
+
+    /// Returns the rendered RGBA buffer for the active tab's `ForensicCanvasOverlay`
+    /// (`Ela`, `BlockGrid`, `CopyMove`, `PatchHeatmap`, `NoiseResidual`, `FftSpectrum`),
+    /// lazily computing and caching tamper overlays as needed.
+    #[allow(dead_code)]
+    pub fn active_forensic_overlay_rgba(&mut self) -> Option<RgbaImageBuffer> {
+        let active_idx = self.active_tab?;
+        let mode = self.tabs.get(active_idx)?.forensic_overlay;
+        if !mode.is_active() {
+            return None;
+        }
+
+        let _ = self.ensure_authenticity_report()?;
+
+        let decoded = {
+            let tab = self.tabs.get(active_idx)?;
+            tab.mod_decode.as_ref().map(|d| d.image.clone()).or_else(|| {
+                tab.is_png()
+                    .then(|| {
+                        decode_document(&tab.doc, &tab.preview_options)
+                            .ok()
+                            .map(|d| d.image)
+                    })
+                    .flatten()
+            })
+        }?;
+
+        let tab = self.tabs.get_mut(active_idx)?;
+        let cache = tab.authenticity_cache.as_mut()?;
+
+        match mode {
+            ForensicCanvasOverlay::None => None,
+            ForensicCanvasOverlay::Ela => {
+                let stale = cache.cached_ela_rgba.is_none()
+                    || cache.ela_quality != tab.ela_quality
+                    || (cache.ela_scale - tab.ela_scale).abs() > 0.01;
+                if stale {
+                    cache.cached_ela_rgba =
+                        Some(render_ela_overlay(&decoded, tab.ela_quality, tab.ela_scale));
+                    cache.ela_quality = tab.ela_quality;
+                    cache.ela_scale = tab.ela_scale;
+                }
+                cache.cached_ela_rgba.clone()
+            }
+            ForensicCanvasOverlay::BlockGrid => {
+                if cache.cached_block_grid_rgba.is_none() {
+                    cache.cached_block_grid_rgba =
+                        Some(render_block_grid_overlay(&decoded, &cache.report.block_grid));
+                }
+                cache.cached_block_grid_rgba.clone()
+            }
+            ForensicCanvasOverlay::CopyMove => {
+                if cache.cached_copy_move_rgba.is_none() {
+                    cache.cached_copy_move_rgba =
+                        Some(render_copy_move_overlay(&decoded, &cache.report.copy_move));
+                }
+                cache.cached_copy_move_rgba.clone()
+            }
+            ForensicCanvasOverlay::PatchHeatmap => Some(render_ai_visual_overlay(
+                &decoded,
+                &cache.report.ai_report,
+                AiCanvasVisualMode::PatchHeatmap,
+            )),
+            ForensicCanvasOverlay::NoiseResidual => Some(render_ai_visual_overlay(
+                &decoded,
+                &cache.report.ai_report,
+                AiCanvasVisualMode::NoiseResidual,
+            )),
+            ForensicCanvasOverlay::FftSpectrum => Some(render_ai_visual_overlay(
+                &decoded,
+                &cache.report.ai_report,
+                AiCanvasVisualMode::FftSpectrum,
+            )),
+        }
+    }
+
+    /// Fuses a completed background ONNX `NeuralModelResult` into the matching tab's
+    /// `authenticity_cache` (via `fuse_authenticity_neural`) AND keeps `ai_detect_cache` in sync.
+    #[allow(dead_code)]
+    pub fn apply_authenticity_neural_result(
+        &mut self,
+        tab_id: u64,
+        revision: u64,
+        config_key: String,
+        neural: NeuralModelResult,
+    ) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if let Some(cache) = tab.authenticity_cache.as_mut() {
+            if cache.revision == revision {
+                fuse_authenticity_neural(&mut cache.report, neural.clone());
+                cache.neural_config_key = config_key.clone();
+                cache.neural_running = false;
+                cache.neural_error = None;
+
+                let synced_ai_report = cache.report.ai_report.clone();
+                let doc_fp = cache.doc_fingerprint;
+                let has_decoded = cache.has_decoded_image;
+                if let Some(ai_cache) = tab.ai_detect_cache.as_mut() {
+                    ai_cache.report = synced_ai_report;
+                    ai_cache.neural_config_key = Some(config_key);
+                    ai_cache.neural_running = false;
+                    ai_cache.neural_error = None;
+                } else {
+                    let mut ai_cache =
+                        AiDetectTabCache::new(doc_fp, has_decoded, synced_ai_report, false, false);
+                    ai_cache.neural_config_key = Some(config_key);
+                    tab.ai_detect_cache = Some(ai_cache);
+                }
+                return;
+            }
+        }
+
+        if tab.content_revision == revision {
+            if let Some(ai_cache) = tab.ai_detect_cache.as_mut() {
+                fuse_neural_result(&mut ai_cache.report, neural);
+                ai_cache.neural_config_key = Some(config_key);
+                ai_cache.neural_running = false;
+                ai_cache.neural_error = None;
+            }
+        }
+    }
+
+    /// Records a background ONNX inference error on the matching tab's `authenticity_cache` and
+    /// `ai_detect_cache` so the UI clears its running spinner cleanly.
+    #[allow(dead_code)]
+    pub fn apply_authenticity_neural_error(
+        &mut self,
+        tab_id: u64,
+        revision: u64,
+        config_key: String,
+        error: String,
+    ) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if let Some(cache) = tab.authenticity_cache.as_mut() {
+            if cache.revision == revision {
+                cache.neural_running = false;
+                cache.neural_config_key = config_key.clone();
+                cache.neural_error = Some(error.clone());
+            }
+        }
+        if tab.content_revision == revision {
+            if let Some(ai_cache) = tab.ai_detect_cache.as_mut() {
+                ai_cache.neural_running = false;
+                ai_cache.neural_config_key = Some(config_key);
+                ai_cache.neural_error = Some(error);
+            }
+        }
     }
 
     /// Maximum pixel count permitted when decoding external comparison images (64M pixels).
@@ -2007,6 +2988,7 @@ impl AppStore {
         mode: CompareMode,
     ) {
         self.prefs.similarity_modal_open = false;
+        self.show_authenticity_modal = false;
         if let Some(tab) = self.active_tab_mut() {
             tab.clear_stego_spotlight();
             tab.set_compare_external_rgba(name_b, buf);
@@ -2299,6 +3281,7 @@ impl AppStore {
         self.prefs.active_rail_tab = ToolRailTab::from_expert_inspector_tab(tab_focus);
         self.prefs.drawer_open = true;
         self.prefs.similarity_modal_open = false;
+        self.show_authenticity_modal = false;
         self.show_welcome_overlay = false;
         self.clear_active_live_align_if_not_repair();
         self.clear_active_stego_spotlight_if_not_forensics();
@@ -2348,6 +3331,7 @@ impl AppStore {
         self.prefs.active_rail_tab = ToolRailTab::from_expert_inspector_tab(tab_focus);
         self.prefs.drawer_open = true;
         self.prefs.similarity_modal_open = false;
+        self.show_authenticity_modal = false;
         self.show_welcome_overlay = false;
         self.clear_active_live_align_if_not_repair();
         self.clear_active_stego_spotlight_if_not_forensics();
@@ -4321,5 +5305,221 @@ mod tests {
             .expect("PNG via open_any_image_bytes");
         assert!(store.tabs[png2_idx].is_png());
         assert_eq!(store.tabs[png2_idx].source_format, ImageSourceFormat::Png);
+    }
+
+    #[test]
+    fn file_context_utc_formatting_and_spoofed_extension_open_path() {
+        // Pure-Rust UTC formatting across epoch, leap day, and pre-1970 dates
+        assert_eq!(format_epoch_secs_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_epoch_secs_utc(1_709_164_800), "2024-02-29T00:00:00Z");
+        assert_eq!(format_epoch_secs_utc(1_767_225_600), "2026-01-01T00:00:00Z");
+        assert_eq!(format_epoch_secs_utc(-86_400), "1969-12-31T00:00:00Z");
+        assert_eq!(
+            format_system_time_utc(UNIX_EPOCH + std::time::Duration::from_secs(1_709_251_199))
+                .as_deref(),
+            Some("2024-02-29T23:59:59Z")
+        );
+
+        // Write a real JPEG payload with a disguised `.png` extension on disk and open via open_path
+        let mut src_rgb = image::RgbImage::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                src_rgb.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([(x * 7) as u8, (y * 7) as u8, ((x + y) * 3) as u8]),
+                );
+            }
+        }
+        let mut jpeg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(src_rgb)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg_bytes),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("encode test JPEG");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lovely_png_state_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let spoofed_path = tmp_dir.join("disguised_photo.png");
+        std::fs::write(&spoofed_path, &jpeg_bytes).expect("write spoofed temp file");
+
+        let mut store = AppStore::new();
+        let idx = store
+            .open_path(&spoofed_path)
+            .expect("open_path should decode spoofed JPEG-as-PNG via magic bytes");
+        let _ = std::fs::remove_file(&spoofed_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
+
+        let tab = &store.tabs[idx];
+        assert_eq!(tab.source_format, ImageSourceFormat::Jpeg);
+        assert_eq!(tab.file_context.file_name.as_deref(), Some("disguised_photo.png"));
+        assert_eq!(tab.file_context.file_size, Some(jpeg_bytes.len() as u64));
+        assert!(
+            tab.file_context
+                .os_modified_utc
+                .as_deref()
+                .is_some_and(|s| s.len() == 20 && s.ends_with('Z')),
+            "expected ISO-8601 UTC modified timestamp, got {:?}",
+            tab.file_context.os_modified_utc
+        );
+
+        let report = store
+            .ensure_authenticity_report()
+            .expect("authenticity report should build for spoofed JPEG");
+        assert!(
+            report.container.magic.spoofing_detected,
+            "Pillar 1 must detect disguised .png extension containing JPEG magic bytes"
+        );
+    }
+
+    #[test]
+    fn ai_model_preset_persisted_settings_roundtrip_all_five_presets() {
+        let cases = [
+            (AiModelPreset::DistilledInt8, "distilled_int8"),
+            (AiModelPreset::SmogyInt8, "smogy_int8"),
+            (AiModelPreset::DeepfakeV2Int8, "deepfake_v2_int8"),
+            (AiModelPreset::CommunityForensicsViT, "community_forensics_vit"),
+            (AiModelPreset::Custom, "custom_onnx"),
+        ];
+
+        let mut seen_keys = HashSet::new();
+        for (preset, expected_str) in cases {
+            let prefs = GlobalUiPrefs {
+                ai_model_preset: preset,
+                ..Default::default()
+            };
+            let persisted = prefs.to_persisted_settings();
+            assert_eq!(persisted.ai_model_preset, expected_str);
+
+            let mut restored = GlobalUiPrefs::default();
+            restored.apply_persisted_settings(&persisted);
+            assert_eq!(restored.ai_model_preset, preset);
+
+            let key = restored.ai_neural_config_key();
+            assert!(key.starts_with(expected_str));
+            assert!(
+                seen_keys.insert(key),
+                "ai_neural_config_key must be unique for preset {preset:?}"
+            );
+        }
+
+        // Unknown persisted string falls back safely to DistilledInt8
+        let mut fallback_prefs = GlobalUiPrefs::default();
+        let mut unknown = fallback_prefs.to_persisted_settings();
+        unknown.ai_model_preset = "unknown_future_model".to_string();
+        fallback_prefs.apply_persisted_settings(&unknown);
+        assert_eq!(fallback_prefs.ai_model_preset, AiModelPreset::DistilledInt8);
+    }
+
+    #[test]
+    fn authenticity_tab_cache_lifecycle_overlays_ela_neural_and_modal_exclusion() {
+        let mut store = AppStore::new();
+        let tab0 = store.open_sample("ai_artwork").unwrap();
+        store.open_rail_tab(ToolRailTab::AiDetect);
+        store.ensure_active_base_textures();
+
+        // 1. Lazy report generation populates both authenticity_cache and ai_detect_cache
+        let tab0_id = store.tabs[tab0].id;
+        let rev0 = store.tabs[tab0].content_revision;
+        {
+            let report = store
+                .ensure_authenticity_report()
+                .expect("authenticity report should generate");
+            assert_eq!(report.pillars.len(), 8);
+            assert!(report.image_width > 0 && report.image_height > 0);
+        }
+        assert!(store.tabs[tab0].authenticity_cache.is_some());
+        assert!(store.tabs[tab0].ai_detect_cache.is_some());
+
+        // 2. Forensics overlays render valid RGBA buffers for all 6 active modes without invalidating report
+        for mode in ForensicCanvasOverlay::ACTIVE_MODES {
+            store.set_forensic_overlay(*mode);
+            assert_eq!(store.tabs[tab0].forensic_overlay, *mode);
+            let rgba = store
+                .active_forensic_overlay_rgba()
+                .expect("active forensic overlay should render RGBA");
+            assert!(rgba.width > 0 && rgba.height > 0);
+            assert_eq!(rgba.pixels.len(), (rgba.width as usize) * (rgba.height as usize) * 4);
+        }
+        assert!(store.tabs[tab0].authenticity_cache.as_ref().unwrap().cached_ela_rgba.is_some());
+        assert!(store.tabs[tab0].authenticity_cache.as_ref().unwrap().cached_block_grid_rgba.is_some());
+        assert!(store.tabs[tab0].authenticity_cache.as_ref().unwrap().cached_copy_move_rgba.is_some());
+
+        // 3. ELA parameter clamping + live refresh
+        store.set_ela_params(10, 99.0);
+        assert_eq!(store.tabs[tab0].ela_quality, 50);
+        assert!((store.tabs[tab0].ela_scale - 40.0).abs() < 1e-4);
+        assert_eq!(
+            store.tabs[tab0].authenticity_cache.as_ref().unwrap().ela_quality,
+            50
+        );
+
+        // 4. Neural fusion updates BOTH authenticity_cache and ai_detect_cache
+        let config_key = store.prefs.ai_neural_config_key();
+        store.apply_authenticity_neural_result(
+            tab0_id,
+            rev0,
+            config_key.clone(),
+            NeuralModelResult {
+                model_id: "deepfake_v2_int8".to_string(),
+                model_name: "Deepfake-Detector-v2 (INT8)".to_string(),
+                ai_probability: 0.91,
+                real_probability: 0.09,
+                tta_crops: 5,
+                inference_ms: 42,
+            },
+        );
+        let auth_cache = store.tabs[tab0].authenticity_cache.as_ref().unwrap();
+        assert_eq!(auth_cache.neural_config_key, config_key);
+        assert!(auth_cache.report.ai_report.neural_result.is_some());
+        let ai_cache = store.tabs[tab0].ai_detect_cache.as_ref().unwrap();
+        assert_eq!(ai_cache.neural_config_key.as_deref(), Some(config_key.as_str()));
+        assert!(ai_cache.report.neural_result.is_some());
+
+        // 5. Modal mutual exclusion
+        store.open_similarity_modal();
+        assert!(store.prefs.similarity_modal_open);
+        assert!(!store.show_authenticity_modal);
+
+        store.open_authenticity_modal(AuthenticityModalTab::MetadataAndC2pa);
+        assert!(store.show_authenticity_modal);
+        assert_eq!(store.authenticity_modal_tab, AuthenticityModalTab::MetadataAndC2pa);
+        assert!(!store.prefs.similarity_modal_open);
+        assert!(!store.prefs.scanline_modal_open);
+        assert!(!store.prefs.settings_open);
+        assert!(store.prefs.chunk_editor_modal.is_none());
+
+        store.open_scanline_modal();
+        assert!(store.prefs.scanline_modal_open);
+        assert!(!store.show_authenticity_modal);
+
+        // 6. Switching tabs preserves tab0's authenticity_cache & forensic_overlay
+        store.set_forensic_overlay(ForensicCanvasOverlay::Ela);
+        let tab1 = store.open_sample("studio_demo").unwrap();
+        assert!(store.tabs[tab1].authenticity_cache.is_none());
+        assert_eq!(store.tabs[tab1].forensic_overlay, ForensicCanvasOverlay::None);
+        store.select_tab(tab0);
+        assert!(store.tabs[tab0].authenticity_cache.is_some());
+        assert_eq!(store.tabs[tab0].forensic_overlay, ForensicCanvasOverlay::Ela);
+
+        // 7. Editing the document invalidates authenticity_cache & bumps content_revision
+        let text_id = store.tabs[tab0]
+            .doc
+            .first_chunk(ChunkType::TEXT)
+            .expect("ai_artwork should have a tEXt chunk")
+            .id;
+        let mut edited = store.tabs[tab0].doc.clone();
+        edited.remove_chunk(text_id).unwrap();
+        store.tabs[tab0].push_edit("Strip tEXt", edited);
+        assert!(store.tabs[tab0].authenticity_cache.is_none());
+        assert!(store.tabs[tab0].content_revision > rev0);
+
+        // 8. Recompute rebuilds cache cleanly
+        store.recompute_authenticity_report();
+        assert!(store.tabs[tab0].authenticity_cache.is_some());
     }
 }

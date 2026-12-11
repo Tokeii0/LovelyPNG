@@ -1,17 +1,15 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
     ClipboardItem, Context, Div, Entity, FontWeight, Hsla, Render, RenderImage, ScrollHandle,
-    SharedString, Task, Window, div, px, relative, rgb,
+    SharedString, Window, div, px, relative, rgb,
 };
 use lovely_png_core::ai_detect::{
-    self, AiCanvasVisualMode, AiDetectionReport, AiEvidenceItem, AiEvidenceKind,
-    AiEvidenceStrength, AiSignalScores, AiVerdict, NeuralModelResult,
+    self, AiDetectionReport, AiEvidenceItem, AiEvidenceKind, AiEvidenceStrength, AiSignalScores,
+    AiVerdict, NeuralModelResult,
 };
 use lovely_png_core::forensics::{
     self, CustomLsbConfig, CustomLsbResult, DeepSearchCategory, DeepSearchFinding,
@@ -23,8 +21,11 @@ use lovely_png_core::repair::{
 };
 use lovely_png_core::scanline;
 use lovely_png_core::{
-    ChunkType, ColorType, IhdrInfo, ImageSourceFormat, PngDocument, RgbaImageBuffer,
-    ValidationIssue, ValidationSeverity, compute_crc, validate_document,
+    AuthenticityReport, AuthenticityVerdict, C2paHashStatus, ChunkType, ColorType,
+    ContradictionFinding, ContradictionSeverity, EvidenceTier, IhdrInfo, ImageSourceFormat,
+    PillarStatus, PillarSummary, PngDocument, ProvenanceNode, ProvenanceStageKind,
+    RgbaImageBuffer, SignatureStrength, ValidationIssue, ValidationSeverity,
+    WatermarkConfidenceTier, compute_crc, validate_document,
 };
 
 use crate::components::bento::{drawer_section, drawer_section_header, drawer_section_last};
@@ -37,9 +38,10 @@ use crate::components::{
 use crate::i18n::{Lang, color_type_label, filter_label, format_bytes, tr};
 use crate::onnx_ai::{self, AiModelPreset, DownloadStage};
 use crate::state::{
-    ActiveStegoSpotlight, AiDetectTabCache, AiModelDownloadState, AppStore, CanvasOverlayMode,
-    CompareMode, DeepSearchTabCache, DocumentTab, HoverPreviewEffect, LIVE_ALIGN_MAX_DIM,
-    LiveDimensionAlign, ToolRailTab,
+    ActiveStegoSpotlight, AiDetectTabCache, AiModelDownloadState, AppStore, AuthenticityModalTab,
+    AuthenticitySubTab, AuthenticityTabCache, CanvasOverlayMode, CompareMode, DeepSearchTabCache,
+    DocumentTab, ForensicCanvasOverlay, HoverPreviewEffect, LIVE_ALIGN_MAX_DIM, LiveDimensionAlign,
+    PendingAppAction, ToolRailTab,
 };
 use crate::theme::{RADIUS_PILL, ThemeColors, mono_font, ui_font_medium, ui_font_semibold};
 
@@ -150,56 +152,194 @@ fn ai_score_bar_color(score: f32, theme: &ThemeColors) -> Hsla {
     }
 }
 
-/// Builds a clean default JSON filename for exporting an AI detection report.
-fn ai_report_export_filename(tab_title: &str) -> String {
-    let trimmed = tab_title.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let known_exts = [
-        ".png", ".apng", ".jpeg", ".jpg", ".webp", ".bmp", ".gif", ".tiff", ".tif",
-    ];
-    let stem = known_exts
-        .iter()
-        .find_map(|ext| {
-            lower
-                .strip_suffix(ext)
-                .map(|stripped| &trimmed[..stripped.len()])
-        })
-        .unwrap_or(trimmed);
-    let sanitized: String = stem
-        .chars()
-        .map(|ch| {
-            if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let base = sanitized.trim_matches('_');
-    if base.is_empty() {
-        "ai_detect_report.json".to_string()
+/// Semantic soft-background, foreground color, and icon for an [`AuthenticityVerdict`].
+fn authenticity_verdict_palette(
+    verdict: AuthenticityVerdict,
+    theme: &ThemeColors,
+) -> (Hsla, Hsla, IconName) {
+    match verdict {
+        AuthenticityVerdict::AuthenticConsistent => {
+            (theme.success_soft, theme.success, IconName::CheckCircle)
+        }
+        AuthenticityVerdict::AiGeneratedConfirmed => {
+            (theme.indigo_soft, theme.indigo, IconName::Sparkles)
+        }
+        AuthenticityVerdict::TamperedOrContradictory => {
+            (theme.danger_soft, theme.danger, IconName::AlertTriangle)
+        }
+        AuthenticityVerdict::AiOrSyntheticSuspected => {
+            (theme.warning_soft, theme.warning, IconName::AlertTriangle)
+        }
+        AuthenticityVerdict::EditedOrReencoded => (theme.info_soft, theme.info, IconName::Edit3),
+        AuthenticityVerdict::InsufficientMetadata => {
+            (theme.slate_badge_bg, theme.slate_badge_fg, IconName::Info)
+        }
+    }
+}
+
+/// Concise 4–6 char drawer title for each of the 8 authenticity forensic pillars so
+/// the 2×4 side-drawer grid never crowds count badges or clips mid-glyph.
+fn pillar_drawer_short_title(pillar: &PillarSummary, lang: Lang) -> SharedString {
+    match pillar.id.as_str() {
+        "magic_format" => tr(lang, "格式魔数", "Magic & Ext").into(),
+        "metadata_codec" => tr(lang, "元数据编码", "Meta & Codec").into(),
+        "ai_watermark" => tr(lang, "AI 与水印", "AI & Watermark").into(),
+        "c2pa_iptc" => "C2PA / IPTC".into(),
+        "local_tamper" => tr(lang, "局部篡改", "Local Tamper").into(),
+        "timeline_path" => tr(lang, "时间线传输", "Timeline").into(),
+        "cross_check" => tr(lang, "交叉印证", "Cross-Check").into(),
+        "provenance_chain" => tr(lang, "溯源链路", "Provenance").into(),
+        _ => match lang {
+            Lang::Zh => pillar.title_zh.clone().into(),
+            Lang::En => pillar.title_en.clone().into(),
+        },
+    }
+}
+
+/// Clamps a pillar card's concise takeaway to a clean character budget with a single `…`
+/// so natural 2-line wrapping inside ~132px cards never clips mid-glyph.
+fn clamp_drawer_takeaway(text: &str, lang: Lang) -> String {
+    let trimmed = text.trim();
+    let max_chars = match lang {
+        Lang::Zh => 22,
+        Lang::En => 42,
+    };
+    let mut iter = trimmed.chars();
+    let prefix: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{prefix}…")
     } else {
-        format!("{base}_ai_report.json")
+        prefix
     }
 }
 
-fn download_stage_to_u8(stage: DownloadStage) -> u8 {
-    match stage {
-        DownloadStage::RuntimeProbe => 0,
-        DownloadStage::RuntimeDownload => 1,
-        DownloadStage::RuntimeExtract => 2,
-        DownloadStage::ModelDownload => 3,
-        DownloadStage::Completed => 4,
+/// Semantic dot & badge colors for one of the 8 authenticity forensic pillars.
+fn pillar_status_palette(status: PillarStatus, theme: &ThemeColors) -> (Hsla, Hsla) {
+    match status {
+        PillarStatus::Clean => (theme.success_soft, theme.success),
+        PillarStatus::Info => (theme.info_soft, theme.info),
+        PillarStatus::Warning => (theme.warning_soft, theme.warning),
+        PillarStatus::Alert => (theme.danger_soft, theme.danger),
     }
 }
 
-fn download_stage_from_u8(code: u8) -> DownloadStage {
-    match code {
-        0 => DownloadStage::RuntimeProbe,
-        1 => DownloadStage::RuntimeDownload,
-        2 => DownloadStage::RuntimeExtract,
-        3 => DownloadStage::ModelDownload,
-        _ => DownloadStage::Completed,
+/// Badge colors for an [`EvidenceTier`] pill.
+fn evidence_tier_palette(tier: EvidenceTier, theme: &ThemeColors) -> (Hsla, Hsla) {
+    match tier {
+        EvidenceTier::HardEvidence => (theme.accent_soft, theme.accent),
+        EvidenceTier::StrongFingerprint => (theme.indigo_soft, theme.indigo),
+        EvidenceTier::ProbabilityInference => (theme.warning_soft, theme.warning),
+    }
+}
+
+/// Short localized label & badge colors for a [`ContradictionSeverity`] pill.
+fn contradiction_severity_badge(
+    severity: ContradictionSeverity,
+    lang: Lang,
+    theme: &ThemeColors,
+) -> (&'static str, Hsla, Hsla) {
+    match severity {
+        ContradictionSeverity::High => (tr(lang, "高危", "High"), theme.danger_soft, theme.danger),
+        ContradictionSeverity::Medium => {
+            (tr(lang, "中危", "Medium"), theme.warning_soft, theme.warning)
+        }
+        ContradictionSeverity::Low => (tr(lang, "提示", "Info"), theme.info_soft, theme.info),
+    }
+}
+
+/// Accent tint & icon for a [`ProvenanceStageKind`] node in the vertical provenance chain.
+fn provenance_stage_style(kind: ProvenanceStageKind, theme: &ThemeColors) -> (Hsla, Hsla, IconName) {
+    match kind {
+        ProvenanceStageKind::Origin => (theme.success_soft, theme.success, IconName::Image),
+        ProvenanceStageKind::AiWorkflow => (theme.indigo_soft, theme.indigo, IconName::Sparkles),
+        ProvenanceStageKind::EditStep => (theme.warning_soft, theme.warning, IconName::Edit3),
+        ProvenanceStageKind::Encoding => (theme.info_soft, theme.info, IconName::Code),
+        ProvenanceStageKind::Transmission => {
+            (theme.teal_soft, theme.teal, IconName::ArrowLeftRight)
+        }
+        ProvenanceStageKind::CurrentFile => (theme.accent_soft, theme.accent, IconName::FileText),
+    }
+}
+
+/// Compact localized icon & short title for each [`ForensicCanvasOverlay`] mode card.
+fn forensic_overlay_card_meta(
+    mode: ForensicCanvasOverlay,
+    lang: Lang,
+) -> (IconName, &'static str, &'static str) {
+    match mode {
+        ForensicCanvasOverlay::None => (
+            IconName::Eye,
+            tr(lang, "原图", "Original"),
+            tr(lang, "关闭叠加", "No overlay"),
+        ),
+        ForensicCanvasOverlay::Ela => (
+            IconName::Activity,
+            tr(lang, "ELA 误差级别", "ELA Error Map"),
+            tr(lang, "压缩误差热点", "Recompression diff"),
+        ),
+        ForensicCanvasOverlay::BlockGrid => (
+            IconName::Layers,
+            tr(lang, "JPEG 8×8 块网格", "JPEG 8x8 Grid"),
+            tr(lang, "对齐与幽灵检测", "Phase & Ghost"),
+        ),
+        ForensicCanvasOverlay::CopyMove => (
+            IconName::Scan,
+            tr(lang, "Copy-Move 克隆", "Copy-Move Clones"),
+            tr(lang, "画面内复制粘贴", "Cloned patches"),
+        ),
+        ForensicCanvasOverlay::PatchHeatmap => (
+            IconName::Zap,
+            tr(lang, "局部异常热图", "Patch Heatmap"),
+            tr(lang, "局部纹理偏离", "Local texture shift"),
+        ),
+        ForensicCanvasOverlay::NoiseResidual => (
+            IconName::Eye,
+            tr(lang, "高频噪声残差", "Noise Residual"),
+            tr(lang, "传感器颗粒分布", "Micro-noise grain"),
+        ),
+        ForensicCanvasOverlay::FftSpectrum => (
+            IconName::Sparkles,
+            tr(lang, "2D 频谱图", "2D FFT Spectrum"),
+            tr(lang, "周期上采样尖峰", "Upsampler peaks"),
+        ),
+    }
+}
+
+/// Concise metadata subline for all 5 [`AiModelPreset`] variants.
+fn onnx_preset_meta_subline(preset: AiModelPreset, lang: Lang) -> String {
+    let meta = onnx_ai::preset_meta(preset);
+    match preset {
+        AiModelPreset::DistilledInt8 => {
+            format!("{:.1} MB · 224×224 · {}", meta.approx_mb, meta.license)
+        }
+        AiModelPreset::SmogyInt8 => {
+            format!("{:.1} MB · Swin · {}", meta.approx_mb, meta.license)
+        }
+        AiModelPreset::DeepfakeV2Int8 => {
+            format!("{:.1} MB · ViT-Base · {}", meta.approx_mb, meta.license)
+        }
+        AiModelPreset::CommunityForensicsViT => {
+            format!("{:.1} MB · 384×384 · {}", meta.approx_mb, meta.license)
+        }
+        AiModelPreset::Custom => {
+            tr(lang, "本地 .onnx · 224×224", "Local .onnx · 224x224").to_string()
+        }
+    }
+}
+
+/// Short localized card title & subtitle for each of the 5 ONNX presets.
+fn onnx_preset_chip_labels(preset: AiModelPreset, lang: Lang) -> (&'static str, &'static str) {
+    match preset {
+        AiModelPreset::DistilledInt8 => (tr(lang, "轻量通用", "Distilled"), "14.6 MB · MIT"),
+        AiModelPreset::SmogyInt8 => (tr(lang, "高精度 AI", "High-Acc AI"), "88.9 MB · Swin"),
+        AiModelPreset::DeepfakeV2Int8 => (tr(lang, "人脸深度伪造", "Face Deepfake"), "83.3 MB · ViT"),
+        AiModelPreset::CommunityForensicsViT => {
+            (tr(lang, "CVPR25 跨模型", "CVPR25 ViT"), "83.4 MB · 384px")
+        }
+        AiModelPreset::Custom => (
+            tr(lang, "自定义 .onnx", "Custom .onnx"),
+            tr(lang, "加载本地模型文件", "Load local .onnx file"),
+        ),
     }
 }
 
@@ -554,7 +694,6 @@ struct ActiveTabSyncSnapshot {
     overlay_bp: Option<(u8, u8)>,
     diag_issues: Option<Vec<ValidationIssue>>,
     invalidate_deep_search: bool,
-    ai_detect_cache_update: Option<AiDetectTabCache>,
     custom_lsb_result_update: Option<Option<CustomLsbResult>>,
     scanline_summary_update: Option<Option<ScanlineSummaryCache>>,
     repair_diag: Option<RepairDiagnosis>,
@@ -564,7 +703,6 @@ struct ActiveTabSyncSnapshot {
 /// Read-only snapshot extracted from `AppStore` during `ExpertInspectorView::render`.
 struct RenderTabSnapshot {
     tab_id: u64,
-    tab_title: String,
     source_format: ImageSourceFormat,
     is_png: bool,
     doc: PngDocument,
@@ -578,6 +716,11 @@ struct RenderTabSnapshot {
     active_spotlight_id: Option<u64>,
     deep_search_cache: Option<DeepSearchTabCache>,
     ai_detect_cache: Option<AiDetectTabCache>,
+    authenticity_cache: Option<AuthenticityTabCache>,
+    authenticity_subtab: AuthenticitySubTab,
+    forensic_overlay: ForensicCanvasOverlay,
+    ela_quality: u8,
+    ela_scale: f32,
     custom_lsb_config: CustomLsbConfig,
     custom_lsb_result: Option<CustomLsbResult>,
     last_repair_actions: Vec<RepairActionLog>,
@@ -596,7 +739,7 @@ struct RenderTabSnapshot {
 /// V2 Single-Focus Studio Drawer serving the three deep technical Icon Rail panels:
 /// - `ToolRailTab::Repair`: 9-Engine (A–I) Smart PNG Repair Studio
 /// - `ToolRailTab::Forensics`: Deep Search, Native Bit-Plane Explorer, Scanline Filters & Spec Diagnostics
-/// - `ToolRailTab::AiDetect`: Offline Multi-Signal AI Image Detection & Visual Forensics
+/// - `ToolRailTab::AiDetect`: Unified 8-Pillar Authenticity Forensics, Tamper Canvas & Provenance
 pub struct ExpertInspectorView {
     store: Entity<AppStore>,
     repair_scroll_handle: ScrollHandle,
@@ -630,9 +773,6 @@ pub struct ExpertInspectorView {
     align_synced_key: Option<(u64, u64)>,
     align_width_slider: InlineSliderState,
     align_height_slider: InlineSliderState,
-
-    // Active ONNX runtime/model download progress polling task
-    _onnx_download_task: Option<Task<()>>,
 }
 
 impl ExpertInspectorView {
@@ -668,7 +808,6 @@ impl ExpertInspectorView {
             align_synced_key: None,
             align_width_slider: InlineSliderState::new(),
             align_height_slider: InlineSliderState::new(),
-            _onnx_download_task: None,
         }
     }
 
@@ -744,15 +883,26 @@ impl ExpertInspectorView {
         let is_forensics = !is_repair && !is_ai_detect;
 
         if is_ai_detect {
-            let needs_decode = self
-                .store
-                .read(cx)
-                .active_tab()
-                .is_some_and(|t| t.needs_render_refresh() || !t.stale_images.is_empty());
-            if needs_decode {
+            let (needs_decode, needs_auth_report) = {
+                let store = self.store.read(cx);
+                let nd = store
+                    .active_tab()
+                    .is_some_and(|t| t.needs_render_refresh() || !t.stale_images.is_empty());
+                let na = store.active_tab().is_some_and(|tab| {
+                    let has_decoded = tab.mod_decode.is_some();
+                    !tab.authenticity_cache.as_ref().is_some_and(|c| {
+                        c.revision == tab.content_revision && (!has_decoded || c.has_decoded_image)
+                    })
+                });
+                (nd, na)
+            };
+            if needs_decode || needs_auth_report {
                 self.store.update(cx, |store, _cx| {
-                    store.ensure_active_base_textures();
-                    store.drain_all_stale_images(window);
+                    if needs_decode {
+                        store.ensure_active_base_textures();
+                        store.drain_all_stale_images(window);
+                    }
+                    let _ = store.ensure_authenticity_report();
                 });
             }
         }
@@ -790,45 +940,6 @@ impl ExpertInspectorView {
                     })
                 } else {
                     false
-                };
-
-                let ai_detect_cache_update = if is_ai_detect {
-                    let cur_fp = get_fp();
-                    let cur_dec = tab.mod_decode.is_some();
-                    let stale = tab.ai_detect_cache.as_ref().is_none_or(|cache| {
-                        cache.doc_fingerprint != cur_fp || cache.has_decoded_image != cur_dec
-                    });
-                    if stale {
-                        let (details_expanded, strip_stealth_alpha) = tab
-                            .ai_detect_cache
-                            .as_ref()
-                            .map(|c| (c.details_expanded, c.strip_stealth_alpha))
-                            .unwrap_or((false, true));
-                        let decoded = tab.mod_decode.as_ref().map(|d| &d.image);
-                        let report = if is_png {
-                            ai_detect::detect_ai_image(&tab.doc, decoded)
-                        } else if let Some(decoded_img) = decoded {
-                            let raw_bytes = tab.raw_source_bytes.as_deref().unwrap_or(&[]);
-                            ai_detect::detect_ai_generic_image(
-                                tab.source_format,
-                                raw_bytes,
-                                decoded_img,
-                            )
-                        } else {
-                            ai_detect::detect_ai_image(&tab.doc, None)
-                        };
-                        Some(AiDetectTabCache::new(
-                            cur_fp,
-                            cur_dec,
-                            report,
-                            details_expanded,
-                            strip_stealth_alpha,
-                        ))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
                 };
 
                 let custom_lsb_result_update = if is_png
@@ -897,7 +1008,6 @@ impl ExpertInspectorView {
                     overlay_bp,
                     diag_issues,
                     invalidate_deep_search,
-                    ai_detect_cache_update,
                     custom_lsb_result_update,
                     scanline_summary_update,
                     repair_diag,
@@ -912,7 +1022,6 @@ impl ExpertInspectorView {
             overlay_bp,
             diag_issues,
             invalidate_deep_search,
-            ai_detect_cache_update,
             custom_lsb_result_update,
             scanline_summary_update,
             repair_diag,
@@ -946,18 +1055,12 @@ impl ExpertInspectorView {
             }
         }
 
-        if invalidate_deep_search
-            || ai_detect_cache_update.is_some()
-            || custom_lsb_result_update.is_some()
-        {
+        if invalidate_deep_search || custom_lsb_result_update.is_some() {
             self.store.update(cx, |store, _| {
                 if let Some(tab) = store.active_tab_mut() {
                     if tab.id == tab_id {
                         if invalidate_deep_search {
                             tab.deep_search_cache = None;
-                        }
-                        if let Some(ai_cache) = ai_detect_cache_update {
-                            tab.ai_detect_cache = Some(ai_cache);
                         }
                         if let Some(res_opt) = custom_lsb_result_update {
                             tab.custom_lsb_result = res_opt;
@@ -6389,14 +6492,14 @@ impl ExpertInspectorView {
     }
 
     // -----------------------------------------------------------------------
-    // Actions & Renderer: Dedicated ToolRailTab::AiDetect Drawer + Local ONNX
+    // Actions & Renderer: Dedicated ToolRailTab::AiDetect Authenticity Drawer
     // -----------------------------------------------------------------------
 
-    /// Triggers a non-blocking background ONNX neural inference pass for the active tab whenever
+    /// Requests a background ONNX neural inference pass via `PendingAppAction` whenever
     /// `AiDetect` is open, runtime + selected model are installed, no inference is currently
-    /// running, and the tab's `neural_config_key` does not match `prefs.ai_neural_config_key()`.
+    /// running, and the tab's `authenticity_cache.neural_config_key` differs from the active config.
     fn maybe_trigger_onnx_inference(&mut self, cx: &mut Context<Self>) {
-        let job = {
+        let should_request = {
             let store = self.store.read(cx);
             if store.prefs.active_rail_tab != ToolRailTab::AiDetect {
                 return;
@@ -6407,270 +6510,46 @@ impl ExpertInspectorView {
             ) {
                 return;
             }
-
+            if store
+                .pending_app_actions
+                .contains(&PendingAppAction::RunAuthenticityOnnxInference)
+            {
+                return;
+            }
             let preset = store.prefs.ai_model_preset;
-            let custom_path = store.prefs.ai_custom_model_path.clone();
-            let custom_logit_idx = store.prefs.ai_custom_logit_index;
-            let tta_enabled = store.prefs.ai_tta_enabled;
+            let custom_path = store.prefs.ai_custom_model_path.as_deref();
+            if !onnx_ai::is_runtime_installed() || !onnx_ai::is_model_installed(preset, custom_path)
+            {
+                return;
+            }
             let desired_key = store.prefs.ai_neural_config_key();
-
-            let Some(tab) = store.active_tab() else {
-                return;
-            };
-            let Some(cache) = tab.ai_detect_cache.as_ref() else {
-                return;
-            };
-            if cache.neural_running
-                || cache.neural_config_key.as_deref() == Some(desired_key.as_str())
-            {
-                return;
-            }
-            let Some(dec) = tab.mod_decode.as_ref() else {
-                return;
-            };
-            if !onnx_ai::is_runtime_installed()
-                || !onnx_ai::is_model_installed(preset, custom_path.as_deref())
-            {
-                return;
-            }
-
-            (
-                tab.id,
-                cache.doc_fingerprint,
-                desired_key,
-                dec.image.clone(),
-                preset,
-                custom_path,
-                custom_logit_idx,
-                tta_enabled,
-            )
+            store.active_tab().is_some_and(|tab| {
+                tab.mod_decode.is_some()
+                    && tab.authenticity_cache.as_ref().is_some_and(|cache| {
+                        !cache.neural_running && cache.neural_config_key != desired_key
+                    })
+            })
         };
 
-        let (
-            tab_id,
-            expected_fp,
-            desired_key,
-            img_clone,
-            preset,
-            custom_path,
-            custom_logit_idx,
-            tta_enabled,
-        ) = job;
-
-        self.store.update(cx, |store, _| {
-            if let Some(tab) = store.tabs.iter_mut().find(|t| t.id == tab_id) {
-                if let Some(cache) = tab.ai_detect_cache.as_mut() {
-                    if cache.doc_fingerprint == expected_fp {
-                        cache.neural_running = true;
-                        cache.neural_error = None;
-                    }
-                }
-            }
-        });
-
-        let store = self.store.clone();
-        cx.spawn(async move |_this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    onnx_ai::run_onnx_ai_inference(
-                        &img_clone,
-                        preset,
-                        custom_path.as_deref(),
-                        custom_logit_idx,
-                        tta_enabled,
-                    )
-                })
-                .await;
-
-            let _ = store.update(cx, |store, cx| {
-                let current_key = store.prefs.ai_neural_config_key();
-                if let Some(tab) = store.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    if let Some(cache) = tab.ai_detect_cache.as_mut() {
-                        if cache.doc_fingerprint == expected_fp {
-                            cache.neural_running = false;
-                            if current_key == desired_key {
-                                match outcome {
-                                    Ok(neural_out) => {
-                                        ai_detect::fuse_neural_result(
-                                            &mut cache.report,
-                                            neural_out.into(),
-                                        );
-                                        cache.neural_config_key = Some(desired_key);
-                                        cache.neural_error = None;
-                                    }
-                                    Err(err) => {
-                                        cache.neural_config_key = Some(desired_key);
-                                        cache.neural_error = Some(err);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        if should_request {
+            self.store.update(cx, |store, cx| {
+                store.request_app_action(PendingAppAction::RunAuthenticityOnnxInference);
                 cx.notify();
             });
-        })
-        .detach();
+        }
     }
 
     fn start_onnx_model_download(&mut self, cx: &mut Context<Self>) {
-        let (preset, use_cn_mirror, custom_path) = {
-            let store = self.store.read(cx);
+        self.store.update(cx, |store, cx| {
             if matches!(
                 store.prefs.ai_model_download_state,
                 AiModelDownloadState::Downloading { .. }
             ) {
                 return;
             }
-            (
-                store.prefs.ai_model_preset,
-                store.prefs.ai_use_cn_mirror,
-                store.prefs.ai_custom_model_path.clone(),
-            )
-        };
-
-        let initial_stage = if onnx_ai::is_runtime_installed() {
-            DownloadStage::ModelDownload
-        } else {
-            DownloadStage::RuntimeProbe
-        };
-
-        self.store.update(cx, |store, cx| {
-            store.prefs.ai_model_download_state = AiModelDownloadState::Downloading {
-                preset,
-                stage: initial_stage,
-                downloaded_bytes: 0,
-                total_bytes: None,
-            };
+            store.request_app_action(PendingAppAction::DownloadAuthenticityOnnxModel);
             cx.notify();
         });
-
-        let progress = Arc::new((
-            AtomicU8::new(download_stage_to_u8(initial_stage)),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-        ));
-        let done_flag = Arc::new(AtomicBool::new(false));
-        let result_slot: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
-
-        let progress_bg = progress.clone();
-        let done_bg = done_flag.clone();
-        let result_bg = result_slot.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let outcome = onnx_ai::download_runtime_and_model(
-                    preset,
-                    use_cn_mirror,
-                    custom_path.as_deref(),
-                    |stage, downloaded, total| {
-                        progress_bg
-                            .0
-                            .store(download_stage_to_u8(stage), Ordering::Relaxed);
-                        progress_bg.1.store(downloaded, Ordering::Relaxed);
-                        progress_bg.2.store(total.unwrap_or(0), Ordering::Relaxed);
-                    },
-                );
-                if let Ok(mut guard) = result_bg.lock() {
-                    *guard = Some(outcome);
-                }
-                done_bg.store(true, Ordering::Release);
-            })
-            .detach();
-
-        self._onnx_download_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-
-                let stage = download_stage_from_u8(progress.0.load(Ordering::Relaxed));
-                let dl = progress.1.load(Ordering::Relaxed);
-                let tot_raw = progress.2.load(Ordering::Relaxed);
-                let tot = (tot_raw > 0).then_some(tot_raw);
-                let finished = done_flag.load(Ordering::Acquire);
-
-                if finished {
-                    let outcome = result_slot
-                        .lock()
-                        .ok()
-                        .and_then(|mut guard| guard.take())
-                        .unwrap_or_else(|| {
-                            Err("ONNX model download terminated without a result.".to_string())
-                        });
-                    let _ = this.update(cx, |this, cx| {
-                        let succeeded = outcome.is_ok();
-                        this.store.update(cx, |store, cx| {
-                            let lang = store.prefs.lang;
-                            match outcome {
-                                Ok(()) => {
-                                    store.prefs.ai_model_download_state =
-                                        AiModelDownloadState::Idle;
-                                    store.persist_prefs();
-                                    if let Some(cache) = store
-                                        .active_tab_mut()
-                                        .and_then(|tab| tab.ai_detect_cache.as_mut())
-                                    {
-                                        cache.neural_config_key = None;
-                                        cache.neural_error = None;
-                                    }
-                                    store.prefs.show_toast(
-                                        ToastLevel::Success,
-                                        tr(
-                                            lang,
-                                            "ONNX 推理引擎与模型已就绪，正在执行神经模型推理",
-                                            "ONNX runtime and model ready; starting neural inference",
-                                        ),
-                                    );
-                                }
-                                Err(err) => {
-                                    store.prefs.ai_model_download_state =
-                                        AiModelDownloadState::Error(err.clone());
-                                    let msg = match lang {
-                                        Lang::Zh => format!("下载 ONNX 模型失败：{err}"),
-                                        Lang::En => format!("ONNX model download failed: {err}"),
-                                    };
-                                    store.prefs.show_toast(ToastLevel::Error, msg);
-                                }
-                            }
-                            cx.notify();
-                        });
-                        if succeeded {
-                            this.maybe_trigger_onnx_inference(cx);
-                        }
-                    });
-                    break;
-                }
-
-                let keep_going = this.update(cx, |this, cx| {
-                    this.store.update(cx, |store, cx| {
-                        if let AiModelDownloadState::Downloading {
-                            stage: cur_stage,
-                            downloaded_bytes,
-                            total_bytes,
-                            ..
-                        } = &mut store.prefs.ai_model_download_state
-                        {
-                            if *cur_stage != stage
-                                || *downloaded_bytes != dl
-                                || *total_bytes != tot
-                            {
-                                *cur_stage = stage;
-                                *downloaded_bytes = dl;
-                                *total_bytes = tot;
-                                cx.notify();
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                });
-                if !matches!(keep_going, Ok(true)) {
-                    break;
-                }
-            }
-        }));
     }
 
     fn select_ai_model_preset(&mut self, preset: AiModelPreset, cx: &mut Context<Self>) {
@@ -6684,10 +6563,10 @@ impl ExpertInspectorView {
                     store.prefs.ai_model_download_state = AiModelDownloadState::Idle;
                 }
                 store.persist_prefs();
+                store.request_app_action(PendingAppAction::RunAuthenticityOnnxInference);
                 cx.notify();
             }
         });
-        self.maybe_trigger_onnx_inference(cx);
     }
 
     fn toggle_ai_cn_mirror(&mut self, cx: &mut Context<Self>) {
@@ -6702,9 +6581,9 @@ impl ExpertInspectorView {
         self.store.update(cx, |store, cx| {
             store.prefs.ai_tta_enabled = !store.prefs.ai_tta_enabled;
             store.persist_prefs();
+            store.request_app_action(PendingAppAction::RunAuthenticityOnnxInference);
             cx.notify();
         });
-        self.maybe_trigger_onnx_inference(cx);
     }
 
     fn set_ai_custom_logit_index(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -6712,66 +6591,17 @@ impl ExpertInspectorView {
             if store.prefs.ai_custom_logit_index != index {
                 store.prefs.ai_custom_logit_index = index;
                 store.persist_prefs();
+                store.request_app_action(PendingAppAction::RunAuthenticityOnnxInference);
                 cx.notify();
             }
         });
-        self.maybe_trigger_onnx_inference(cx);
     }
 
     fn pick_custom_onnx_model(&mut self, cx: &mut Context<Self>) {
-        let lang = self.store.read(cx).prefs.lang;
-        let dialog_title = tr(
-            lang,
-            "选择本地 ONNX 图像分类模型",
-            "Select Local ONNX Model",
-        );
-        cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    std::thread::spawn(move || {
-                        rfd::FileDialog::new()
-                            .set_title(dialog_title)
-                            .add_filter("ONNX Model", &["onnx"])
-                            .pick_file()
-                    })
-                    .join()
-                    .ok()
-                    .flatten()
-                })
-                .await;
-
-            let Some(path) = picked else {
-                return;
-            };
-
-            let _ = this.update(cx, |this, cx| {
-                this.store.update(cx, |store, cx| {
-                    let lang = store.prefs.lang;
-                    store.prefs.ai_model_preset = AiModelPreset::Custom;
-                    store.prefs.ai_custom_model_path = Some(path.clone());
-                    if matches!(
-                        store.prefs.ai_model_download_state,
-                        AiModelDownloadState::Error(_)
-                    ) {
-                        store.prefs.ai_model_download_state = AiModelDownloadState::Idle;
-                    }
-                    store.persist_prefs();
-                    let fname = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("model.onnx");
-                    let msg = match lang {
-                        Lang::Zh => format!("已加载自定义模型：{fname}"),
-                        Lang::En => format!("Loaded custom model: {fname}"),
-                    };
-                    store.prefs.show_toast(ToastLevel::Success, msg);
-                    cx.notify();
-                });
-                this.maybe_trigger_onnx_inference(cx);
-            });
-        })
-        .detach();
+        self.store.update(cx, |store, cx| {
+            store.request_app_action(PendingAppAction::PickCustomOnnxModel);
+            cx.notify();
+        });
     }
 
     fn delete_cached_onnx_model(&mut self, preset: AiModelPreset, cx: &mut Context<Self>) {
@@ -6781,8 +6611,10 @@ impl ExpertInspectorView {
             match res {
                 Ok(()) => {
                     for tab in &mut store.tabs {
+                        tab.authenticity_cache = None;
                         tab.ai_detect_cache = None;
                     }
+                    let _ = store.ensure_authenticity_report();
                     store.prefs.show_toast(
                         ToastLevel::Info,
                         tr(
@@ -6806,16 +6638,88 @@ impl ExpertInspectorView {
 
     fn retry_onnx_inference(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| {
-            if let Some(cache) = store
-                .active_tab_mut()
-                .and_then(|tab| tab.ai_detect_cache.as_mut())
-            {
-                cache.neural_config_key = None;
-                cache.neural_error = None;
+            if let Some(tab) = store.active_tab_mut() {
+                if let Some(cache) = tab.authenticity_cache.as_mut() {
+                    cache.neural_config_key.clear();
+                    cache.neural_error = None;
+                }
+                if let Some(cache) = tab.ai_detect_cache.as_mut() {
+                    cache.neural_config_key = None;
+                    cache.neural_error = None;
+                }
             }
+            store.request_app_action(PendingAppAction::RunAuthenticityOnnxInference);
             cx.notify();
         });
-        self.maybe_trigger_onnx_inference(cx);
+    }
+
+    fn select_authenticity_subtab(&mut self, subtab: AuthenticitySubTab, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            if let Some(tab) = store.active_tab_mut() {
+                if tab.authenticity_subtab != subtab {
+                    tab.authenticity_subtab = subtab;
+                    cx.notify();
+                }
+            }
+        });
+    }
+
+    fn open_authenticity_workbench(&mut self, tab: AuthenticityModalTab, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.open_authenticity_modal(tab);
+            cx.notify();
+        });
+    }
+
+    fn request_pending_action(&mut self, action: PendingAppAction, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.request_app_action(action);
+            cx.notify();
+        });
+    }
+
+    fn toggle_forensic_overlay(&mut self, mode: ForensicCanvasOverlay, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.toggle_forensic_overlay(mode);
+            cx.notify();
+        });
+    }
+
+    fn clear_forensic_overlay(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.set_forensic_overlay(ForensicCanvasOverlay::None);
+            cx.notify();
+        });
+    }
+
+    fn set_ela_params_action(&mut self, quality: u8, scale: f32, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.set_ela_params(quality, scale);
+            cx.notify();
+        });
+    }
+
+    fn handle_pillar_click(&mut self, pillar_id: &str, cx: &mut Context<Self>) {
+        match pillar_id {
+            "magic_format" | "metadata_codec" | "c2pa_iptc" => {
+                self.open_authenticity_workbench(AuthenticityModalTab::MetadataAndC2pa, cx);
+            }
+            "ai_watermark" => {
+                self.select_authenticity_subtab(AuthenticitySubTab::AiModels, cx);
+            }
+            "local_tamper" => {
+                self.select_authenticity_subtab(AuthenticitySubTab::TamperCanvas, cx);
+            }
+            "timeline_path" | "provenance_chain" => {
+                self.select_authenticity_subtab(AuthenticitySubTab::Provenance, cx);
+            }
+            "cross_check" => {
+                self.open_authenticity_workbench(AuthenticityModalTab::ContradictionsAndTamper, cx);
+            }
+            _ => {
+                self.open_authenticity_workbench(AuthenticityModalTab::ChainAndTimeline, cx);
+            }
+        }
     }
 
     fn convert_active_tab_to_png_action(&mut self, cx: &mut Context<Self>) {
@@ -6828,80 +6732,16 @@ impl ExpertInspectorView {
     }
 
     fn reanalyze_ai_detect(&mut self, cx: &mut Context<Self>) {
-        let input = {
-            let store = self.store.read(cx);
-            store.active_tab().map(|tab| {
-                let (details_expanded, strip_stealth_alpha) = tab
-                    .ai_detect_cache
-                    .as_ref()
-                    .map(|c| (c.details_expanded, c.strip_stealth_alpha))
-                    .unwrap_or((false, true));
-                let doc_fp = ai_detect_tab_fingerprint(tab);
-                (
-                    tab.id,
-                    tab.is_png(),
-                    tab.source_format,
-                    tab.raw_source_bytes.clone(),
-                    tab.doc.clone(),
-                    tab.mod_decode.as_ref().map(|d| d.image.clone()),
-                    doc_fp,
-                    details_expanded,
-                    strip_stealth_alpha,
-                )
-            })
-        };
-
-        let Some((
-            tab_id,
-            is_png,
-            source_format,
-            raw_source_bytes,
-            doc,
-            decoded,
-            doc_fp,
-            details_expanded,
-            strip_stealth_alpha,
-        )) = input
-        else {
-            return;
-        };
-
-        let has_decoded = decoded.is_some();
-        let report = if is_png {
-            ai_detect::detect_ai_image(&doc, decoded.as_ref())
-        } else if let Some(ref decoded_img) = decoded {
-            ai_detect::detect_ai_generic_image(
-                source_format,
-                raw_source_bytes.as_deref().unwrap_or(&[]),
-                decoded_img,
-            )
-        } else {
-            ai_detect::detect_ai_image(&doc, None)
-        };
-
         self.store.update(cx, |store, cx| {
             let lang = store.prefs.lang;
-            if let Some(tab) = store.active_tab_mut() {
-                if tab.id == tab_id {
-                    tab.ai_detect_cache = Some(AiDetectTabCache::new(
-                        doc_fp,
-                        has_decoded,
-                        report,
-                        details_expanded,
-                        strip_stealth_alpha,
-                    ));
-                    if matches!(tab.overlay_mode, CanvasOverlayMode::AiVisual(_)) {
-                        tab.mark_dirty_render();
-                    }
-                }
-            }
+            store.recompute_authenticity_report();
+            store.request_app_action(PendingAppAction::RunAuthenticityOnnxInference);
             store.prefs.show_toast(
                 ToastLevel::Info,
-                tr(lang, "已完成重新鉴别", "Re-analysis complete"),
+                tr(lang, "已完成重新取证检测", "Forensic re-analysis complete"),
             );
             cx.notify();
         });
-        self.maybe_trigger_onnx_inference(cx);
     }
 
     fn toggle_ai_details_expanded(&mut self, cx: &mut Context<Self>) {
@@ -6926,38 +6766,6 @@ impl ExpertInspectorView {
                 cx.notify();
             }
         });
-    }
-
-    fn export_ai_report_json(
-        &self,
-        report: &AiDetectionReport,
-        tab_title: &str,
-        lang: Lang,
-        cx: &mut Context<Self>,
-    ) {
-        match serde_json::to_string_pretty(report) {
-            Ok(json) => {
-                let suggested = ai_report_export_filename(tab_title);
-                self.export_bytes_dialog(
-                    json.into_bytes(),
-                    tr(lang, "导出 AI 鉴别 JSON 报告", "Export AI Detection JSON Report"),
-                    suggested,
-                    " AI 鉴别 JSON 报告",
-                    "AI detection JSON report",
-                    cx,
-                );
-            }
-            Err(err) => {
-                self.store.update(cx, |store, cx| {
-                    let msg = match lang {
-                        Lang::Zh => format!("生成 JSON 报告失败：{err}"),
-                        Lang::En => format!("Failed to serialize JSON report: {err}"),
-                    };
-                    store.prefs.show_toast(ToastLevel::Error, msg);
-                    cx.notify();
-                });
-            }
-        }
     }
 
     fn strip_ai_traces_action(&mut self, cx: &mut Context<Self>) {
@@ -7808,11 +7616,12 @@ impl ExpertInspectorView {
         )
     }
 
-    /// Renders the sleek 「本地 ONNX 辅助模型」 section inside `ToolRailTab::AiDetect`.
+    /// Renders the upgraded 5-preset 「本地 ONNX 神经模型」 section inside `AuthenticitySubTab::AiModels`.
     fn render_onnx_model_section(
         &self,
         snap: &RenderTabSnapshot,
-        cache: &AiDetectTabCache,
+        neural_running: bool,
+        neural_error: Option<&str>,
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
@@ -7826,59 +7635,152 @@ impl ExpertInspectorView {
             AiModelDownloadState::Downloading { .. }
         );
 
-        let header_meta: Option<SharedString> = if cache.neural_running {
+        let header_meta: Option<SharedString> = if neural_running {
             Some(tr(lang, "推理中", "Inferring").into())
         } else if runtime_ok && model_ok {
             Some(tr(lang, "已启用", "Active").into())
         } else {
-            Some(tr(lang, "可选增强", "Optional").into())
+            Some(tr(lang, "5 款可选模型", "5 Presets").into())
         };
 
-        // 3-way Model Preset Selector
-        let preset_pills = segmented_pill_container(theme)
+        // Clean 5-preset selector grid (2×2 built-in + full-width Custom) — zero overflow at 340px
+        let hover_bg = theme.surface_hover;
+        let render_preset_card = |id: &'static str, target: AiModelPreset, cx: &mut Context<Self>| {
+            let active = preset == target;
+            let cached = onnx_ai::is_model_installed(target, snap.ai_custom_model_path.as_deref());
+            let (title, sub) = onnx_preset_chip_labels(target, lang);
+            div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .flex_1()
+                .min_w_0()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(if active {
+                    theme.accent_soft
+                } else {
+                    theme.subcard_bg
+                })
+                .border_1()
+                .border_color(if active {
+                    theme.accent_border
+                } else {
+                    theme.border_subtle
+                })
+                .cursor_pointer()
+                .hover(move |s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(hover_bg)
+                    }
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_ai_model_preset(target, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .font(ui_font_semibold())
+                                .text_size(px(11.0))
+                                .line_height(px(14.5))
+                                .text_color(if active {
+                                    theme.accent
+                                } else {
+                                    theme.text_primary
+                                })
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(title),
+                        )
+                        .when(cached, |row| {
+                            row.child(status_dot(theme.success))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(9.5))
+                                .line_height(px(13.0))
+                                .text_color(theme.text_muted)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(sub),
+                        ),
+                )
+        };
+
+        let preset_grid = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
             .w_full()
+            .min_w_0()
             .child(
-                segmented_pill_item(
-                    "v2-ai-preset-distilled",
-                    tr(lang, "轻量蒸馏", "Distilled"),
-                    preset == AiModelPreset::DistilledInt8,
-                    theme,
-                )
-                .flex_1()
-                .px(px(6.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.select_ai_model_preset(AiModelPreset::DistilledInt8, cx);
-                })),
+                div()
+                    .flex()
+                    .gap(px(5.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(render_preset_card(
+                        "v2-ai-preset-distilled",
+                        AiModelPreset::DistilledInt8,
+                        cx,
+                    ))
+                    .child(render_preset_card(
+                        "v2-ai-preset-smogy",
+                        AiModelPreset::SmogyInt8,
+                        cx,
+                    )),
             )
             .child(
-                segmented_pill_item(
-                    "v2-ai-preset-smogy",
-                    tr(lang, "高精度", "High-Acc"),
-                    preset == AiModelPreset::SmogyInt8,
-                    theme,
-                )
-                .flex_1()
-                .px(px(6.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.select_ai_model_preset(AiModelPreset::SmogyInt8, cx);
-                })),
+                div()
+                    .flex()
+                    .gap(px(5.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(render_preset_card(
+                        "v2-ai-preset-deepfake-v2",
+                        AiModelPreset::DeepfakeV2Int8,
+                        cx,
+                    ))
+                    .child(render_preset_card(
+                        "v2-ai-preset-community-vit",
+                        AiModelPreset::CommunityForensicsViT,
+                        cx,
+                    )),
             )
             .child(
-                segmented_pill_item(
-                    "v2-ai-preset-custom",
-                    tr(lang, "自定义", "Custom"),
-                    preset == AiModelPreset::Custom,
-                    theme,
-                )
-                .flex_1()
-                .px(px(6.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.select_ai_model_preset(AiModelPreset::Custom, cx);
-                })),
+                div()
+                    .flex()
+                    .w_full()
+                    .min_w_0()
+                    .child(render_preset_card(
+                        "v2-ai-preset-custom",
+                        AiModelPreset::Custom,
+                        cx,
+                    )),
             );
 
         // Status badge inside Model Meta Inset
-        let (status_label, status_bg, status_fg) = if cache.neural_running {
+        let (status_label, status_bg, status_fg) = if neural_running {
             (
                 tr(lang, "正在推理...", "Inferring..."),
                 theme.indigo_soft,
@@ -7904,13 +7806,7 @@ impl ExpertInspectorView {
             )
         };
 
-        let meta_subline = match preset {
-            AiModelPreset::DistilledInt8 => format!("{:.1} MB · {}", meta.approx_mb, meta.license),
-            AiModelPreset::SmogyInt8 => {
-                format!("{:.1} MB · Swin · {}", meta.approx_mb, meta.license)
-            }
-            AiModelPreset::Custom => tr(lang, "本地 .onnx · 224×224", "Local .onnx · 224×224").to_string(),
-        };
+        let meta_subline = onnx_preset_meta_subline(preset, lang);
 
         let mut meta_box = div()
             .flex()
@@ -8110,62 +8006,96 @@ impl ExpertInspectorView {
                         this.start_onnx_model_download(cx);
                     })),
                 );
+            } else if runtime_ok && model_ok {
+                meta_box = meta_box.child(
+                    div().flex().justify_end().w_full().child(
+                        compact_button_with_icon(
+                            "v2-ai-custom-rerun",
+                            IconName::RefreshCw,
+                            tr(lang, "重新复核", "Re-run Model"),
+                            ButtonVariant::SoftAccent,
+                            false,
+                            theme,
+                        )
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.retry_onnx_inference(cx);
+                        })),
+                    ),
+                );
             }
         } else if runtime_ok && model_ok {
-            // Built-in preset installed: quiet status + subtle Remove Cache link
+            // Built-in preset installed: quiet status + Re-run & Remove Cache actions
             let hover_bg = theme.surface_hover;
-            meta_box = meta_box.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .w_full()
-                    .min_w_0()
-                    .pt(px(1.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .min_w_0()
-                            .flex_1()
-                            .child(icon(IconName::CheckCircle, 12.0, theme.success))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_secondary)
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(tr(
-                                        lang,
-                                        "纯本地 CPU 离线推理",
-                                        "Offline local CPU inference",
-                                    )),
-                            ),
+            meta_box = meta_box
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .w_full()
+                        .min_w_0()
+                        .pt(px(1.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(icon(IconName::CheckCircle, 12.0, theme.success))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(tr(
+                                            lang,
+                                            "纯本地 CPU 离线推理",
+                                            "Offline local CPU inference",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("v2-ai-remove-model-cache")
+                                .flex()
+                                .items_center()
+                                .gap(px(3.5))
+                                .px(px(6.0))
+                                .py(px(2.5))
+                                .rounded(px(6.0))
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_cached_onnx_model(preset, cx);
+                                }))
+                                .child(icon(IconName::Trash, 11.0, theme.text_muted))
+                                .child(tr(lang, "移除缓存", "Remove Cache")),
+                        ),
+                )
+                .child(
+                    compact_button_with_icon(
+                        "v2-ai-rerun-model",
+                        IconName::RefreshCw,
+                        tr(lang, "重新复核当前图像", "Re-run Neural Check"),
+                        ButtonVariant::SoftAccent,
+                        false,
+                        theme,
                     )
-                    .child(
-                        div()
-                            .id("v2-ai-remove-model-cache")
-                            .flex()
-                            .items_center()
-                            .gap(px(3.5))
-                            .px(px(6.0))
-                            .py(px(2.5))
-                            .rounded(px(6.0))
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_cached_onnx_model(preset, cx);
-                            }))
-                            .child(icon(IconName::Trash, 11.0, theme.text_muted))
-                            .child(tr(lang, "移除缓存", "Remove Cache")),
-                    ),
-            );
+                    .w_full()
+                    .overflow_hidden()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.retry_onnx_inference(cx);
+                    })),
+                );
         } else if !is_downloading {
             // Built-in preset not installed: warm subtle notice + Primary download CTA
             let total_mb = if !runtime_ok {
@@ -8379,7 +8309,7 @@ impl ExpertInspectorView {
         }
 
         // Inference error notice (if ONNX inference failed on current image/model)
-        if let Some(ref inf_err) = cache.neural_error {
+        if let Some(inf_err) = neural_error {
             meta_box = meta_box.child(
                 div()
                     .flex()
@@ -8538,11 +8468,11 @@ impl ExpertInspectorView {
 
         drawer_section(theme)
             .child(drawer_section_header(
-                tr(lang, "本地 ONNX 辅助模型", "Local ONNX Neural Model"),
+                tr(lang, "离线 ONNX 神经模型", "Offline ONNX Neural Models"),
                 header_meta,
                 theme,
             ))
-            .child(preset_pills)
+            .child(preset_grid)
             .child(meta_box)
             .child(toggles_row)
     }
@@ -8678,75 +8608,64 @@ impl ExpertInspectorView {
             )
     }
 
-    fn render_ai_detect_drawer(
+    /// Renders the compact Top Verdict Header Card + Action Row + 4-way Segmented Sub-Tabs.
+    fn render_authenticity_verdict_header(
         &self,
         snap: &RenderTabSnapshot,
+        cache: &AuthenticityTabCache,
         lang: Lang,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Some(ref cache) = snap.ai_detect_cache else {
-            return drawer_section_last().child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.0))
-                    .w_full()
-                    .py(px(28.0))
-                    .child(icon(IconName::Cpu, 20.0, theme.text_muted))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(tr(lang, "正在分析图像特征...", "Analyzing image signals...")),
-                    ),
-            );
-        };
-
         let report = &cache.report;
-        let (verdict_bg, verdict_fg, verdict_icon) = ai_verdict_palette(report.verdict, theme);
-        let conf_clamped = report.confidence.clamp(0.0, 100.0);
-        let conf_frac = (conf_clamped / 100.0).clamp(0.0, 1.0);
+        let (verdict_bg, verdict_fg, verdict_icon) =
+            authenticity_verdict_palette(report.verdict, theme);
+        let risk_clamped = report.overall_risk_score.clamp(0.0, 100.0);
+        let risk_frac = (risk_clamped / 100.0).clamp(0.0, 1.0);
+        let contradiction_count = report.contradictions.len();
+        let hover_bg = theme.surface_hover;
 
-        // -------------------------------------------------------------------
-        // Section 1: Hero Verdict Card
-        // -------------------------------------------------------------------
+        // Top Verdict Card
         let mut hero_card = div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(7.0))
             .w_full()
             .min_w_0()
-            .p(px(11.0))
+            .p(px(10.0))
             .rounded(px(10.0))
             .bg(verdict_bg)
             .border_1()
-            .border_color(verdict_fg.opacity(if theme.is_dark { 0.34 } else { 0.22 }))
+            .border_color(verdict_fg.opacity(if theme.is_dark { 0.36 } else { 0.24 }))
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .w_full()
                     .min_w_0()
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .items_start()
                             .gap(px(6.0))
-                            .min_w_0()
                             .flex_1()
-                            .child(icon(verdict_icon, 15.0, verdict_fg))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .pt(px(2.0))
+                                    .flex_shrink_0()
+                                    .child(icon(verdict_icon, 15.0, verdict_fg)),
+                            )
                             .child(
                                 div()
                                     .font(ui_font_semibold())
-                                    .text_size(px(13.0))
+                                    .text_size(px(12.5))
+                                    .line_height(px(17.0))
                                     .text_color(verdict_fg)
+                                    .flex_1()
                                     .min_w_0()
-                                    .truncate()
                                     .child(tr(
                                         lang,
                                         report.verdict.label_zh(),
@@ -8756,14 +8675,46 @@ impl ExpertInspectorView {
                     )
                     .child(
                         div()
-                            .font(mono_font())
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(18.0))
-                            .line_height(px(20.0))
-                            .text_color(verdict_fg)
-                            .whitespace_nowrap()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
                             .flex_shrink_0()
-                            .child(format!("{conf_clamped:.0}%")),
+                            .child(
+                                div()
+                                    .font(mono_font())
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(13.0))
+                                    .line_height(px(16.0))
+                                    .text_color(verdict_fg)
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.card_bg.opacity(if theme.is_dark { 0.72 } else { 0.88 }))
+                                    .whitespace_nowrap()
+                                    .child(match lang {
+                                        Lang::Zh => format!("风险 {risk_clamped:.0}"),
+                                        Lang::En => format!("Risk {risk_clamped:.0}"),
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("v2-auth-reanalyze")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.card_bg.opacity(if theme.is_dark { 0.72 } else { 0.88 }))
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reanalyze_ai_detect(cx);
+                                    }))
+                                    .child(icon(IconName::RefreshCw, 12.5, theme.text_secondary)),
+                            ),
                     ),
             )
             .child(
@@ -8776,108 +8727,75 @@ impl ExpertInspectorView {
                     .child(
                         div()
                             .h_full()
-                            .w(relative(conf_frac))
+                            .w(relative(risk_frac))
                             .rounded(px(RADIUS_PILL))
                             .bg(verdict_fg),
                     ),
             );
 
-        if !report.detected_tools.is_empty() {
-            let mut pills = div().flex().flex_wrap().items_center().gap(px(4.0)).w_full();
-            for tool in &report.detected_tools {
-                pills = pills.child(
-                    pill_badge(
-                        tool.clone(),
-                        theme.card_bg.opacity(if theme.is_dark { 0.72 } else { 0.90 }),
-                        verdict_fg,
-                    )
-                    .px(px(7.0))
-                    .py(px(2.0)),
-                );
-            }
-            hero_card = hero_card.child(pills);
+        // Status chips strip (contradiction count, magic spoofing, neural status)
+        let mut status_chips = div().flex().flex_wrap().items_center().gap(px(4.0)).w_full();
+        let mut has_status_chip = false;
+        if contradiction_count > 0 {
+            has_status_chip = true;
+            status_chips = status_chips.child(
+                pill_badge(
+                    match lang {
+                        Lang::Zh => format!("{contradiction_count} 项矛盾"),
+                        Lang::En => format!("{contradiction_count} conflict(s)"),
+                    },
+                    theme.danger_soft,
+                    theme.danger,
+                )
+                .px(px(6.5))
+                .py(px(1.5)),
+            );
         }
-
+        if report.container.magic.spoofing_detected {
+            has_status_chip = true;
+            status_chips = status_chips.child(
+                pill_badge(
+                    tr(lang, "扩展名伪装", "Ext Spoofed"),
+                    theme.danger_soft,
+                    theme.danger,
+                )
+                .px(px(6.5))
+                .py(px(1.5)),
+            );
+        }
         if cache.neural_running {
-            hero_card = hero_card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .w_full()
-                    .min_w_0()
-                    .px(px(7.0))
-                    .py(px(4.5))
-                    .rounded(px(6.0))
-                    .bg(theme.card_bg.opacity(if theme.is_dark { 0.72 } else { 0.90 }))
-                    .child(icon(IconName::Cpu, 12.0, theme.indigo))
-                    .child(
-                        div()
-                            .font(ui_font_medium())
-                            .text_size(px(11.0))
-                            .text_color(theme.indigo)
-                            .flex_1()
-                            .min_w_0()
-                            .child(tr(
-                                lang,
-                                "本地 ONNX 神经模型正在后台推理，完成后自动融合结论...",
-                                "Local ONNX model running in background; verdict will fuse automatically...",
-                            )),
-                    ),
+            has_status_chip = true;
+            status_chips = status_chips.child(
+                pill_badge(
+                    tr(lang, "ONNX 推理中", "ONNX Running"),
+                    theme.card_bg.opacity(if theme.is_dark { 0.72 } else { 0.90 }),
+                    theme.indigo,
+                )
+                .px(px(6.5))
+                .py(px(1.5)),
             );
-        } else if let Some(ref nr) = report.neural_result {
+        } else if let Some(ref nr) = report.ai_report.neural_result {
+            has_status_chip = true;
             let ai_pct = (nr.ai_probability * 100.0).clamp(0.0, 100.0);
-            let real_pct = (nr.real_probability * 100.0).clamp(0.0, 100.0);
-            hero_card = hero_card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .w_full()
-                    .min_w_0()
-                    .px(px(7.0))
-                    .py(px(4.5))
-                    .rounded(px(6.0))
-                    .bg(theme.card_bg.opacity(if theme.is_dark { 0.72 } else { 0.90 }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.5))
-                            .min_w_0()
-                            .flex_1()
-                            .child(icon(IconName::Cpu, 11.5, verdict_fg))
-                            .child(
-                                div()
-                                    .font(ui_font_medium())
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_primary)
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(tr(lang, "神经模型复核", "Neural Model")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font(mono_font())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(11.0))
-                            .text_color(verdict_fg)
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .child(match lang {
-                                Lang::Zh => format!("AI {ai_pct:.1}% · 实拍 {real_pct:.1}%"),
-                                Lang::En => format!("AI {ai_pct:.1}% · Real {real_pct:.1}%"),
-                            }),
-                    ),
+            status_chips = status_chips.child(
+                pill_badge(
+                    format!("ONNX AI {ai_pct:.0}%"),
+                    theme.card_bg.opacity(if theme.is_dark { 0.72 } else { 0.90 }),
+                    verdict_fg,
+                )
+                .px(px(6.5))
+                .py(px(1.5)),
             );
         }
+        if has_status_chip {
+            hero_card = hero_card.child(status_chips);
+        }
 
+        // Plain-language summary (1-2 lines)
         hero_card = hero_card.child(
             div()
                 .text_xs()
-                .line_height(px(17.0))
+                .line_height(px(16.5))
                 .text_color(theme.text_primary)
                 .w_full()
                 .child(match lang {
@@ -8896,12 +8814,12 @@ impl ExpertInspectorView {
                 div()
                     .pt(px(2.0))
                     .flex_shrink_0()
-                    .child(icon(IconName::Info, 11.5, theme.text_muted)),
+                    .child(icon(IconName::Info, 11.0, theme.text_muted)),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .line_height(px(15.5))
+                    .text_size(px(10.5))
+                    .line_height(px(14.5))
                     .text_color(theme.text_muted)
                     .flex_1()
                     .min_w_0()
@@ -8911,76 +8829,813 @@ impl ExpertInspectorView {
                     }),
             );
 
-        let sec1 = drawer_section(theme)
-            .child(hero_card)
-            .child(caveat_row);
-
-        // -------------------------------------------------------------------
-        // Section 2: Local ONNX Neural Model Manager & Live Download
-        // -------------------------------------------------------------------
-        let sec_onnx = self.render_onnx_model_section(snap, cache, lang, theme, cx);
-
-        // -------------------------------------------------------------------
-        // Section 3: Canvas Visual Forensics (3-View Toggle)
-        // -------------------------------------------------------------------
-        let active_ai_visual = match snap.overlay_mode {
-            CanvasOverlayMode::AiVisual(mode) => Some(mode),
-            _ => None,
-        };
-        let visual_modes: [(AiCanvasVisualMode, &'static str, &'static str); 3] = [
-            (
-                AiCanvasVisualMode::PatchHeatmap,
-                "v2-ai-vis-heatmap",
-                tr(lang, "局部热力图", "Heatmap"),
-            ),
-            (
-                AiCanvasVisualMode::NoiseResidual,
-                "v2-ai-vis-noise",
-                tr(lang, "噪声残差", "Noise"),
-            ),
-            (
-                AiCanvasVisualMode::FftSpectrum,
-                "v2-ai-vis-fft",
-                tr(lang, "2D 频谱", "2D FFT"),
-            ),
-        ];
-
-        let mut visual_row = div()
+        // Action Row: Primary Workbench CTA + Secondary Export HTML + small JSON button
+        let action_row = div()
             .flex()
             .items_center()
             .gap(px(5.0))
             .w_full()
-            .min_w_0();
-        for (mode, btn_id, label) in visual_modes {
-            let is_active = active_ai_visual == Some(mode);
-            visual_row = visual_row.child(
-                compact_button(
-                    btn_id,
-                    label,
-                    if is_active {
-                        ButtonVariant::SoftAccent
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    is_active,
+            .min_w_0()
+            .child(
+                compact_button_with_icon(
+                    "v2-auth-open-workbench",
+                    IconName::Maximize2,
+                    tr(lang, "打开完整取证工作台", "Full Workbench"),
+                    ButtonVariant::Primary,
+                    false,
                     theme,
                 )
                 .flex_1()
-                .px(px(6.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_overlay_mode(CanvasOverlayMode::AiVisual(mode), cx);
+                .min_w_0()
+                .overflow_hidden()
+                .px(px(7.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_authenticity_workbench(AuthenticityModalTab::ChainAndTimeline, cx);
                 })),
+            )
+            .child(
+                compact_button_with_icon(
+                    "v2-auth-export-html",
+                    IconName::Download,
+                    tr(lang, "导出 HTML", "HTML"),
+                    ButtonVariant::Secondary,
+                    false,
+                    theme,
+                )
+                .flex_shrink_0()
+                .overflow_hidden()
+                .px(px(7.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.request_pending_action(PendingAppAction::ExportAuthenticityHtml, cx);
+                })),
+            )
+            .child(
+                compact_button(
+                    "v2-auth-export-json",
+                    "JSON",
+                    ButtonVariant::Secondary,
+                    false,
+                    theme,
+                )
+                .flex_shrink_0()
+                .overflow_hidden()
+                .px(px(7.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.request_pending_action(PendingAppAction::ExportAuthenticityJson, cx);
+                })),
+            );
+
+        // 4 Compact Segmented Sub-Tabs
+        let active_subtab = snap.authenticity_subtab;
+        let subtab_items: [(AuthenticitySubTab, &'static str, &'static str); 4] = [
+            (
+                AuthenticitySubTab::Overview,
+                "v2-auth-subtab-overview",
+                tr(lang, "总览", "Overview"),
+            ),
+            (
+                AuthenticitySubTab::TamperCanvas,
+                "v2-auth-subtab-tamper",
+                tr(lang, "篡改画布", "Tamper"),
+            ),
+            (
+                AuthenticitySubTab::Provenance,
+                "v2-auth-subtab-provenance",
+                tr(lang, "溯源链路", "Origin"),
+            ),
+            (
+                AuthenticitySubTab::AiModels,
+                "v2-auth-subtab-ai",
+                tr(lang, "AI 模型", "AI"),
+            ),
+        ];
+
+        let mut subtab_bar = segmented_pill_container(theme).w_full().min_w_0();
+        for (subtab, btn_id, label) in subtab_items {
+            subtab_bar = subtab_bar.child(
+                segmented_pill_item(btn_id, label, active_subtab == subtab, theme)
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(4.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_authenticity_subtab(subtab, cx);
+                    })),
             );
         }
 
-        let sec2 = drawer_section(theme)
+        drawer_section(theme)
+            .child(hero_card)
+            .child(caveat_row)
+            .child(action_row)
+            .child(subtab_bar)
+    }
+
+    /// Renders a single clickable pillar card in the 2×4 8-Dimension Forensic Checklist Grid.
+    fn render_authenticity_pillar_card(
+        &self,
+        pillar: &PillarSummary,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (badge_bg, status_fg) = pillar_status_palette(pillar.status, theme);
+        let title = pillar_drawer_short_title(pillar, lang);
+        let headline_raw = match lang {
+            Lang::Zh => pillar.headline_zh.as_str(),
+            Lang::En => pillar.headline_en.as_str(),
+        };
+        let headline = clamp_drawer_takeaway(headline_raw, lang);
+        let pillar_id = pillar.id.clone();
+        let hover_bg = theme.surface_hover;
+        let border_col = match pillar.status {
+            PillarStatus::Alert => theme.danger.opacity(if theme.is_dark { 0.42 } else { 0.30 }),
+            PillarStatus::Warning => theme.warning.opacity(if theme.is_dark { 0.36 } else { 0.25 }),
+            _ => theme.border_subtle,
+        };
+
+        div()
+            .id(("v2-auth-pillar", u64::from(pillar.index)))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .flex_1()
+            .min_w_0()
+            .px(px(9.0))
+            .py(px(7.5))
+            .rounded(px(8.0))
+            .bg(theme.subcard_bg)
+            .border_1()
+            .border_color(border_col)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.handle_pillar_click(&pillar_id, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(status_dot(status_fg))
+                            .child(
+                                div()
+                                    .font(ui_font_semibold())
+                                    .text_size(px(11.0))
+                                    .line_height(px(14.5))
+                                    .text_color(theme.text_primary)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(title),
+                            ),
+                    )
+                    .when(pillar.finding_count > 0, |row| {
+                        row.child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(badge_bg)
+                                .font(mono_font())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(9.5))
+                                .line_height(px(12.0))
+                                .text_color(status_fg)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(format!("{}", pillar.finding_count)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(10.5))
+                    .line_height(px(14.5))
+                    .text_color(theme.text_muted)
+                    .child(headline),
+            )
+    }
+
+    /// Renders a single stacked Cross-Check Contradiction card with Severity + Evidence Tier badges.
+    fn render_contradiction_card(
+        &self,
+        finding: &ContradictionFinding,
+        lang: Lang,
+        theme: &ThemeColors,
+    ) -> Div {
+        let (sev_label, sev_bg, sev_fg) =
+            contradiction_severity_badge(finding.severity, lang, theme);
+        let (tier_bg, tier_fg) = evidence_tier_palette(finding.tier, theme);
+        let tier_label = tr(lang, finding.tier.label_zh(), finding.tier.label_en());
+        let title = match lang {
+            Lang::Zh => finding.title_zh.clone(),
+            Lang::En => finding.title_en.clone(),
+        };
+        let detail = match lang {
+            Lang::Zh => finding.detail_zh.clone(),
+            Lang::En => finding.detail_en.clone(),
+        };
+        let explain = match lang {
+            Lang::Zh => finding.explain_zh.clone(),
+            Lang::En => finding.explain_en.clone(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.5))
+            .w_full()
+            .min_w_0()
+            .px(px(9.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.subcard_bg)
+            .border_1()
+            .border_color(sev_fg.opacity(if theme.is_dark { 0.36 } else { 0.24 }))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .w_full()
+                    .child(pill_badge(sev_label, sev_bg, sev_fg).px(px(6.0)).py(px(1.5)))
+                    .child(
+                        pill_badge(tier_label, tier_bg, tier_fg)
+                            .px(px(6.0))
+                            .py(px(1.5)),
+                    ),
+            )
+            .child(
+                div()
+                    .font(ui_font_semibold())
+                    .text_xs()
+                    .line_height(px(16.0))
+                    .text_color(theme.text_primary)
+                    .w_full()
+                    .child(title),
+            )
+            .when(!detail.is_empty(), |el| {
+                el.child(
+                    div()
+                        .font(mono_font())
+                        .text_size(px(10.5))
+                        .line_height(px(15.0))
+                        .text_color(theme.text_secondary)
+                        .w_full()
+                        .child(detail),
+                )
+            })
+            .when(!explain.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(15.5))
+                        .text_color(theme.text_muted)
+                        .w_full()
+                        .child(explain),
+                )
+            })
+    }
+
+    /// Sub-Tab 1: 「总览与矛盾」 (`AuthenticitySubTab::Overview`).
+    fn render_authenticity_overview_subtab(
+        &self,
+        snap: &RenderTabSnapshot,
+        report: &AuthenticityReport,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        // 1. 8-Dimension Forensic Checklist Grid (2 columns × 4 rows)
+        let mut grid_rows = div().flex().flex_col().gap(px(6.0)).w_full().min_w_0();
+        for pair in report.pillars.chunks(2) {
+            let mut row = div().flex().gap(px(6.0)).w_full().min_w_0();
+            for p in pair {
+                row = row.child(self.render_authenticity_pillar_card(p, lang, theme, cx));
+            }
+            if pair.len() == 1 {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            grid_rows = grid_rows.child(row);
+        }
+
+        let sec_pillars = drawer_section(theme)
             .child(drawer_section_header(
-                tr(lang, "画布取证三视图", "Canvas Visual Forensics"),
-                active_ai_visual.map(|m| tr(lang, m.label_zh(), m.label_en()).into()),
+                tr(lang, "8 维取证清单", "8-Pillar Checklist"),
+                Some(tr(lang, "点击跳转详情", "Click to inspect").into()),
                 theme,
             ))
-            .child(visual_row)
-            .when_some(active_ai_visual, |el, mode| {
+            .child(grid_rows);
+
+        // 2. Cross-Check Contradictions Section
+        let mut sec_contradictions = drawer_section(theme).child(drawer_section_header(
+            tr(lang, "交叉印证与矛盾", "Cross-Check Contradictions"),
+            Some(
+                match lang {
+                    Lang::Zh => format!("{} 项", report.contradictions.len()),
+                    Lang::En => format!("{} item(s)", report.contradictions.len()),
+                }
+                .into(),
+            ),
+            theme,
+        ));
+
+        if report.contradictions.is_empty() {
+            sec_contradictions = sec_contradictions.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(theme.success_soft)
+                    .border_1()
+                    .border_color(theme.success.opacity(if theme.is_dark { 0.34 } else { 0.24 }))
+                    .child(icon(IconName::CheckCircle, 14.0, theme.success))
+                    .child(
+                        div()
+                            .font(ui_font_medium())
+                            .text_xs()
+                            .line_height(px(16.0))
+                            .text_color(theme.success)
+                            .flex_1()
+                            .min_w_0()
+                            .child(tr(
+                                lang,
+                                "交叉印证一致 · 未发现明显矛盾",
+                                "Cross-check consistent · No contradictions found",
+                            )),
+                    ),
+            );
+        } else {
+            let mut list = div().flex().flex_col().gap(px(6.0)).w_full().min_w_0();
+            for finding in &report.contradictions {
+                list = list.child(self.render_contradiction_card(finding, lang, theme));
+            }
+            sec_contradictions = sec_contradictions.child(list);
+        }
+
+        // 3. Quick Container & Magic Summary Card
+        let magic = &report.container.magic;
+        let boundary = &magic.boundary;
+        let (ext_badge_lbl, ext_badge_bg, ext_badge_fg) = if magic.spoofing_detected {
+            (
+                tr(lang, "扩展名伪装警告", "Extension Spoofed"),
+                theme.danger_soft,
+                theme.danger,
+            )
+        } else {
+            (tr(lang, "正常", "Matched"), theme.success_soft, theme.success)
+        };
+        let declared_ext_text = magic
+            .declared_extension
+            .as_deref()
+            .map(|e| format!(".{e}"))
+            .unwrap_or_else(|| tr(lang, "无扩展名", "No ext").to_string());
+
+        let (poly_label, poly_bg, poly_fg) = if boundary.polyglot_detected {
+            let fmt = boundary
+                .trailing_magic_format
+                .map(|f| f.label())
+                .unwrap_or("Binary");
+            (
+                match lang {
+                    Lang::Zh => format!("多态附加 {fmt} ({})", format_bytes(boundary.trailing_byte_count)),
+                    Lang::En => format!("Polyglot {fmt} ({})", format_bytes(boundary.trailing_byte_count)),
+                },
+                theme.danger_soft,
+                theme.danger,
+            )
+        } else if boundary.trailing_byte_count > 0 {
+            (
+                match lang {
+                    Lang::Zh => format!("尾部附加 {}", format_bytes(boundary.trailing_byte_count)),
+                    Lang::En => format!("Trailing {}", format_bytes(boundary.trailing_byte_count)),
+                },
+                theme.warning_soft,
+                theme.warning,
+            )
+        } else if boundary.container_truncated {
+            (
+                tr(lang, "容器截断", "Truncated").to_string(),
+                theme.warning_soft,
+                theme.warning,
+            )
+        } else {
+            (
+                tr(lang, "边界完整 · 无尾部载荷", "Clean Boundary").to_string(),
+                theme.success_soft,
+                theme.success,
+            )
+        };
+
+        let codec_line = if let Some(ref jpeg) = report.container.codec.jpeg {
+            let q = jpeg
+                .estimated_ijg_quality
+                .map(|v| format!("Q{v}"))
+                .unwrap_or_else(|| "Q?".to_string());
+            let enc = if jpeg.matched_encoder_profiles.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", jpeg.matched_encoder_profiles[0])
+            };
+            format!("JPEG {q} · {} · {}{enc}", jpeg.chroma_subsampling, jpeg.encoding_mode)
+        } else if let Some(ref png) = report.container.codec.png {
+            let enc = if png.inferred_encoders.is_empty() {
+                png.idat_size_pattern.clone()
+            } else {
+                png.inferred_encoders[0].clone()
+            };
+            format!("PNG {}-bit {} · {enc}", png.bit_depth, png.color_type)
+        } else {
+            match lang {
+                Lang::Zh => report.container.codec.summary_zh.clone(),
+                Lang::En => report.container.codec.summary_en.clone(),
+            }
+        };
+
+        let container_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .w_full()
+            .min_w_0()
+            .px(px(9.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.subcard_bg)
+            .border_1()
+            .border_color(if magic.spoofing_detected || boundary.polyglot_detected {
+                theme.danger.opacity(if theme.is_dark { 0.36 } else { 0.24 })
+            } else {
+                theme.border_subtle
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font(mono_font())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(11.0))
+                            .text_color(theme.text_primary)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{} ({declared_ext_text})", magic.format_label)),
+                    )
+                    .child(
+                        pill_badge(ext_badge_lbl, ext_badge_bg, ext_badge_fg)
+                            .px(px(6.0))
+                            .py(px(1.5)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .w_full()
+                    .child(
+                        pill_badge(poly_label, poly_bg, poly_fg)
+                            .px(px(6.0))
+                            .py(px(1.5)),
+                    ),
+            )
+            .child(
+                div()
+                    .font(mono_font())
+                    .text_size(px(10.5))
+                    .line_height(px(15.0))
+                    .text_color(theme.text_secondary)
+                    .w_full()
+                    .child(codec_line),
+            )
+            .child(
+                div().flex().justify_end().w_full().pt(px(1.0)).child(
+                    compact_button_with_icon(
+                        "v2-auth-open-container-modal",
+                        IconName::Code,
+                        tr(lang, "查看 EXIF / XMP / 编码详情", "Inspect Metadata & Codec"),
+                        ButtonVariant::Ghost,
+                        false,
+                        theme,
+                    )
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_authenticity_workbench(
+                            AuthenticityModalTab::MetadataAndC2pa,
+                            cx,
+                        );
+                    })),
+                ),
+            );
+
+        // 4. One-Click Strip AI Traces (preserved for PNG tabs when AI metadata/watermark exists)
+        let ai_rep = &report.ai_report;
+        let has_removable_ai_traces = ai_rep.ai_metadata.is_some()
+            || ai_rep.c2pa.is_some()
+            || ai_rep.national_aigc.is_some()
+            || ai_rep.stealth_watermark.is_some();
+
+        let sec_container = if has_removable_ai_traces {
+            drawer_section(theme)
+                .child(drawer_section_header(
+                    tr(lang, "容器与魔数指纹", "Container & Magic"),
+                    None,
+                    theme,
+                ))
+                .child(container_card)
+        } else {
+            drawer_section_last()
+                .child(drawer_section_header(
+                    tr(lang, "容器与魔数指纹", "Container & Magic"),
+                    None,
+                    theme,
+                ))
+                .child(container_card)
+        };
+
+        let sec_strip = has_removable_ai_traces.then(|| {
+            let has_stealth = ai_rep.stealth_watermark.is_some();
+            let strip_stealth = snap
+                .ai_detect_cache
+                .as_ref()
+                .is_none_or(|c| c.strip_stealth_alpha);
+            let hover_bg = theme.surface_hover;
+
+            let stealth_toggle_chip = (snap.is_png && has_stealth).then(|| {
+                let check_bg = if strip_stealth {
+                    theme.accent
+                } else {
+                    theme.subcard_bg
+                };
+                let check_border = if strip_stealth {
+                    theme.accent
+                } else {
+                    theme.border_strong
+                };
+                div()
+                    .id("v2-ai-strip-stealth-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(theme.subcard_bg)
+                    .border_1()
+                    .border_color(if strip_stealth {
+                        theme.accent_border
+                    } else {
+                        theme.border_subtle
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_ai_strip_stealth_alpha(cx);
+                    }))
+                    .child(
+                        div()
+                            .font(ui_font_medium())
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .child(tr(
+                                lang,
+                                "同时清除 Alpha 隐形水印 (Stealth)",
+                                "Also clear Alpha Stealth watermark",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(17.0))
+                            .rounded(px(5.0))
+                            .bg(check_bg)
+                            .border_1()
+                            .border_color(check_border)
+                            .flex_shrink_0()
+                            .when(strip_stealth, |el| {
+                                el.child(icon(IconName::Check, 11.5, theme.text_on_accent))
+                            }),
+                    )
+            });
+
+            drawer_section_last()
+                .child(drawer_section_header(
+                    tr(lang, "一键清理 AI 痕迹", "Strip AI Traces"),
+                    None,
+                    theme,
+                ))
+                .when(snap.is_png, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .w_full()
+                            .min_w_0()
+                            .when_some(stealth_toggle_chip, |col, chip| col.child(chip))
+                            .child(
+                                rounded_button_with_icon(
+                                    "v2-ai-strip-traces",
+                                    IconName::Trash,
+                                    tr(lang, "一键清除 AI 标识", "Strip All AI Traces"),
+                                    ButtonVariant::Danger,
+                                    false,
+                                    theme,
+                                )
+                                .w_full()
+                                .overflow_hidden()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.strip_ai_traces_action(cx);
+                                })),
+                            ),
+                    )
+                })
+                .when(!snap.is_png, |el| {
+                    el.child(
+                        compact_button_with_icon(
+                            "v2-ai-convert-to-png",
+                            IconName::RefreshCw,
+                            tr(lang, "转为 PNG 以清除元数据", "Convert to PNG to Strip Metadata"),
+                            ButtonVariant::SoftAccent,
+                            false,
+                            theme,
+                        )
+                        .w_full()
+                        .overflow_hidden()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.convert_active_tab_to_png_action(cx);
+                        })),
+                    )
+                })
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .child(sec_pillars)
+            .child(sec_contradictions)
+            .child(sec_container)
+            .when_some(sec_strip, |el, s| el.child(s))
+    }
+
+    /// Sub-Tab 2: 「篡改画布」 (`AuthenticitySubTab::TamperCanvas`).
+    fn render_authenticity_tamper_subtab(
+        &self,
+        snap: &RenderTabSnapshot,
+        report: &AuthenticityReport,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let active_overlay = snap.forensic_overlay;
+        let hover_bg = theme.surface_hover;
+
+        // 1. 6 Interactive Canvas Overlay Cards (2 columns × 3 rows)
+        let mut overlay_rows = div().flex().flex_col().gap(px(6.0)).w_full().min_w_0();
+        for pair in ForensicCanvasOverlay::ACTIVE_MODES.chunks(2) {
+            let mut row = div().flex().gap(px(6.0)).w_full().min_w_0();
+            for &mode in pair {
+                let is_active = active_overlay == mode;
+                let (ico, title, sub) = forensic_overlay_card_meta(mode, lang);
+                let btn_id: &'static str = match mode {
+                    ForensicCanvasOverlay::Ela => "v2-auth-ov-ela",
+                    ForensicCanvasOverlay::BlockGrid => "v2-auth-ov-blockgrid",
+                    ForensicCanvasOverlay::CopyMove => "v2-auth-ov-copymove",
+                    ForensicCanvasOverlay::PatchHeatmap => "v2-auth-ov-heatmap",
+                    ForensicCanvasOverlay::NoiseResidual => "v2-auth-ov-noise",
+                    ForensicCanvasOverlay::FftSpectrum => "v2-auth-ov-fft",
+                    ForensicCanvasOverlay::None => "v2-auth-ov-none",
+                };
+                row = row.child(
+                    div()
+                        .id(btn_id)
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(8.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(if is_active {
+                            theme.accent_soft
+                        } else {
+                            theme.subcard_bg
+                        })
+                        .border_1()
+                        .border_color(if is_active {
+                            theme.accent_border
+                        } else {
+                            theme.border_subtle
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_forensic_overlay(mode, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .w_full()
+                                .min_w_0()
+                                .child(icon(
+                                    ico,
+                                    12.5,
+                                    if is_active {
+                                        theme.accent
+                                    } else {
+                                        theme.text_secondary
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .font(ui_font_semibold())
+                                        .text_size(px(11.0))
+                                        .line_height(px(14.5))
+                                        .text_color(if is_active {
+                                            theme.accent
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .w_full()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .line_height(px(13.5))
+                                        .text_color(theme.text_muted)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(sub),
+                                ),
+                        ),
+                );
+            }
+            overlay_rows = overlay_rows.child(row);
+        }
+
+        let sec_overlays = drawer_section(theme)
+            .child(drawer_section_header(
+                tr(lang, "6 合 1 实时取证画布叠加", "6-in-1 Forensic Canvas Overlays"),
+                active_overlay
+                    .is_active()
+                    .then(|| tr(lang, active_overlay.label_zh(), active_overlay.label_en()).into()),
+                theme,
+            ))
+            .child(overlay_rows)
+            .when(active_overlay.is_active(), |el| {
                 el.child(
                     div()
                         .flex()
@@ -9000,25 +9655,26 @@ impl ExpertInspectorView {
                                 .line_height(px(15.5))
                                 .text_color(theme.text_secondary)
                                 .w_full()
-                                .child(tr(lang, mode.guide_zh(), mode.guide_en())),
+                                .child(tr(
+                                    lang,
+                                    active_overlay.guide_zh(),
+                                    active_overlay.guide_en(),
+                                )),
                         )
                         .child(
                             div().flex().justify_end().w_full().child(
                                 compact_button_with_icon(
-                                    "v2-ai-vis-restore",
-                                    IconName::Eye,
-                                    tr(lang, "恢复原图", "Restore Original"),
+                                    "v2-auth-ov-clear",
+                                    IconName::EyeOff,
+                                    tr(lang, "关闭画布叠加", "Disable Overlay"),
                                     ButtonVariant::Secondary,
                                     false,
                                     theme,
                                 )
                                 .h(px(24.0))
                                 .px(px(8.0))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_overlay_mode(
-                                        CanvasOverlayMode::AiVisual(mode),
-                                        cx,
-                                    );
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_forensic_overlay(cx);
                                 })),
                             ),
                         ),
@@ -9032,15 +9688,1454 @@ impl ExpertInspectorView {
                         .text_color(theme.text_muted)
                         .child(tr(
                             lang,
-                            "当前图像尚未解码像素，画布取证叠加需先修复或解码成功。",
-                            "Decoded pixels unavailable; repair or decode image to view canvas overlays.",
+                            "当前图像尚未解码像素，画布叠加需先修复或解码成功。",
+                            "Decoded pixels unavailable; repair or decode image to project overlays.",
                         )),
                 )
             });
 
-        // -------------------------------------------------------------------
-        // Section 4: Evidence Breakdown (Hard Provenance + Neural + Statistical Metrics)
-        // -------------------------------------------------------------------
+        // 2. ELA Live Tuning Controls
+        let cur_q = snap.ela_quality;
+        let cur_s = snap.ela_scale;
+        let ela_score = report.ela.anomaly_score.clamp(0.0, 100.0);
+        let ela_col = ai_score_bar_color(ela_score, theme);
+
+        let mut q_row = div().flex().items_center().gap(px(4.0)).w_full().min_w_0();
+        for q in [70u8, 80, 85, 90, 95] {
+            let active = cur_q == q;
+            q_row = q_row.child(
+                compact_button(
+                    ("v2-auth-ela-q", u64::from(q)),
+                    format!("Q{q}"),
+                    if active {
+                        ButtonVariant::SoftAccent
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    active,
+                    theme,
+                )
+                .flex_1()
+                .h(px(24.0))
+                .px(px(4.0))
+                .overflow_hidden()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_ela_params_action(q, cur_s, cx);
+                })),
+            );
+        }
+
+        let mut gain_row = div().flex().items_center().gap(px(4.0)).w_full().min_w_0();
+        for (idx, gain) in [10.0f32, 15.0, 20.0, 30.0].into_iter().enumerate() {
+            let active = (cur_s - gain).abs() < 0.5;
+            gain_row = gain_row.child(
+                compact_button(
+                    ("v2-auth-ela-gain", idx as u64),
+                    format!("{gain:.0}×"),
+                    if active {
+                        ButtonVariant::SoftAccent
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    active,
+                    theme,
+                )
+                .flex_1()
+                .h(px(24.0))
+                .px(px(4.0))
+                .overflow_hidden()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_ela_params_action(cur_q, gain, cx);
+                })),
+            );
+        }
+
+        let sec_ela = drawer_section(theme)
+            .child(drawer_section_header(
+                tr(lang, "ELA 实时参数调优", "ELA Live Tuning"),
+                Some(
+                    match lang {
+                        Lang::Zh => format!("异常 {ela_score:.0} · {} 热点", report.ela.hotspot_rects.len()),
+                        Lang::En => format!("Score {ela_score:.0} · {} hotspot(s)", report.ela.hotspot_rects.len()),
+                    }
+                    .into(),
+                ),
+                theme,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(9.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.subcard_bg)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_secondary)
+                                    .whitespace_nowrap()
+                                    .child(tr(lang, "重压缩质量 (Quality Q)", "Recompression Quality")),
+                            )
+                            .child(
+                                div()
+                                    .font(mono_font())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(10.5))
+                                    .text_color(ela_col)
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .child(format!("Q{cur_q} · {cur_s:.0}×")),
+                            ),
+                    )
+                    .child(q_row)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_secondary)
+                            .child(tr(lang, "残差增益倍数 (Gain)", "Error Amplification Gain")),
+                    )
+                    .child(gain_row)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .line_height(px(15.5))
+                            .text_color(theme.text_muted)
+                            .w_full()
+                            .child(match lang {
+                                Lang::Zh => report.ela.summary_zh.clone(),
+                                Lang::En => report.ela.summary_en.clone(),
+                            }),
+                    ),
+            );
+
+        // 3. JPEG Block Grid & Copy-Move Summary Cards
+        let bg_rep = &report.block_grid;
+        let cm_rep = &report.copy_move;
+        let (off_x, off_y) = bg_rep.dominant_offset;
+
+        let block_grid_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .w_full()
+            .min_w_0()
+            .px(px(9.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.subcard_bg)
+            .border_1()
+            .border_color(if bg_rep.is_cropped_grid {
+                theme.warning.opacity(if theme.is_dark { 0.36 } else { 0.26 })
+            } else {
+                theme.border_subtle
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font(ui_font_semibold())
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(tr(lang, "JPEG 8×8 网格与幽灵", "JPEG 8x8 Grid & Ghost")),
+                    )
+                    .child(
+                        pill_badge(
+                            if bg_rep.is_cropped_grid {
+                                tr(lang, "网格偏移", "Cropped Grid")
+                            } else {
+                                tr(lang, "网格对齐", "Aligned")
+                            },
+                            if bg_rep.is_cropped_grid {
+                                theme.warning_soft
+                            } else {
+                                theme.success_soft
+                            },
+                            if bg_rep.is_cropped_grid {
+                                theme.warning
+                            } else {
+                                theme.success
+                            },
+                        )
+                        .px(px(6.0))
+                        .py(px(1.5)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .w_full()
+                    .child(
+                        pill_badge(
+                            format!("Offset ({off_x}, {off_y})"),
+                            theme.card_bg,
+                            theme.text_secondary,
+                        )
+                        .px(px(6.0))
+                        .py(px(1.5)),
+                    )
+                    .child(
+                        pill_badge(
+                            match lang {
+                                Lang::Zh => format!("块效应 {:.0}", bg_rep.blockiness_score),
+                                Lang::En => format!("Block {:.0}", bg_rep.blockiness_score),
+                            },
+                            theme.card_bg,
+                            theme.text_secondary,
+                        )
+                        .px(px(6.0))
+                        .py(px(1.5)),
+                    )
+                    .child(
+                        pill_badge(
+                            match lang {
+                                Lang::Zh => format!("幽灵差异 {:.0}", bg_rep.ghost_variance_score),
+                                Lang::En => format!("Ghost {:.0}", bg_rep.ghost_variance_score),
+                            },
+                            theme.card_bg,
+                            theme.text_secondary,
+                        )
+                        .px(px(6.0))
+                        .py(px(1.5)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(15.5))
+                    .text_color(theme.text_muted)
+                    .w_full()
+                    .child(match lang {
+                        Lang::Zh => bg_rep.summary_zh.clone(),
+                        Lang::En => bg_rep.summary_en.clone(),
+                    }),
+            );
+
+        let mut copy_move_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .w_full()
+            .min_w_0()
+            .px(px(9.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.subcard_bg)
+            .border_1()
+            .border_color(if !cm_rep.matches.is_empty() {
+                theme.danger.opacity(if theme.is_dark { 0.36 } else { 0.25 })
+            } else {
+                theme.border_subtle
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font(ui_font_semibold())
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(tr(lang, "Copy-Move 克隆检测", "Copy-Move Clone Detection")),
+                    )
+                    .child(
+                        pill_badge(
+                            match lang {
+                                Lang::Zh => format!("{} 组克隆", cm_rep.matches.len()),
+                                Lang::En => format!("{} pair(s)", cm_rep.matches.len()),
+                            },
+                            if cm_rep.matches.is_empty() {
+                                theme.success_soft
+                            } else {
+                                theme.danger_soft
+                            },
+                            if cm_rep.matches.is_empty() {
+                                theme.success
+                            } else {
+                                theme.danger
+                            },
+                        )
+                        .px(px(6.0))
+                        .py(px(1.5)),
+                    ),
+            );
+
+        if !cm_rep.matches.is_empty() {
+            let mut match_rows = div().flex().flex_col().gap(px(3.5)).w_full().min_w_0();
+            for m in cm_rep.matches.iter().take(4) {
+                match_rows = match_rows.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(theme.card_bg)
+                        .child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(10.0))
+                                .text_color(theme.text_secondary)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!(
+                                    "({},{}) → ({},{}) · {}×{}",
+                                    m.src_x, m.src_y, m.dst_x, m.dst_y, m.width, m.height
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font(mono_font())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(10.0))
+                                .text_color(theme.danger)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(format!("{:.1}%", m.similarity)),
+                        ),
+                );
+            }
+            copy_move_card = copy_move_card.child(match_rows);
+        }
+
+        copy_move_card = copy_move_card.child(
+            div()
+                .text_size(px(11.0))
+                .line_height(px(15.5))
+                .text_color(theme.text_muted)
+                .w_full()
+                .child(match lang {
+                    Lang::Zh => cm_rep.summary_zh.clone(),
+                    Lang::En => cm_rep.summary_en.clone(),
+                }),
+        );
+
+        let has_thumb = report.exif_thumbnail.is_some();
+        let sec_grid_cm = if has_thumb {
+            drawer_section(theme)
+                .child(drawer_section_header(
+                    tr(lang, "块网格与克隆检测摘要", "Block Grid & Copy-Move"),
+                    None,
+                    theme,
+                ))
+                .child(block_grid_card)
+                .child(copy_move_card)
+        } else {
+            drawer_section_last()
+                .child(drawer_section_header(
+                    tr(lang, "块网格与克隆检测摘要", "Block Grid & Copy-Move"),
+                    None,
+                    theme,
+                ))
+                .child(block_grid_card)
+                .child(copy_move_card)
+        };
+
+        // 4. EXIF Embedded Thumbnail Comparison Card (if present)
+        let sec_thumb = report.exif_thumbnail.as_ref().map(|thumb| {
+            let mismatch = thumb.mismatch_detected;
+            let border_col = if mismatch {
+                theme.danger.opacity(if theme.is_dark { 0.40 } else { 0.28 })
+            } else {
+                theme.border_subtle
+            };
+            drawer_section_last()
+                .child(drawer_section_header(
+                    tr(lang, "EXIF 内嵌缩略图比对", "EXIF Thumbnail Comparison"),
+                    Some(
+                        format!("{}×{}", thumb.thumb_width, thumb.thumb_height).into(),
+                    ),
+                    theme,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(9.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(theme.subcard_bg)
+                        .border_1()
+                        .border_color(border_col)
+                        .when(mismatch, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(5.0))
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(7.0))
+                                    .py(px(5.5))
+                                    .rounded(px(6.0))
+                                    .bg(theme.danger_soft)
+                                    .child(
+                                        div()
+                                            .pt(px(1.5))
+                                            .flex_shrink_0()
+                                            .child(icon(IconName::AlertTriangle, 12.0, theme.danger)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font(ui_font_semibold())
+                                            .text_size(px(11.0))
+                                            .line_height(px(15.0))
+                                            .text_color(theme.danger)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(tr(
+                                                lang,
+                                                "内嵌缩略图与主图显著不一致，疑似二次修改",
+                                                "Embedded thumbnail diverges from main image",
+                                            )),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .w_full()
+                                .child(
+                                    pill_badge(
+                                        format!("SSIM {:.3}", thumb.ssim),
+                                        if mismatch {
+                                            theme.danger_soft
+                                        } else {
+                                            theme.success_soft
+                                        },
+                                        if mismatch {
+                                            theme.danger
+                                        } else {
+                                            theme.success
+                                        },
+                                    )
+                                    .px(px(6.0))
+                                    .py(px(1.5)),
+                                )
+                                .child(
+                                    pill_badge(
+                                        format!("pHash {}/64", thumb.phash_distance),
+                                        theme.card_bg,
+                                        theme.text_secondary,
+                                    )
+                                    .px(px(6.0))
+                                    .py(px(1.5)),
+                                )
+                                .child(
+                                    pill_badge(
+                                        match lang {
+                                            Lang::Zh => format!("旋转 {}°", thumb.best_rotation_deg),
+                                            Lang::En => format!("Rot {}°", thumb.best_rotation_deg),
+                                        },
+                                        theme.card_bg,
+                                        theme.text_secondary,
+                                    )
+                                    .px(px(6.0))
+                                    .py(px(1.5)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .line_height(px(15.5))
+                                .text_color(theme.text_muted)
+                                .w_full()
+                                .child(match lang {
+                                    Lang::Zh => thumb.summary_zh.clone(),
+                                    Lang::En => thumb.summary_en.clone(),
+                                }),
+                        )
+                        .child(
+                            compact_button_with_icon(
+                                "v2-auth-thumb-compare-modal",
+                                IconName::ArrowLeftRight,
+                                tr(lang, "在宽屏工作台并排对比", "Compare Side-by-Side"),
+                                ButtonVariant::SoftAccent,
+                                false,
+                                theme,
+                            )
+                            .w_full()
+                            .overflow_hidden()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_authenticity_workbench(
+                                    AuthenticityModalTab::ContradictionsAndTamper,
+                                    cx,
+                                );
+                            })),
+                        ),
+                )
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .child(sec_overlays)
+            .child(sec_ela)
+            .child(sec_grid_cm)
+            .when_some(sec_thumb, |el, s| el.child(s))
+    }
+
+    /// Renders a single numbered node card in the vertical Provenance Chain.
+    fn render_provenance_step_card(
+        &self,
+        display_idx: usize,
+        node: &ProvenanceNode,
+        lang: Lang,
+        theme: &ThemeColors,
+    ) -> Div {
+        let (stage_bg, stage_fg, stage_ico) = provenance_stage_style(node.kind, theme);
+        let (tier_bg, tier_fg) = evidence_tier_palette(node.tier, theme);
+        let stage_label = tr(lang, node.kind.label_zh(), node.kind.label_en());
+        let tier_short = match (node.tier, lang) {
+            (EvidenceTier::HardEvidence, Lang::Zh) => "硬证据",
+            (EvidenceTier::StrongFingerprint, Lang::Zh) => "强指纹",
+            (EvidenceTier::ProbabilityInference, Lang::Zh) => "概率推断",
+            (EvidenceTier::HardEvidence, Lang::En) => "Hard",
+            (EvidenceTier::StrongFingerprint, Lang::En) => "Fingerprint",
+            (EvidenceTier::ProbabilityInference, Lang::En) => "Inferred",
+        };
+        let title = match lang {
+            Lang::Zh => node.title_zh.clone(),
+            Lang::En => node.title_en.clone(),
+        };
+        let detail = match lang {
+            Lang::Zh => node.detail_zh.clone(),
+            Lang::En => node.detail_en.clone(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .w_full()
+            .min_w_0()
+            .px(px(9.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.subcard_bg)
+            .border_1()
+            .border_color(match node.verified {
+                Some(false) => theme.danger.opacity(if theme.is_dark { 0.38 } else { 0.28 }),
+                Some(true) => theme.success.opacity(if theme.is_dark { 0.34 } else { 0.24 }),
+                None => theme.border_subtle,
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(5.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(18.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(stage_bg)
+                                    .text_color(stage_fg)
+                                    .font(mono_font())
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(10.0))
+                                    .flex_shrink_0()
+                                    .child(format!("{display_idx}")),
+                            )
+                            .child(icon(stage_ico, 11.5, stage_fg))
+                            .child(
+                                div()
+                                    .font(ui_font_semibold())
+                                    .text_size(px(11.0))
+                                    .text_color(stage_fg)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(stage_label),
+                            ),
+                    )
+                    .child(
+                        pill_badge(tier_short, tier_bg, tier_fg)
+                            .px(px(6.0))
+                            .py(px(1.5)),
+                    ),
+            )
+            .child(
+                div()
+                    .font(ui_font_semibold())
+                    .text_xs()
+                    .line_height(px(16.0))
+                    .text_color(theme.text_primary)
+                    .w_full()
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .w_full()
+                    .when(!node.actor_tool.trim().is_empty(), |el| {
+                        el.child(
+                            pill_badge(
+                                truncate_chars(&node.actor_tool, 30),
+                                theme.card_bg,
+                                theme.text_primary,
+                            )
+                            .px(px(6.0))
+                            .py(px(1.5)),
+                        )
+                    })
+                    .when_some(node.timestamp.as_ref().filter(|s| !s.trim().is_empty()), |el, ts| {
+                        el.child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .child(truncate_chars(ts, 22)),
+                        )
+                    })
+                    .when_some(node.verified, |el, ok| {
+                        el.child(
+                            pill_badge(
+                                if ok {
+                                    tr(lang, "已核验", "Verified")
+                                } else {
+                                    tr(lang, "校验失败", "Broken")
+                                },
+                                if ok {
+                                    theme.success_soft
+                                } else {
+                                    theme.danger_soft
+                                },
+                                if ok { theme.success } else { theme.danger },
+                            )
+                            .px(px(5.5))
+                            .py(px(1.5)),
+                        )
+                    }),
+            )
+            .when(!detail.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(theme.text_muted)
+                        .w_full()
+                        .child(detail),
+                )
+            })
+    }
+
+    /// Sub-Tab 3: 「溯源链路」 (`AuthenticitySubTab::Provenance`).
+    fn render_authenticity_provenance_subtab(
+        &self,
+        report: &AuthenticityReport,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        // 1. Compact Vertical Provenance Chain
+        let mut chain_col = div().flex().flex_col().w_full().min_w_0();
+        if report.provenance_chain.is_empty() {
+            chain_col = chain_col.child(
+                div()
+                    .px(px(9.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme.subcard_bg)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(tr(
+                        lang,
+                        "未重建出明确处理链节点，元数据可能已剥离。",
+                        "No provenance steps reconstructed; metadata may have been stripped.",
+                    )),
+            );
+        } else {
+            let total = report.provenance_chain.len();
+            for (idx, node) in report.provenance_chain.iter().enumerate() {
+                chain_col = chain_col.child(self.render_provenance_step_card(
+                    idx + 1,
+                    node,
+                    lang,
+                    theme,
+                ));
+                if idx + 1 < total {
+                    chain_col = chain_col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .pl(px(17.0))
+                            .h(px(10.0))
+                            .child(div().w(px(2.0)).h_full().bg(theme.border_strong)),
+                    );
+                }
+            }
+        }
+
+        let sec_chain = drawer_section(theme)
+            .child(drawer_section_header(
+                tr(lang, "文件溯源链路", "Provenance Chain"),
+                Some(
+                    match lang {
+                        Lang::Zh => format!("{} 步", report.provenance_chain.len()),
+                        Lang::En => format!("{} step(s)", report.provenance_chain.len()),
+                    }
+                    .into(),
+                ),
+                theme,
+            ))
+            .child(chain_col);
+
+        // 2. C2PA & IPTC Quick Status Card
+        let c2pa = &report.c2pa_full;
+        let has_any_c2pa = c2pa.has_jumbf || c2pa.has_xmp_c2pa;
+        let (c2pa_badge_lbl, c2pa_badge_bg, c2pa_badge_fg) = if !has_any_c2pa {
+            (
+                tr(lang, "无 C2PA", "No C2PA"),
+                theme.slate_badge_bg,
+                theme.slate_badge_fg,
+            )
+        } else {
+            match &c2pa.hash_status {
+                C2paHashStatus::Verified => (
+                    tr(lang, "完整性校验通过", "Integrity Verified"),
+                    theme.success_soft,
+                    theme.success,
+                ),
+                C2paHashStatus::Tampered { .. } => (
+                    tr(lang, "签名后被篡改", "Tampered After Sign"),
+                    theme.danger_soft,
+                    theme.danger,
+                ),
+                C2paHashStatus::NoDataHashAssertion => (
+                    tr(lang, "无数据哈希", "No Data Hash"),
+                    theme.info_soft,
+                    theme.info,
+                ),
+                C2paHashStatus::UnsupportedAlgorithm(_) => (
+                    tr(lang, "哈希算法受限", "Unsupported Alg"),
+                    theme.warning_soft,
+                    theme.warning,
+                ),
+                C2paHashStatus::ParseIncomplete => (
+                    tr(lang, "解析不完整", "Incomplete"),
+                    theme.warning_soft,
+                    theme.warning,
+                ),
+            }
+        };
+
+        let mut c2pa_meta_lines: Vec<(&'static str, String)> = Vec::new();
+        if let Some(ref active) = c2pa.active_manifest {
+            if let Some(ref gen) = active.claim_generator {
+                c2pa_meta_lines.push((tr(lang, "签发工具", "Generator"), gen.clone()));
+            }
+            if let Some(ref cert) = active.certificate {
+                if let Some(ref subj) = cert.subject_cn {
+                    c2pa_meta_lines.push((tr(lang, "签名主体 CN", "Subject CN"), subj.clone()));
+                }
+                if let Some(ref iss) = cert.issuer_cn {
+                    c2pa_meta_lines.push((tr(lang, "证书颁发者", "Issuer CN"), iss.clone()));
+                }
+            }
+            c2pa_meta_lines.push((
+                tr(lang, "动作 / 素材", "Actions / Ingredients"),
+                match lang {
+                    Lang::Zh => format!(
+                        "{} 项动作 · {} 项素材",
+                        active.actions.len(),
+                        active.ingredients.len()
+                    ),
+                    Lang::En => format!(
+                        "{} action(s) · {} ingredient(s)",
+                        active.actions.len(),
+                        active.ingredients.len()
+                    ),
+                },
+            ));
+        }
+
+        let iptc_author = report
+            .container
+            .iptc_8bim
+            .as_ref()
+            .and_then(|i| i.byline.as_ref().or(i.credit.as_ref()))
+            .or_else(|| report.container.exif.as_ref().and_then(|e| e.artist.as_ref()));
+        let iptc_copyright = report
+            .container
+            .iptc_8bim
+            .as_ref()
+            .and_then(|i| i.copyright_notice.as_ref())
+            .or_else(|| {
+                report
+                    .container
+                    .exif
+                    .as_ref()
+                    .and_then(|e| e.copyright.as_ref())
+            });
+        if let Some(author) = iptc_author.filter(|s| !s.trim().is_empty()) {
+            c2pa_meta_lines.push((tr(lang, "IPTC/作者", "Author"), author.clone()));
+        }
+        if let Some(copy) = iptc_copyright.filter(|s| !s.trim().is_empty()) {
+            c2pa_meta_lines.push((tr(lang, "版权声明", "Copyright"), copy.clone()));
+        }
+
+        let mut c2pa_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.5))
+            .w_full()
+            .min_w_0()
+            .px(px(9.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.subcard_bg)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font(ui_font_semibold())
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child("C2PA & IPTC"),
+                    )
+                    .child(
+                        pill_badge(c2pa_badge_lbl, c2pa_badge_bg, c2pa_badge_fg)
+                            .px(px(6.0))
+                            .py(px(1.5)),
+                    ),
+            );
+
+        for (k, v) in c2pa_meta_lines {
+            c2pa_card = c2pa_card.child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .child(k),
+                    )
+                    .child(
+                        div()
+                            .font(mono_font())
+                            .text_size(px(10.5))
+                            .text_color(theme.text_primary)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(v),
+                    ),
+            );
+        }
+
+        c2pa_card = c2pa_card
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .text_color(theme.text_muted)
+                    .w_full()
+                    .child(match lang {
+                        Lang::Zh => c2pa.summary_zh.clone(),
+                        Lang::En => c2pa.summary_en.clone(),
+                    }),
+            )
+            .child(
+                compact_button_with_icon(
+                    "v2-auth-open-c2pa-tree",
+                    IconName::Shield,
+                    tr(lang, "查看完整 C2PA / IPTC / EXIF 树", "Full C2PA / IPTC / EXIF Tree"),
+                    ButtonVariant::SoftAccent,
+                    false,
+                    theme,
+                )
+                .w_full()
+                .overflow_hidden()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_authenticity_workbench(AuthenticityModalTab::MetadataAndC2pa, cx);
+                })),
+            );
+
+        let sec_c2pa = drawer_section(theme)
+            .child(drawer_section_header(
+                tr(lang, "C2PA 凭证与 IPTC 署名", "C2PA & IPTC Credentials"),
+                None,
+                theme,
+            ))
+            .child(c2pa_card);
+
+        // 3. Timeline & Transmission Path Summary
+        let mut tl_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .w_full()
+            .min_w_0()
+            .px(px(9.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.subcard_bg)
+            .border_1()
+            .border_color(if !report.timeline_anomalies.is_empty() {
+                theme.danger.opacity(if theme.is_dark { 0.36 } else { 0.25 })
+            } else {
+                theme.border_subtle
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .w_full()
+                    .child(
+                        pill_badge(
+                            match lang {
+                                Lang::Zh => format!("{} 个时间事件", report.timeline.len()),
+                                Lang::En => format!("{} timeline event(s)", report.timeline.len()),
+                            },
+                            theme.card_bg,
+                            theme.text_primary,
+                        )
+                        .px(px(6.5))
+                        .py(px(1.5)),
+                    )
+                    .when(!report.timeline_anomalies.is_empty(), |el| {
+                        el.child(
+                            pill_badge(
+                                match lang {
+                                    Lang::Zh => {
+                                        format!("{} 项时间线异常", report.timeline_anomalies.len())
+                                    }
+                                    Lang::En => {
+                                        format!("{} anomaly(s)", report.timeline_anomalies.len())
+                                    }
+                                },
+                                theme.danger_soft,
+                                theme.danger,
+                            )
+                            .px(px(6.5))
+                            .py(px(1.5)),
+                        )
+                    }),
+            );
+
+        for anom in report.timeline_anomalies.iter().take(2) {
+            tl_card = tl_card.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(5.0))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(7.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(theme.danger_soft)
+                    .child(
+                        div()
+                            .pt(px(1.5))
+                            .flex_shrink_0()
+                            .child(icon(IconName::AlertTriangle, 11.5, theme.danger)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .text_color(theme.text_primary)
+                            .flex_1()
+                            .min_w_0()
+                            .child(match lang {
+                                Lang::Zh => anom.title_zh.clone(),
+                                Lang::En => anom.title_en.clone(),
+                            }),
+                    ),
+            );
+        }
+
+        // Transmission path summary + suspected platforms (explicitly labeled ProbabilityInference)
+        tl_card = tl_card.child(
+            div()
+                .text_size(px(11.0))
+                .line_height(px(15.5))
+                .text_color(theme.text_secondary)
+                .w_full()
+                .child(match lang {
+                    Lang::Zh => report.transmission.summary_zh.clone(),
+                    Lang::En => report.transmission.summary_en.clone(),
+                }),
+        );
+
+        if !report.transmission.suspected_platforms.is_empty() {
+            let (inf_bg, inf_fg) =
+                evidence_tier_palette(EvidenceTier::ProbabilityInference, theme);
+            let mut plat_col = div().flex().flex_col().gap(px(4.5)).w_full().min_w_0();
+            for hint in report.transmission.suspected_platforms.iter().take(3) {
+                let reason = match lang {
+                    Lang::Zh => hint.reasons_zh.first().cloned().unwrap_or_default(),
+                    Lang::En => hint.reasons_en.first().cloned().unwrap_or_default(),
+                };
+                plat_col = plat_col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(7.0))
+                        .py(px(5.5))
+                        .rounded(px(6.0))
+                        .bg(theme.card_bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .w_full()
+                                .child(
+                                    div()
+                                        .font(ui_font_semibold())
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_primary)
+                                        .whitespace_nowrap()
+                                        .child(format!("{} · {:.0}%", hint.name, hint.confidence)),
+                                )
+                                .child(
+                                    pill_badge(
+                                        tr(
+                                            lang,
+                                            EvidenceTier::ProbabilityInference.label_zh(),
+                                            EvidenceTier::ProbabilityInference.label_en(),
+                                        ),
+                                        inf_bg,
+                                        inf_fg,
+                                    )
+                                    .px(px(5.5))
+                                    .py(px(1.5)),
+                                ),
+                        )
+                        .when(!reason.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .line_height(px(14.5))
+                                    .text_color(theme.text_muted)
+                                    .w_full()
+                                    .child(reason),
+                            )
+                        }),
+                );
+            }
+            tl_card = tl_card.child(plat_col);
+        }
+
+        tl_card = tl_card.child(
+            compact_button_with_icon(
+                "v2-auth-open-timeline-modal",
+                IconName::Activity,
+                tr(lang, "在宽屏工作台查看完整时间线", "Full Timeline in Workbench"),
+                ButtonVariant::Secondary,
+                false,
+                theme,
+            )
+            .w_full()
+            .overflow_hidden()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_authenticity_workbench(AuthenticityModalTab::ChainAndTimeline, cx);
+            })),
+        );
+
+        let sec_timeline = drawer_section_last()
+            .child(drawer_section_header(
+                tr(lang, "时间线与传播路径", "Timeline & Transmission"),
+                None,
+                theme,
+            ))
+            .child(tl_card);
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .child(sec_chain)
+            .child(sec_c2pa)
+            .child(sec_timeline)
+    }
+
+    /// Sub-Tab 4: 「AI 与模型」 (`AuthenticitySubTab::AiModels`).
+    /// Preserves all AI detection evidence, prompts, Stealth/DWT-DCT watermarks, extended platform
+    /// hits, chunk hex jumps, statistical bars, and the upgraded 5-preset offline ONNX panel.
+    fn render_authenticity_ai_models_subtab(
+        &self,
+        snap: &RenderTabSnapshot,
+        cache: &AuthenticityTabCache,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let auth_report = &cache.report;
+        let report = &auth_report.ai_report;
+        let (ai_bg, ai_fg, ai_icon) = ai_verdict_palette(report.verdict, theme);
+        let conf_clamped = report.confidence.clamp(0.0, 100.0);
+
+        // 1. Offline ONNX Neural Model Panel (All 5 Presets)
+        let sec_onnx = self.render_onnx_model_section(
+            snap,
+            cache.neural_running,
+            cache.neural_error.as_deref(),
+            lang,
+            theme,
+            cx,
+        );
+
+        // 2. AI Signal Summary + Detected Tools + Extended Platforms + DWT-DCT Watermark
+        let mut sec_ai_signals = drawer_section(theme).child(drawer_section_header(
+            tr(lang, "AI 生成信号与水印", "AI Signals & Watermarks"),
+            Some(format!("{conf_clamped:.0}%").into()),
+            theme,
+        ));
+
+        let mut ai_summary_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .w_full()
+            .min_w_0()
+            .px(px(9.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(ai_bg)
+            .border_1()
+            .border_color(ai_fg.opacity(if theme.is_dark { 0.34 } else { 0.22 }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(icon(ai_icon, 13.5, ai_fg))
+                            .child(
+                                div()
+                                    .font(ui_font_semibold())
+                                    .text_size(px(12.0))
+                                    .text_color(ai_fg)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(tr(
+                                        lang,
+                                        report.verdict.label_zh(),
+                                        report.verdict.label_en(),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font(mono_font())
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(12.5))
+                            .text_color(ai_fg)
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .child(format!("{conf_clamped:.0}%")),
+                    ),
+            );
+
+        if !report.detected_tools.is_empty() {
+            let mut pills = div().flex().flex_wrap().items_center().gap(px(4.0)).w_full();
+            for tool in &report.detected_tools {
+                pills = pills.child(
+                    pill_badge(
+                        tool.clone(),
+                        theme.card_bg.opacity(if theme.is_dark { 0.72 } else { 0.90 }),
+                        ai_fg,
+                    )
+                    .px(px(7.0))
+                    .py(px(2.0)),
+                );
+            }
+            ai_summary_card = ai_summary_card.child(pills);
+        }
+
+        sec_ai_signals = sec_ai_signals.child(ai_summary_card);
+
+        // Extended Chinese/Global AI Platform Hits
+        if !auth_report.extended_platforms.is_empty() {
+            let mut plat_list = div().flex().flex_col().gap(px(5.0)).w_full().min_w_0();
+            for hit in &auth_report.extended_platforms {
+                let (str_lbl, str_bg, str_fg) = match hit.strength {
+                    SignatureStrength::Strong => (
+                        tr(lang, "强平台指纹", "Strong Match"),
+                        theme.danger_soft,
+                        theme.danger,
+                    ),
+                    SignatureStrength::Moderate => (
+                        tr(lang, "平台线索", "Moderate Match"),
+                        theme.warning_soft,
+                        theme.warning,
+                    ),
+                };
+                plat_list = plat_list.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.5))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(9.0))
+                        .py(px(7.5))
+                        .rounded(px(8.0))
+                        .bg(theme.subcard_bg)
+                        .border_1()
+                        .border_color(str_fg.opacity(if theme.is_dark { 0.34 } else { 0.22 }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .w_full()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font(ui_font_semibold())
+                                        .text_xs()
+                                        .text_color(theme.text_primary)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · {}",
+                                            match lang {
+                                                Lang::Zh => hit.platform_name_zh.as_str(),
+                                                Lang::En => hit.platform_name_en.as_str(),
+                                            },
+                                            hit.vendor
+                                        )),
+                                )
+                                .child(
+                                    pill_badge(str_lbl, str_bg, str_fg)
+                                        .px(px(6.0))
+                                        .py(px(1.5)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(10.0))
+                                .text_color(theme.text_secondary)
+                                .w_full()
+                                .child(format!(
+                                    "{} · {}",
+                                    hit.source_field,
+                                    truncate_chars(&hit.matched_keyword, 32)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .line_height(px(15.0))
+                                .text_color(theme.text_muted)
+                                .w_full()
+                                .child(match lang {
+                                    Lang::Zh => hit.explanation_zh.clone(),
+                                    Lang::En => hit.explanation_en.clone(),
+                                }),
+                        ),
+                );
+            }
+            sec_ai_signals = sec_ai_signals.child(plat_list);
+        }
+
+        // DWT-DCT Invisible Watermark Finding
+        if let Some(ref wm) = auth_report.dwtdct_watermark {
+            let (wm_bg, wm_fg) = match wm.tier {
+                WatermarkConfidenceTier::StrongFingerprint => (theme.indigo_soft, theme.indigo),
+                WatermarkConfidenceTier::ProbabilityInference => {
+                    (theme.warning_soft, theme.warning)
+                }
+            };
+            sec_ai_signals = sec_ai_signals.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.5))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(9.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.subcard_bg)
+                    .border_1()
+                    .border_color(wm_fg.opacity(if theme.is_dark { 0.36 } else { 0.24 }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font(ui_font_semibold())
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_primary)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(tr(
+                                        lang,
+                                        "DWT-DCT 频域隐形水印",
+                                        "DWT-DCT Invisible Watermark",
+                                    )),
+                            )
+                            .child(
+                                pill_badge(
+                                    tr(lang, wm.tier.label_zh(), wm.tier.label_en()),
+                                    wm_bg,
+                                    wm_fg,
+                                )
+                                .px(px(6.0))
+                                .py(px(1.5)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .w_full()
+                            .child(
+                                pill_badge(
+                                    format!("{} ({})", wm.algorithm, wm.channel),
+                                    theme.card_bg,
+                                    theme.text_primary,
+                                )
+                                .px(px(6.0))
+                                .py(px(1.5)),
+                            )
+                            .child(
+                                pill_badge(
+                                    format!("{:.1}%", wm.bit_consensus * 100.0),
+                                    wm_bg,
+                                    wm_fg,
+                                )
+                                .px(px(6.0))
+                                .py(px(1.5)),
+                            )
+                            .when_some(wm.matched_signature.as_ref(), |el, sig| {
+                                el.child(
+                                    pill_badge(sig.clone(), theme.danger_soft, theme.danger)
+                                        .px(px(6.0))
+                                        .py(px(1.5)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(15.0))
+                            .text_color(theme.text_muted)
+                            .w_full()
+                            .child(match lang {
+                                Lang::Zh => wm.summary_zh.clone(),
+                                Lang::En => wm.summary_en.clone(),
+                            }),
+                    ),
+            );
+        }
+
+        // 3. Detailed AI Evidence + Neural Prediction Strip + 4 Statistical Bars
         let hard_items: Vec<(usize, &AiEvidenceItem)> = report
             .evidence
             .iter()
@@ -9057,8 +11152,8 @@ impl ExpertInspectorView {
             .collect();
 
         let scores: &AiSignalScores = &report.scores;
-        let mut sec3 = drawer_section(theme).child(drawer_section_header(
-            tr(lang, "详细证据拆解", "Evidence Breakdown"),
+        let mut sec_evidence = drawer_section(theme).child(drawer_section_header(
+            tr(lang, "AI 证据与统计信号", "AI Evidence & Signal Stats"),
             Some(
                 match lang {
                     Lang::Zh => format!("{} 条依据", report.evidence.len()),
@@ -9114,11 +11209,11 @@ impl ExpertInspectorView {
                     cx,
                 ));
             }
-            sec3 = sec3.child(hard_list);
+            sec_evidence = sec_evidence.child(hard_list);
         }
 
         if let Some(ref nr) = report.neural_result {
-            sec3 = sec3.child(self.render_neural_result_strip(nr, lang, theme));
+            sec_evidence = sec_evidence.child(self.render_neural_result_strip(nr, lang, theme));
         }
 
         let stat_heading_label = if report.neural_result.is_some() {
@@ -9128,11 +11223,7 @@ impl ExpertInspectorView {
                 "Heuristic Stats (Calibration)",
             )
         } else {
-            tr(
-                lang,
-                "传统像素与频域统计",
-                "Pixel & Spectral Stats",
-            )
+            tr(lang, "传统像素与频域统计", "Pixel & Spectral Stats")
         };
 
         let mut stat_header = div()
@@ -9197,7 +11288,7 @@ impl ExpertInspectorView {
                 theme,
             ));
 
-        sec3 = sec3.child(stat_header).child(score_bars);
+        sec_evidence = sec_evidence.child(stat_header).child(score_bars);
 
         if !stat_items.is_empty() {
             let mut stat_list = div().flex().flex_col().gap(px(6.0)).w_full().min_w_0();
@@ -9211,190 +11302,108 @@ impl ExpertInspectorView {
                     cx,
                 ));
             }
-            sec3 = sec3.child(stat_list);
+            sec_evidence = sec_evidence.child(stat_list);
         }
 
-        // -------------------------------------------------------------------
-        // Section 4: Expandable Details (Metadata / C2PA / AIGC / Stealth)
-        // -------------------------------------------------------------------
+        // 4. Expandable Details (Prompts / Model / Sampler / C2PA / National AIGC / Stealth)
         let has_details = report.ai_metadata.is_some()
             || report.c2pa.is_some()
             || report.national_aigc.is_some()
             || report.stealth_watermark.is_some();
+        let details_expanded = snap
+            .ai_detect_cache
+            .as_ref()
+            .is_some_and(|c| c.details_expanded);
 
-        let sec4 = has_details.then(|| {
-            self.render_ai_details_section(report, cache.details_expanded, lang, theme, cx)
+        let sec_details = has_details.then(|| {
+            self.render_ai_details_section(report, details_expanded, lang, theme, cx)
         });
 
-        // -------------------------------------------------------------------
-        // Section 5: Practical Actions
-        // -------------------------------------------------------------------
+        // 5. Copy AI Summary footer
         let report_for_summary = report.clone();
-        let report_for_json = report.clone();
-        let tab_title_for_json = snap.tab_title.clone();
-        let has_stealth = report.stealth_watermark.is_some();
-        let strip_stealth = cache.strip_stealth_alpha;
-        let hover_bg = theme.surface_hover;
+        let sec_copy = drawer_section_last().child(
+            compact_button_with_icon(
+                "v2-ai-copy-summary",
+                IconName::FileText,
+                tr(lang, "复制 AI 识别报告摘要", "Copy AI Detection Summary"),
+                ButtonVariant::Secondary,
+                false,
+                theme,
+            )
+            .w_full()
+            .overflow_hidden()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let text = ai_detect::format_ai_report_summary(
+                    &report_for_summary,
+                    lang == Lang::Zh,
+                );
+                this.copy_text_with_toast(
+                    text,
+                    "已复制 AI 鉴别报告摘要",
+                    "Copied AI detection summary",
+                    cx,
+                );
+            })),
+        );
 
-        let actions_row1 = div()
+        div()
             .flex()
-            .items_center()
-            .gap(px(6.0))
+            .flex_col()
             .w_full()
             .min_w_0()
-            .child(
-                compact_button_with_icon(
-                    "v2-ai-copy-summary",
-                    IconName::FileText,
-                    tr(lang, "复制摘要", "Copy Summary"),
-                    ButtonVariant::Secondary,
-                    false,
-                    theme,
-                )
-                .flex_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let text = ai_detect::format_ai_report_summary(
-                        &report_for_summary,
-                        lang == Lang::Zh,
-                    );
-                    this.copy_text_with_toast(
-                        text,
-                        "已复制 AI 鉴别报告摘要",
-                        "Copied AI detection summary",
-                        cx,
-                    );
-                })),
-            )
-            .child(
-                compact_button_with_icon(
-                    "v2-ai-export-json",
-                    IconName::Download,
-                    tr(lang, "导出 JSON 报告", "Export JSON"),
-                    ButtonVariant::Secondary,
-                    false,
-                    theme,
-                )
-                .flex_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.export_ai_report_json(&report_for_json, &tab_title_for_json, lang, cx);
-                })),
-            );
+            .child(sec_ai_signals)
+            .when_some(sec_details, |el, s| el.child(s))
+            .child(sec_evidence)
+            .child(sec_onnx)
+            .child(sec_copy)
+    }
 
-        let stealth_toggle_chip = has_stealth.then(|| {
-            let check_bg = if strip_stealth {
-                theme.accent
-            } else {
-                theme.subcard_bg
-            };
-            let check_border = if strip_stealth {
-                theme.accent
-            } else {
-                theme.border_strong
-            };
-            div()
-                .id("v2-ai-strip-stealth-toggle")
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .w_full()
-                .px(px(9.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
-                .bg(theme.subcard_bg)
-                .border_1()
-                .border_color(if strip_stealth {
-                    theme.accent_border
-                } else {
-                    theme.border_subtle
-                })
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_ai_strip_stealth_alpha(cx);
-                }))
-                .child(
-                    div()
-                        .font(ui_font_medium())
-                        .text_size(px(11.5))
-                        .text_color(theme.text_primary)
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .child(tr(
-                            lang,
-                            "同时清除 Alpha 隐形水印 (Stealth)",
-                            "Also clear Alpha Stealth watermark",
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(17.0))
-                        .rounded(px(5.0))
-                        .bg(check_bg)
-                        .border_1()
-                        .border_color(check_border)
-                        .flex_shrink_0()
-                        .when(strip_stealth, |el| {
-                            el.child(icon(IconName::Check, 11.5, theme.text_on_accent))
-                        }),
-                )
-        });
-
-        let sec5 = drawer_section_last()
-            .child(drawer_section_header(
-                tr(lang, "实用操作", "Actions"),
-                None,
-                theme,
-            ))
-            .child(actions_row1)
-            .when(snap.is_png && has_details, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .w_full()
-                        .min_w_0()
-                        .pt(px(2.0))
-                        .when_some(stealth_toggle_chip, |col, chip| col.child(chip))
-                        .child(
-                            rounded_button_with_icon(
-                                "v2-ai-strip-traces",
-                                IconName::Trash,
-                                tr(lang, "一键清除 AI 标识", "Strip All AI Traces"),
-                                ButtonVariant::Danger,
-                                false,
-                                theme,
-                            )
-                            .w_full()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.strip_ai_traces_action(cx);
-                            })),
-                        ),
-                )
-            })
-            .when(!snap.is_png, |el| {
-                el.child(
-                    div().w_full().min_w_0().pt(px(2.0)).child(
-                        compact_button_with_icon(
-                            "v2-ai-convert-to-png",
-                            IconName::RefreshCw,
-                            tr(lang, "转为 PNG 以清除元数据", "Convert to PNG to Strip Metadata"),
-                            ButtonVariant::SoftAccent,
-                            false,
-                            theme,
-                        )
-                        .w_full()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.convert_active_tab_to_png_action(cx);
-                        })),
+    fn render_ai_detect_drawer(
+        &self,
+        snap: &RenderTabSnapshot,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(ref cache) = snap.authenticity_cache else {
+            return drawer_section_last().child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .py(px(28.0))
+                    .child(icon(IconName::Shield, 20.0, theme.text_muted))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(tr(
+                                lang,
+                                "正在执行 8 维真伪取证分析...",
+                                "Running 8-pillar authenticity forensics...",
+                            )),
                     ),
-                )
-            });
+            );
+        };
+
+        let header = self.render_authenticity_verdict_header(snap, cache, lang, theme, cx);
+        let subtab_body = match snap.authenticity_subtab {
+            AuthenticitySubTab::Overview => {
+                self.render_authenticity_overview_subtab(snap, &cache.report, lang, theme, cx)
+            }
+            AuthenticitySubTab::TamperCanvas => {
+                self.render_authenticity_tamper_subtab(snap, &cache.report, lang, theme, cx)
+            }
+            AuthenticitySubTab::Provenance => {
+                self.render_authenticity_provenance_subtab(&cache.report, lang, theme, cx)
+            }
+            AuthenticitySubTab::AiModels => {
+                self.render_authenticity_ai_models_subtab(snap, cache, lang, theme, cx)
+            }
+        };
 
         div()
             .flex()
@@ -9402,12 +11411,8 @@ impl ExpertInspectorView {
             .w_full()
             .min_w_0()
             .pb(px(14.0))
-            .child(sec1)
-            .child(sec_onnx)
-            .child(sec2)
-            .child(sec3)
-            .when_some(sec4, |el, s| el.child(s))
-            .child(sec5)
+            .child(header)
+            .child(subtab_body)
     }
 }
 
@@ -9435,7 +11440,6 @@ impl Render for ExpertInspectorView {
                 let bit_depth = normalized_png_bit_depth(&tab.doc);
                 RenderTabSnapshot {
                     tab_id: tab.id,
-                    tab_title: tab.title.clone(),
                     source_format: tab.source_format,
                     is_png: tab.is_png(),
                     doc: tab.doc.clone(),
@@ -9449,6 +11453,11 @@ impl Render for ExpertInspectorView {
                     active_spotlight_id: tab.stego_spotlight.as_ref().map(|sp| sp.finding_id),
                     deep_search_cache: tab.deep_search_cache.clone(),
                     ai_detect_cache: tab.ai_detect_cache.clone(),
+                    authenticity_cache: tab.authenticity_cache.clone(),
+                    authenticity_subtab: tab.authenticity_subtab,
+                    forensic_overlay: tab.forensic_overlay,
+                    ela_quality: tab.ela_quality,
+                    ela_scale: tab.ela_scale,
                     custom_lsb_config: tab.custom_lsb_config.clone(),
                     custom_lsb_result: tab.custom_lsb_result.clone(),
                     last_repair_actions: tab.last_repair_actions.clone(),
@@ -9467,7 +11476,7 @@ impl Render for ExpertInspectorView {
         let panel_title = if is_repair {
             tr(lang, "智能修复", "Smart Repair")
         } else if is_ai_detect {
-            tr(lang, "AI 生成识别", "AI Image Detection")
+            tr(lang, "真伪取证与溯源", "Authenticity & Provenance")
         } else {
             tr(lang, "深层取证", "Deep Forensics")
         };
@@ -9573,7 +11582,8 @@ impl Render for ExpertInspectorView {
                             .font(ui_font_semibold())
                             .text_size(px(14.0))
                             .text_color(theme.text_primary)
-                            .whitespace_nowrap()
+                            .min_w_0()
+                            .truncate()
                             .child(panel_title),
                     )
                     .when_some(ai_format_pill, |el, (fmt_lbl, bg, fg)| {
@@ -9600,23 +11610,6 @@ impl Render for ExpertInspectorView {
                     .items_center()
                     .gap(px(4.0))
                     .flex_shrink_0()
-                    .when(is_ai_detect && snap.is_some(), |el| {
-                        el.child(
-                            compact_button_with_icon(
-                                "v2-ai-reanalyze",
-                                IconName::RefreshCw,
-                                tr(lang, "重新鉴别", "Re-analyze"),
-                                ButtonVariant::Ghost,
-                                false,
-                                &theme,
-                            )
-                            .h(px(24.0))
-                            .px(px(7.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reanalyze_ai_detect(cx);
-                            })),
-                        )
-                    })
                     .child(
                         div()
                             .id("v2-deep-drawer-collapse")
@@ -9864,12 +11857,20 @@ mod tests {
     }
 
     #[test]
-    fn ai_detect_ui_helpers_cover_verdicts_strengths_and_export_filenames() {
+    fn ai_detect_ui_helpers_cover_verdicts_strengths_and_authenticity_palettes() {
         let verdicts = [
             AiVerdict::ConfirmedAi,
             AiVerdict::LikelyAi,
             AiVerdict::Suspicious,
             AiVerdict::LikelyOrganic,
+        ];
+        let auth_verdicts = [
+            AuthenticityVerdict::AuthenticConsistent,
+            AuthenticityVerdict::AiGeneratedConfirmed,
+            AuthenticityVerdict::TamperedOrContradictory,
+            AuthenticityVerdict::AiOrSyntheticSuspected,
+            AuthenticityVerdict::EditedOrReencoded,
+            AuthenticityVerdict::InsufficientMetadata,
         ];
         let strengths = [
             AiEvidenceStrength::Conclusive,
@@ -9878,9 +11879,55 @@ mod tests {
             AiEvidenceStrength::Weak,
             AiEvidenceStrength::CounterEvidence,
         ];
+        let pillar_statuses = [
+            PillarStatus::Clean,
+            PillarStatus::Info,
+            PillarStatus::Warning,
+            PillarStatus::Alert,
+        ];
+        let tiers = [
+            EvidenceTier::HardEvidence,
+            EvidenceTier::StrongFingerprint,
+            EvidenceTier::ProbabilityInference,
+        ];
+        let severities = [
+            ContradictionSeverity::High,
+            ContradictionSeverity::Medium,
+            ContradictionSeverity::Low,
+        ];
+        let stages = [
+            ProvenanceStageKind::Origin,
+            ProvenanceStageKind::AiWorkflow,
+            ProvenanceStageKind::EditStep,
+            ProvenanceStageKind::Encoding,
+            ProvenanceStageKind::Transmission,
+            ProvenanceStageKind::CurrentFile,
+        ];
         for theme in [ThemeColors::light(), ThemeColors::dark()] {
             for verdict in verdicts {
                 let (bg, fg, _) = ai_verdict_palette(verdict, &theme);
+                assert_ne!(bg, fg);
+            }
+            for av in auth_verdicts {
+                let (bg, fg, _) = authenticity_verdict_palette(av, &theme);
+                assert_ne!(bg, fg);
+            }
+            for st in pillar_statuses {
+                let (bg, fg) = pillar_status_palette(st, &theme);
+                assert_ne!(bg, fg);
+            }
+            for tier in tiers {
+                let (bg, fg) = evidence_tier_palette(tier, &theme);
+                assert_ne!(bg, fg);
+            }
+            for sev in severities {
+                let (zh, bg, fg) = contradiction_severity_badge(sev, Lang::Zh, &theme);
+                let (en, _, _) = contradiction_severity_badge(sev, Lang::En, &theme);
+                assert!(!zh.is_empty() && !en.is_empty());
+                assert_ne!(bg, fg);
+            }
+            for stage in stages {
+                let (bg, fg, _) = provenance_stage_style(stage, &theme);
                 assert_ne!(bg, fg);
             }
             for strength in strengths {
@@ -9892,40 +11939,73 @@ mod tests {
             }
         }
 
+        for &mode in ForensicCanvasOverlay::ACTIVE_MODES {
+            let (_, zh_t, zh_s) = forensic_overlay_card_meta(mode, Lang::Zh);
+            let (_, en_t, en_s) = forensic_overlay_card_meta(mode, Lang::En);
+            assert!(!zh_t.is_empty() && !zh_s.is_empty());
+            assert!(!en_t.is_empty() && !en_s.is_empty());
+        }
+
+        for preset in [
+            AiModelPreset::DistilledInt8,
+            AiModelPreset::SmogyInt8,
+            AiModelPreset::DeepfakeV2Int8,
+            AiModelPreset::CommunityForensicsViT,
+            AiModelPreset::Custom,
+        ] {
+            assert!(!onnx_preset_meta_subline(preset, Lang::Zh).is_empty());
+            assert!(!onnx_preset_meta_subline(preset, Lang::En).is_empty());
+            let (zh_t, zh_s) = onnx_preset_chip_labels(preset, Lang::Zh);
+            let (en_t, en_s) = onnx_preset_chip_labels(preset, Lang::En);
+            assert!(!zh_t.is_empty() && !zh_s.is_empty());
+            assert!(!en_t.is_empty() && !en_s.is_empty());
+        }
+
+        for id in [
+            "magic_format",
+            "metadata_codec",
+            "ai_watermark",
+            "c2pa_iptc",
+            "local_tamper",
+            "timeline_path",
+            "cross_check",
+            "provenance_chain",
+        ] {
+            let p = PillarSummary {
+                id: id.to_string(),
+                index: 1,
+                title_zh: "fallback".to_string(),
+                title_en: "fallback".to_string(),
+                status: PillarStatus::Clean,
+                tier: EvidenceTier::HardEvidence,
+                headline_zh: String::new(),
+                headline_en: String::new(),
+                detail_zh: String::new(),
+                detail_en: String::new(),
+                finding_count: 0,
+            };
+            let zh = pillar_drawer_short_title(&p, Lang::Zh);
+            let en = pillar_drawer_short_title(&p, Lang::En);
+            assert!(zh.chars().count() <= 11, "short zh title too wide: {zh}");
+            assert!(!en.is_empty());
+        }
+        assert_eq!(clamp_drawer_takeaway("短文本", Lang::Zh), "短文本");
+        assert!(clamp_drawer_takeaway(
+            "这是一段超过二十二个中文字符的非常长取证摘要说明文字",
+            Lang::Zh
+        )
+        .ends_with('…'));
+
         assert!(is_hard_ai_evidence(AiEvidenceKind::HardMetadata));
         assert!(is_hard_ai_evidence(AiEvidenceKind::C2paCredential));
         assert!(is_hard_ai_evidence(AiEvidenceKind::NationalAigc));
         assert!(is_hard_ai_evidence(AiEvidenceKind::StealthWatermark));
         assert!(!is_hard_ai_evidence(AiEvidenceKind::SpectralFft));
         assert!(!is_hard_ai_evidence(AiEvidenceKind::CameraExif));
-
-        assert_eq!(
-            ai_report_export_filename("sample_ai.png"),
-            "sample_ai_ai_report.json"
-        );
-        assert_eq!(
-            ai_report_export_filename("photo_01.JPEG"),
-            "photo_01_ai_report.json"
-        );
-        assert_eq!(
-            ai_report_export_filename("render.webp"),
-            "render_ai_report.json"
-        );
-        assert_eq!(ai_report_export_filename("   "), "ai_detect_report.json");
     }
 
     #[test]
-    fn onnx_stage_encoding_and_generic_fingerprint_are_deterministic() {
-        for stage in [
-            DownloadStage::RuntimeProbe,
-            DownloadStage::RuntimeDownload,
-            DownloadStage::RuntimeExtract,
-            DownloadStage::ModelDownload,
-            DownloadStage::Completed,
-        ] {
-            assert_eq!(download_stage_from_u8(download_stage_to_u8(stage)), stage);
-        }
-
+    fn generic_fingerprint_and_mb_progress_are_deterministic() {
         let fp_jpg_a = generic_image_fingerprint(ImageSourceFormat::Jpeg, Some(b"jpeg-bytes-1"), None);
         let fp_jpg_a2 = generic_image_fingerprint(ImageSourceFormat::Jpeg, Some(b"jpeg-bytes-1"), None);
         let fp_jpg_b = generic_image_fingerprint(ImageSourceFormat::Jpeg, Some(b"jpeg-bytes-2"), None);
