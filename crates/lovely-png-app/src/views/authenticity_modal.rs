@@ -40,6 +40,7 @@ mod region_impact;
 mod review_job;
 mod selection;
 mod stability;
+mod word_export;
 
 const MODAL_WIDTH: f32 = 940.0;
 const MODAL_MAX_HEIGHT: f32 = 700.0;
@@ -581,6 +582,7 @@ pub struct AuthenticityModalView {
     exif_preview_cache: Option<ExifPreviewCache>,
     impact: region_impact::ImpactPanel,
     batch: batch::BatchPanel,
+    word: word_export::WordExport,
     calibration: calibration::CalibrationPanel,
     selection: selection::SelectionPanel,
     consensus: consensus::ConsensusPanel,
@@ -601,6 +603,7 @@ impl AuthenticityModalView {
             exif_preview_cache: None,
             impact: region_impact::ImpactPanel::default(),
             batch: Default::default(),
+            word: Default::default(),
             calibration: Default::default(),
             selection: Default::default(),
             consensus: Default::default(),
@@ -6259,6 +6262,7 @@ impl Render for AuthenticityModalView {
             self.leave_consensus();
         }
         if !is_open {
+            self.word.note = None;
             self.clear_exif_cache_to_stale();
             self.drain_stale_images(window);
             return div().into_any_element();
@@ -6433,6 +6437,7 @@ impl Render for AuthenticityModalView {
                     .w_full()
                     .px(px(18.0))
                     .py(px(14.0))
+                    .child(self.render_word_export(batch_open, lang, &theme, cx))
                     .child(body_inner),
             );
 

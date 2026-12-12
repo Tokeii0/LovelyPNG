@@ -7,7 +7,25 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 mod analysis;
+pub(super) use analysis::WordSource;
 use analysis::{Kind, Link, Record, Results, Settings, EXTENSIONS, LIMIT};
+
+impl BatchPanel {
+    pub(super) fn word_count(&self) -> usize {
+        if self.activity != Activity::Idle {
+            return 0;
+        }
+        self.data.rows.iter().filter(|r| r.result.is_ok()).count()
+    }
+
+    pub(super) fn word_sources(&self) -> Vec<WordSource> {
+        self.data
+            .rows
+            .iter()
+            .filter_map(|row| WordSource::new(row, self.data.requested_model))
+            .collect()
+    }
+}
 
 const PAGE: usize = 6;
 
