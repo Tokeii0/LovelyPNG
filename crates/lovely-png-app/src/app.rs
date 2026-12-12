@@ -12,9 +12,9 @@ use gpui::{
 };
 use lovely_png_core::metadata::scan_privacy_report;
 use lovely_png_core::{
-    AiVerdict, AuthenticityVerdict, EditSafetyMode, EnsembleRecommendationKind, FileContextHint,
-    ImageSourceFormat, PNG_SIGNATURE, PreviewOptions, RgbaImageBuffer, ValidationSeverity,
-    auto_repair_png, decode_document, diagnose_png_repair, export_authenticity_report_html,
+    AiVerdict, AuthenticityVerdict, EditSafetyMode, FileContextHint, ImageSourceFormat,
+    PNG_SIGNATURE, PreviewOptions, RgbaImageBuffer, ValidationSeverity, auto_repair_png,
+    decode_document, diagnose_png_repair, export_authenticity_report_html,
     export_authenticity_report_json, generate_sample_png, list_sample_presets, render_ela_overlay,
     repair_raw_file_bytes, validate_document,
 };
@@ -1404,7 +1404,10 @@ impl LovelyPngApp {
                     self.trigger_authenticity_onnx_inference(cx);
                 }
                 PendingAppAction::DownloadAuthenticityOnnxModel => {
-                    self.start_authenticity_onnx_download(cx);
+                    self.start_authenticity_onnx_download(None, cx);
+                }
+                PendingAppAction::DownloadAiBackend(backend) => {
+                    self.start_authenticity_onnx_download(Some(backend), cx);
                 }
                 PendingAppAction::PickCustomOnnxModel => {
                     self.pick_custom_onnx_model_dialog(cx);
@@ -1669,8 +1672,7 @@ impl LovelyPngApp {
             }
             let preset = s.prefs.ai_model_preset;
             let custom_path = s.prefs.ai_custom_model_path.clone();
-            let custom_logit_idx = s.prefs.ai_custom_logit_index;
-            let tta_enabled = s.prefs.ai_tta_enabled;
+            let options = s.prefs.ai_inference_options();
             let desired_key = s.prefs.ai_neural_config_key();
 
             if !onnx_ai::is_runtime_installed()
@@ -1717,8 +1719,7 @@ impl LovelyPngApp {
                 decoded,
                 preset,
                 custom_path,
-                custom_logit_idx,
-                tta_enabled,
+                options,
             ))
         });
 
@@ -1729,8 +1730,7 @@ impl LovelyPngApp {
             img_clone,
             preset,
             custom_path,
-            custom_logit_idx,
-            tta_enabled,
+            options,
         )) = job
         else {
             return;
@@ -1747,14 +1747,21 @@ impl LovelyPngApp {
                         &img_clone,
                         preset,
                         custom_path.as_deref(),
-                        custom_logit_idx,
-                        tta_enabled,
+                        options,
                     )
                 })
                 .await;
 
             let _ = store.update(cx, |s, cx| {
                 let current_key = s.prefs.ai_neural_config_key();
+                // An ensemble may have finished while automatic single-model
+                // inference was still running. Its result takes precedence.
+                let still_running = s.tabs.iter().find(|t| t.id == tab_id)
+                    .and_then(|t| t.authenticity_cache.as_ref())
+                    .is_some_and(|c| c.revision == revision && c.neural_running);
+                if !still_running {
+                    return;
+                }
                 if current_key == desired_key {
                     match outcome {
                         Ok(neural_out) => {
@@ -1787,7 +1794,11 @@ impl LovelyPngApp {
 
     /// Streams the ONNX Runtime DLL and selected neural model preset in the background with live
     /// progress polling, then automatically triggers `trigger_authenticity_onnx_inference`.
-    pub fn start_authenticity_onnx_download(&mut self, cx: &mut Context<Self>) {
+    pub fn start_authenticity_onnx_download(
+        &mut self,
+        backend: Option<onnx_ai::InferenceBackend>,
+        cx: &mut Context<Self>,
+    ) {
         let (preset, use_cn_mirror, custom_path) = {
             let store = self.store.read(cx);
             if matches!(
@@ -1809,8 +1820,8 @@ impl LovelyPngApp {
                 stage: DownloadStage::RuntimeProbe,
                 downloaded_bytes: 0,
                 total_bytes: None,
-                stage_label_zh: None,
-                stage_label_en: None,
+                stage_label_zh: backend.map(|b| format!("正在下载并校验 {} 运行库…", b.label())),
+                stage_label_en: backend.map(|b| format!("Downloading and verifying {}…", b.label())),
                 is_ensemble_bundle: false,
             };
             cx.notify();
@@ -1829,23 +1840,25 @@ impl LovelyPngApp {
         let res_bg = result_slot.clone();
         cx.background_executor()
             .spawn(async move {
-                let outcome = onnx_ai::download_runtime_and_model(
-                    preset,
-                    use_cn_mirror,
-                    custom_path.as_deref(),
-                    |stage, downloaded, total| {
-                        let code = match stage {
-                            DownloadStage::RuntimeProbe => 0,
-                            DownloadStage::RuntimeDownload => 1,
-                            DownloadStage::RuntimeExtract => 2,
-                            DownloadStage::ModelDownload => 3,
-                            DownloadStage::Completed => 4,
-                        };
-                        st_bg.store(code, Ordering::Relaxed);
-                        dl_bg.store(downloaded, Ordering::Relaxed);
-                        tot_bg.store(total.unwrap_or(0), Ordering::Relaxed);
-                    },
-                );
+                let progress = |stage, downloaded, total: Option<u64>| {
+                    let code = match stage {
+                        DownloadStage::RuntimeProbe => 0,
+                        DownloadStage::RuntimeDownload => 1,
+                        DownloadStage::RuntimeExtract => 2,
+                        DownloadStage::ModelDownload => 3,
+                        DownloadStage::Completed => 4,
+                    };
+                    st_bg.store(code, Ordering::Relaxed);
+                    dl_bg.store(downloaded, Ordering::Relaxed);
+                    tot_bg.store(total.unwrap_or(0), Ordering::Relaxed);
+                };
+                let outcome = if let Some(backend) = backend {
+                    backend.install(|n, total| progress(DownloadStage::RuntimeDownload, n, total))
+                } else {
+                    onnx_ai::download_runtime_and_model(
+                        preset, use_cn_mirror, custom_path.as_deref(), progress,
+                    )
+                };
                 if let Ok(mut guard) = res_bg.lock() {
                     *guard = Some(outcome);
                 }
@@ -1886,12 +1899,28 @@ impl LovelyPngApp {
                                 Ok(()) => {
                                     s.prefs.ai_model_download_state = AiModelDownloadState::Idle;
                                     let meta = onnx_ai::preset_meta(preset);
-                                    let msg = match lang {
-                                        Lang::Zh => {
-                                            format!("ONNX 模型已就绪：{}，正在离线推理", meta.name)
+                                    let msg = if let Some(backend) = backend {
+                                        // A missing provider may already have produced a CPU result.
+                                        for tab in &mut s.tabs {
+                                            if let Some(cache) = &mut tab.authenticity_cache {
+                                                cache.neural_config_key.clear();
+                                            }
+                                            if let Some(cache) = &mut tab.ai_detect_cache {
+                                                cache.neural_config_key = None;
+                                            }
                                         }
-                                        Lang::En => {
-                                            format!("ONNX model ready: {}, running inference", meta.name)
+                                        match lang {
+                                            Lang::Zh => format!("{} 运行库已安装", backend.label()),
+                                            Lang::En => format!("{} runtime installed", backend.label()),
+                                        }
+                                    } else {
+                                        match lang {
+                                            Lang::Zh => {
+                                                format!("ONNX 模型已就绪：{}，正在离线推理", meta.name)
+                                            }
+                                            Lang::En => {
+                                                format!("ONNX model ready: {}, running inference", meta.name)
+                                            }
                                         }
                                     };
                                     s.prefs.show_toast(ToastLevel::Success, msg);
@@ -1902,8 +1931,8 @@ impl LovelyPngApp {
                                     s.prefs.ai_model_download_state =
                                         AiModelDownloadState::Error(err.clone());
                                     let msg = match lang {
-                                        Lang::Zh => format!("下载 ONNX 模型失败：{err}"),
-                                        Lang::En => format!("ONNX model download failed: {err}"),
+                                        Lang::Zh => format!("ONNX 下载失败，{err}"),
+                                        Lang::En => format!("ONNX download failed. {err}"),
                                     };
                                     s.prefs.show_toast(ToastLevel::Error, msg);
                                     cx.notify();
@@ -1997,8 +2026,7 @@ impl LovelyPngApp {
             }
             let lang = s.prefs.lang;
             let custom_path = s.prefs.ai_custom_model_path.clone();
-            let custom_logit_idx = s.prefs.ai_custom_logit_index;
-            let tta_enabled = s.prefs.ai_tta_enabled;
+            let options = s.prefs.ai_inference_options();
             let use_cn_mirror = s.prefs.ai_use_cn_mirror;
 
             let presets = onnx_ai::cached_runnable_presets(custom_path.as_deref());
@@ -2074,8 +2102,7 @@ impl LovelyPngApp {
                 decoded,
                 presets,
                 custom_path,
-                custom_logit_idx,
-                tta_enabled,
+                options,
                 use_cn_mirror,
                 initial_progress,
             ))
@@ -2088,8 +2115,7 @@ impl LovelyPngApp {
             img_clone,
             presets,
             custom_path,
-            custom_logit_idx,
-            tta_enabled,
+            options,
             use_cn_mirror,
             initial_progress,
         )) = job
@@ -2123,8 +2149,7 @@ impl LovelyPngApp {
                 &img_clone,
                 &presets,
                 custom_path.as_deref(),
-                custom_logit_idx,
-                tta_enabled,
+                options,
                 use_face_detector,
                 |step_idx, total, model_name| {
                     let text = if step_idx < total {
@@ -2181,37 +2206,35 @@ impl LovelyPngApp {
                         if !still_matches {
                             return;
                         }
+                        if s.prefs.ai_inference_options().backend != options.backend {
+                            s.apply_authenticity_ensemble_error(tab_id, revision, match ui_lang {
+                                Lang::Zh => "推理后端已切换，请重新运行联合复核。".into(),
+                                Lang::En => "Backend changed. Run the ensemble again.".into(),
+                            });
+                            cx.notify();
+                            return;
+                        }
                         match outcome {
                             Ok(raw) => {
                                 let ensemble = raw_ensemble_to_core_report(&raw);
-                                let verdict_label = match ui_lang {
-                                    Lang::Zh => ensemble.recommendation.label_zh(),
-                                    Lang::En => ensemble.recommendation.label_en(),
-                                };
                                 let model_count = ensemble.model_entries.len();
-                                let conf_pct = ensemble.recommended_confidence.round() as u32;
-                                let toast_level = match ensemble.recommendation {
-                                    EnsembleRecommendationKind::LocalFaceSwapOrInpaint
-                                    | EnsembleRecommendationKind::FullImageAiGenerated => {
-                                        ToastLevel::Warning
-                                    }
-                                    EnsembleRecommendationKind::ModelDisagreementReview
-                                    | EnsembleRecommendationKind::SuspiciousSynthetic => {
-                                        ToastLevel::Info
-                                    }
-                                    EnsembleRecommendationKind::ConsistentAuthentic => {
-                                        ToastLevel::Success
-                                    }
+                                s.apply_authenticity_ensemble_result(tab_id, revision, ensemble);
+                                // Read the contextualized result, including capture metadata.
+                                let Some(verdict) = s.tabs.iter().find(|t| t.id == tab_id)
+                                    .and_then(|t| t.authenticity_cache.as_ref())
+                                    .map(|c| c.report.ai_report.verdict)
+                                else {
+                                    return;
+                                };
+                                let toast_level = match verdict {
+                                    AiVerdict::ConfirmedAi | AiVerdict::LikelyAi => ToastLevel::Warning,
+                                    AiVerdict::Inconclusive | AiVerdict::Suspicious => ToastLevel::Info,
+                                    AiVerdict::LikelyOrganic => ToastLevel::Success,
                                 };
                                 let toast_msg = match ui_lang {
-                                    Lang::Zh => format!(
-                                        "多模型联合复核完成：{verdict_label}（{model_count} 模型 · 置信 {conf_pct}%）"
-                                    ),
-                                    Lang::En => format!(
-                                        "Multi-model ensemble complete: {verdict_label} ({model_count} model(s), {conf_pct}% confidence)"
-                                    ),
+                                    Lang::Zh => format!("{model_count} 个模型复核完成 · {}", verdict.label_zh()),
+                                    Lang::En => format!("Review complete ({model_count} models) · {}", verdict.label_en()),
                                 };
-                                s.apply_authenticity_ensemble_result(tab_id, revision, ensemble);
                                 s.prefs.show_toast(toast_level, toast_msg);
                             }
                             Err(err) => {
@@ -2254,7 +2277,7 @@ impl LovelyPngApp {
     }
 
     /// Streams the recommended balanced ensemble stack (ONNX Runtime + OpenCV YuNet 227 KB +
-    /// Frontier 2026 FLUX.2 41.8 MB + Deepfake Detector v2 83.3 MB) with live stage labels and
+    /// Frontier + CommunityForensics + Deepfake v2) with live stage labels and
     /// progress polling, then automatically triggers `trigger_multi_model_ensemble`.
     pub fn start_recommended_ensemble_bundle_download(&mut self, cx: &mut Context<Self>) {
         let use_cn_mirror = {
@@ -2271,10 +2294,8 @@ impl LovelyPngApp {
                 stage: DownloadStage::RuntimeProbe,
                 downloaded_bytes: 0,
                 total_bytes: None,
-                stage_label_zh: Some("推荐组合 (1/4)：正在检查推理引擎与本地缓存…".to_string()),
-                stage_label_en: Some(
-                    "Recommended Bundle (1/4): Checking runtime and local cache…".to_string(),
-                ),
+                stage_label_zh: Some("正在检查推理引擎与推荐模型缓存…".to_string()),
+                stage_label_en: Some("Checking the runtime and cached models…".to_string()),
                 is_ensemble_bundle: true,
             };
             cx.notify();
@@ -2325,10 +2346,10 @@ impl LovelyPngApp {
                                     s.prefs.ai_model_download_state = AiModelDownloadState::Idle;
                                     let msg = match lang {
                                         Lang::Zh => {
-                                            "推荐联合模型组已就绪（YuNet + Frontier 2026 + Deepfake v2），正在执行多模型联合复核"
+                                            "推荐模型已就绪，正在复核全图和人脸区域"
                                         }
                                         Lang::En => {
-                                            "Recommended ensemble bundle ready (YuNet + Frontier 2026 + Deepfake v2), starting multi-model review"
+                                            "Recommended bundle ready. Reviewing the image and face regions."
                                         }
                                     };
                                     s.prefs.show_toast(ToastLevel::Success, msg);

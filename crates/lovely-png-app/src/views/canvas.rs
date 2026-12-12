@@ -9458,7 +9458,13 @@ fn neural_ensemble_recommendation_palette(
             IconName::Cpu,
         ),
         EnsembleRecommendationKind::ModelDisagreementReview
-        | EnsembleRecommendationKind::SuspiciousSynthetic => (
+        | EnsembleRecommendationKind::Inconclusive => (
+            theme.info_soft,
+            theme.info,
+            theme.info.opacity(if theme.is_dark { 0.48 } else { 0.34 }),
+            IconName::Info,
+        ),
+        EnsembleRecommendationKind::SuspiciousSynthetic => (
             theme.warning_soft,
             theme.warning,
             theme.warning.opacity(if theme.is_dark { 0.48 } else { 0.34 }),
@@ -12551,6 +12557,7 @@ mod tests {
             EnsembleRecommendationKind::LocalFaceSwapOrInpaint,
             EnsembleRecommendationKind::FullImageAiGenerated,
             EnsembleRecommendationKind::ModelDisagreementReview,
+            EnsembleRecommendationKind::Inconclusive,
             EnsembleRecommendationKind::SuspiciousSynthetic,
             EnsembleRecommendationKind::ConsistentAuthentic,
         ] {

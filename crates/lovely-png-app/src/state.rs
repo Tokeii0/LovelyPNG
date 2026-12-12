@@ -216,6 +216,13 @@ pub enum AuthenticityModalTab {
     ChainAndTimeline,
     ContradictionsAndTamper,
     MetadataAndC2pa,
+    Explanation,
+    Selection,
+    RegionImpact,
+    Consensus,
+    Stability,
+    Batch,
+    Calibration,
 }
 
 #[allow(dead_code)]
@@ -224,13 +231,34 @@ impl AuthenticityModalTab {
         AuthenticityModalTab::ChainAndTimeline,
         AuthenticityModalTab::ContradictionsAndTamper,
         AuthenticityModalTab::MetadataAndC2pa,
+        AuthenticityModalTab::Explanation,
+        AuthenticityModalTab::Selection,
+        AuthenticityModalTab::RegionImpact,
+        AuthenticityModalTab::Consensus,
+        AuthenticityModalTab::Stability,
+        AuthenticityModalTab::Batch,
+        AuthenticityModalTab::Calibration,
     ];
+
+    pub fn is_ai_tool(self) -> bool {
+        !matches!(
+            self,
+            Self::ChainAndTimeline | Self::ContradictionsAndTamper | Self::MetadataAndC2pa
+        )
+    }
 
     pub const fn label_zh(self) -> &'static str {
         match self {
             Self::ChainAndTimeline => "溯源链与时间线",
             Self::ContradictionsAndTamper => "矛盾与局部篡改",
             Self::MetadataAndC2pa => "元数据与 C2PA 凭证",
+            Self::Explanation => "判定依据",
+            Self::Selection => "框选与截图",
+            Self::RegionImpact => "分数影响图",
+            Self::Consensus => "共识与重绘",
+            Self::Stability => "稳定性",
+            Self::Batch => "批量与关系",
+            Self::Calibration => "反馈与校准",
         }
     }
 
@@ -239,6 +267,13 @@ impl AuthenticityModalTab {
             Self::ChainAndTimeline => "Chain & Timeline",
             Self::ContradictionsAndTamper => "Contradictions & Tamper",
             Self::MetadataAndC2pa => "Metadata & C2PA",
+            Self::Explanation => "Evidence",
+            Self::Selection => "Select & crop",
+            Self::RegionImpact => "Score map",
+            Self::Consensus => "Local votes",
+            Self::Stability => "Stability",
+            Self::Batch => "Batch & links",
+            Self::Calibration => "Calibration",
         }
     }
 }
@@ -381,6 +416,7 @@ pub enum PendingAppAction {
     ExportAuthenticityJson,
     RunAuthenticityOnnxInference,
     DownloadAuthenticityOnnxModel,
+    DownloadAiBackend(onnx_ai::InferenceBackend),
     PickCustomOnnxModel,
     RunMultiModelEnsemble,
     DownloadRecommendedEnsembleBundle,
@@ -1779,6 +1815,7 @@ pub struct GlobalUiPrefs {
     pub ai_use_cn_mirror: bool,
     /// Whether Multi-Crop Test-Time Augmentation (TTA) is enabled during ONNX inference.
     pub ai_tta_enabled: bool,
+    pub ai_backend: onnx_ai::InferenceBackend,
     /// Optional user-selected local `.onnx` model path when `ai_model_preset == Custom`.
     pub ai_custom_model_path: Option<PathBuf>,
     /// Output logit index representing the AI class for custom local `.onnx` models.
@@ -1814,6 +1851,7 @@ impl Default for GlobalUiPrefs {
             ai_model_preset: AiModelPreset::DistilledInt8,
             ai_use_cn_mirror: false,
             ai_tta_enabled: true,
+            ai_backend: onnx_ai::InferenceBackend::Auto,
             ai_custom_model_path: None,
             ai_custom_logit_index: 0,
             ai_model_download_state: AiModelDownloadState::Idle,
@@ -1908,6 +1946,7 @@ impl GlobalUiPrefs {
         };
         self.ai_use_cn_mirror = persisted.ai_use_cn_mirror;
         self.ai_tta_enabled = persisted.ai_tta_enabled;
+        self.ai_backend = persisted.ai_backend;
         self.ai_custom_model_path = persisted
             .ai_custom_model_path
             .as_deref()
@@ -1946,6 +1985,7 @@ impl GlobalUiPrefs {
             },
             ai_use_cn_mirror: self.ai_use_cn_mirror,
             ai_tta_enabled: self.ai_tta_enabled,
+            ai_backend: self.ai_backend,
             ai_custom_model_path: self
                 .ai_custom_model_path
                 .as_ref()
@@ -1954,8 +1994,7 @@ impl GlobalUiPrefs {
         }
     }
 
-    /// Returns a deterministic configuration key for the active ONNX model settings
-    /// `(preset, custom_path, logit_index, tta)` to compare against `AiDetectTabCache::neural_config_key`.
+    /// Includes the execution backend so changing engines invalidates cached scores.
     #[allow(dead_code)]
     pub fn ai_neural_config_key(&self) -> String {
         let preset_id = match self.ai_model_preset {
@@ -1973,9 +2012,19 @@ impl GlobalUiPrefs {
             .map(|p| p.to_string_lossy())
             .unwrap_or_default();
         format!(
-            "{preset_id}|{custom}|{}|{}",
-            self.ai_custom_logit_index, self.ai_tta_enabled
+            "{preset_id}|{custom}|{}|{}|{}",
+            self.ai_custom_logit_index,
+            self.ai_tta_enabled,
+            self.ai_backend.label()
         )
+    }
+
+    pub fn ai_inference_options(&self) -> onnx_ai::InferenceOptions {
+        onnx_ai::InferenceOptions {
+            backend: self.ai_backend,
+            custom_ai_logit_index: self.ai_custom_logit_index,
+            tta: self.ai_tta_enabled,
+        }
     }
 
     /// Displays a new floating Bento toast and returns its unique ID.
@@ -2504,7 +2553,9 @@ impl AppStore {
         self.show_welcome_overlay = false;
         self.authenticity_modal_tab = tab;
         self.show_authenticity_modal = true;
-        let _ = self.ensure_authenticity_report();
+        if tab != AuthenticityModalTab::Batch {
+            let _ = self.ensure_authenticity_report();
+        }
     }
 
     /// Closes the wide Authenticity Forensics Workbench modal.
@@ -2562,7 +2613,11 @@ impl AppStore {
                 file_ctx.file_name = Some(tab.title.clone());
             }
 
-            // Preserve any existing neural result if it still matches this exact document & config.
+            // A cached ensemble includes region matches and disagreement. Reusing
+            // its aggregate as a standalone classifier would lose those decisions.
+            let reusable_ensemble = tab.authenticity_cache.as_ref()
+                .filter(|c| c.doc_fingerprint == doc_fp && c.neural_config_key == current_neural_key)
+                .and_then(|c| c.report.neural_ensemble.clone());
             let reusable_neural = tab
                 .ai_detect_cache
                 .as_ref()
@@ -2570,7 +2625,8 @@ impl AppStore {
                     c.doc_fingerprint == doc_fp
                         && c.neural_config_key.as_deref() == Some(current_neural_key.as_str())
                 })
-                .and_then(|c| c.report.neural_result.clone());
+                .and_then(|c| c.report.neural_result.clone())
+                .filter(|n| n.model_id != "neural_ensemble");
             let prev_details_expanded = tab
                 .ai_detect_cache
                 .as_ref()
@@ -2610,7 +2666,10 @@ impl AppStore {
             };
 
             let mut applied_neural_key = String::new();
-            if let Some(nr) = reusable_neural {
+            if let Some(ensemble) = reusable_ensemble {
+                fuse_authenticity_ensemble(&mut report, ensemble);
+                applied_neural_key = current_neural_key;
+            } else if let Some(nr) = reusable_neural {
                 fuse_authenticity_neural(&mut report, nr);
                 applied_neural_key = current_neural_key;
             }
@@ -3848,7 +3907,7 @@ fn raw_three_class_to_core(tc: onnx_ai::RawThreeClassProbs) -> ThreeClassProbs {
 /// specialist-weighted, disagreement-aware `lovely_png_core::NeuralEnsembleReport`.
 #[allow(dead_code)]
 pub fn raw_ensemble_to_core_report(raw: &onnx_ai::RawEnsembleRunOutput) -> NeuralEnsembleReport {
-    let model_entries: Vec<PerModelEnsembleEntry> = raw
+    let mut model_entries: Vec<PerModelEnsembleEntry> = raw
         .model_runs
         .iter()
         .map(|run| {
@@ -3913,7 +3972,7 @@ pub fn raw_ensemble_to_core_report(raw: &onnx_ai::RawEnsembleRunOutput) -> Neura
         let mut all_top_model = String::new();
         let mut all_count = 0usize;
 
-        for run in &raw.model_runs {
+        for (run, entry) in raw.model_runs.iter().zip(&mut model_entries) {
             let pred = run
                 .face_predictions
                 .get(face_idx)
@@ -3932,6 +3991,7 @@ pub fn raw_ensemble_to_core_report(raw: &onnx_ai::RawEnsembleRunOutput) -> Neura
                     })
                 });
 
+            entry.face_scores.push(pred.map(|fp| clean_unit_prob(fp.fake_prob)));
             if let Some(fp) = pred {
                 let p = clean_unit_prob(fp.fake_prob);
                 let specialty = preset_to_model_specialty(run.preset);
@@ -4021,7 +4081,7 @@ pub fn raw_ensemble_to_core_report(raw: &onnx_ai::RawEnsembleRunOutput) -> Neura
         let mut all_top_model = String::new();
         let mut all_count = 0usize;
 
-        for run in &raw.model_runs {
+        for (run, entry) in raw.model_runs.iter().zip(&mut model_entries) {
             let pred = run
                 .local_tiles
                 .get(tile_idx)
@@ -4032,9 +4092,15 @@ pub fn raw_ensemble_to_core_report(raw: &onnx_ai::RawEnsembleRunOutput) -> Neura
                         .find(|t| t.x == tx && t.y == ty && t.width == tw && t.height == th)
                 });
 
+            entry.tile_scores.push(pred.map(|tp| clean_unit_prob(tp.fake_prob)));
             if let Some(tp) = pred {
                 let p = clean_unit_prob(tp.fake_prob);
                 let specialty = preset_to_model_specialty(run.preset);
+                if specialty == ModelSpecialty::FaceDeepfake && !is_face_region {
+                    // Preserve the raw observation, but keep the face specialist
+                    // out of the background heatmap.
+                    continue;
+                }
                 let w = specialty.local_weight();
 
                 all_weighted_sum += f64::from(p) * f64::from(w);
@@ -4107,6 +4173,76 @@ pub fn raw_ensemble_to_core_report(raw: &onnx_ai::RawEnsembleRunOutput) -> Neura
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opt-in regression test using the local runtime, cached models and user-supplied images.
+    #[test]
+    #[ignore = "requires cached ONNX models and LOVELY_TEST_IMAGES"]
+    fn offline_fixture_comparison() {
+        let paths = std::env::var_os("LOVELY_TEST_IMAGES")
+            .expect("set LOVELY_TEST_IMAGES to an image path list");
+        let models = onnx_ai::cached_runnable_presets(None);
+        for path in std::env::split_paths(&paths) {
+            let raw = std::fs::read(&path).unwrap();
+            let img = image::load_from_memory(&raw).unwrap().into_rgba8();
+            let pixels =
+                RgbaImageBuffer::from_raw(img.width(), img.height(), img.into_raw()).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy();
+            let mut report = analyze_authenticity_generic(
+                &raw,
+                &pixels,
+                ImageSourceFormat::Other,
+                FileContextHint {
+                    file_name: Some(name.to_string()),
+                    ..Default::default()
+                },
+                DEFAULT_ELA_QUALITY,
+                DEFAULT_ELA_SCALE,
+            );
+            let options = onnx_ai::InferenceOptions {
+                backend: onnx_ai::InferenceBackend::Cpu,
+                tta: true,
+                ..Default::default()
+            };
+            let mut result = onnx_ai::run_balanced_ensemble_inference(
+                &pixels,
+                &models,
+                None,
+                options,
+                true,
+                |_, _, _| {},
+            )
+            .unwrap();
+            assert_eq!(result.model_runs.len(), models.len());
+            for run in &result.model_runs {
+                let single =
+                    onnx_ai::run_onnx_ai_inference(&pixels, run.preset, None, options).unwrap();
+                assert!(
+                    (single.ai_probability - run.global_ai_prob).abs() < 1e-5,
+                    "{name}, {}: single {} vs ensemble {}",
+                    run.model_id,
+                    single.ai_probability,
+                    run.global_ai_prob,
+                );
+            }
+            for group in ["cached", "recommended"] {
+                if group == "recommended" {
+                    result
+                        .model_runs
+                        .retain(|m| onnx_ai::RECOMMENDED_ENSEMBLE_PRESETS.contains(&m.preset));
+                    if result.model_runs.len() != onnx_ai::RECOMMENDED_ENSEMBLE_PRESETS.len() {
+                        continue;
+                    }
+                }
+                fuse_authenticity_ensemble(&mut report, raw_ensemble_to_core_report(&result));
+                eprintln!(
+                    "{name} {group} ({} models) {:?} -> {:?}",
+                    result.model_runs.len(),
+                    report.ai_report.verdict,
+                    report.verdict
+                );
+            }
+        }
+    }
 
     fn sample_doc(id: &str) -> PngDocument {
         generate_sample_png(id).expect("built-in sample should generate")
@@ -5054,6 +5190,7 @@ mod tests {
             ai_model_preset: "smogy_int8".to_string(),
             ai_use_cn_mirror: true,
             ai_tta_enabled: false,
+            ai_backend: onnx_ai::InferenceBackend::Cuda,
             ai_custom_model_path: Some(r"C:\onnx\custom.onnx".to_string()),
             ai_custom_logit_index: 1,
         };
@@ -5078,7 +5215,7 @@ mod tests {
         assert_eq!(store.prefs.ai_custom_logit_index, 1);
         assert_eq!(
             store.prefs.ai_neural_config_key(),
-            r"smogy_int8|C:\onnx\custom.onnx|1|false"
+            r"smogy_int8|C:\onnx\custom.onnx|1|false|CUDA"
         );
         assert_eq!(store.prefs.to_persisted_settings(), persisted);
 
@@ -5979,7 +6116,12 @@ mod tests {
         let ensemble = raw_ensemble_to_core_report(&raw);
         assert_eq!(
             ensemble.recommendation,
-            EnsembleRecommendationKind::LocalFaceSwapOrInpaint
+            EnsembleRecommendationKind::ModelDisagreementReview
+        );
+        assert_eq!(ensemble.model_entries[1].face_scores, vec![Some(0.92)]);
+        assert_eq!(
+            ensemble.model_entries[1].tile_scores,
+            vec![Some(0.92), Some(0.05)]
         );
         assert_eq!(ensemble.total_inference_ms, 175);
         assert_eq!(ensemble.model_entries.len(), 2);
@@ -6035,6 +6177,23 @@ mod tests {
             let ai_cache = store.tabs[tab0].ai_detect_cache.as_ref().unwrap();
             assert!(ai_cache.report.neural_result.is_some());
         }
+
+        // Rebuilding for the same pixels must retain the per-model observations.
+        store.tabs[tab0]
+            .authenticity_cache
+            .as_mut()
+            .unwrap()
+            .has_decoded_image = false;
+        let refreshed = store.ensure_authenticity_report().unwrap();
+        assert_eq!(
+            refreshed
+                .neural_ensemble
+                .as_ref()
+                .unwrap()
+                .model_entries
+                .len(),
+            2
+        );
 
         // Now ForensicCanvasOverlay::NeuralLocal renders & caches a valid RGBA buffer
         store.set_forensic_overlay(ForensicCanvasOverlay::NeuralLocal);
@@ -6245,7 +6404,7 @@ mod tests {
         );
         assert_eq!(
             ensemble.local_tiles[1].top_model_name,
-            "Deepfake Detector v2 (INT8 · 83 MB)"
+            "Frontier 2026 FLUX.2 (FP16 · 42 MB)"
         );
 
         // Same-model local_vs_bg_delta <= 0.15 (actual is 0.60 - 0.55 = 0.05) and no false face-swap

@@ -1241,6 +1241,199 @@ fn scenario_7_copy_move_tiering_and_ui_screenshot_zero_false_positives() {
         ui_rep.contradictions
     );
     assert_ne!(ui_rep.verdict, AuthenticityVerdict::TamperedOrContradictory);
+
+    // The pixels alone must protect this case, even after the file is renamed.
+    let mut ui_rep = ui_rep;
+    assert!(ui_rep.ai_report.scores.is_graphic_or_low_color);
+    fuse_authenticity_ensemble(&mut ui_rep, two_high_scores());
+    assert_eq!(ui_rep.verdict, AuthenticityVerdict::Inconclusive);
+    assert_eq!(
+        ui_rep.neural_ensemble.unwrap().recommendation,
+        EnsembleRecommendationKind::Inconclusive
+    );
+}
+
+fn two_high_scores() -> lovely_png_core::NeuralEnsembleReport {
+    let models = [
+        ("frontier", ModelSpecialty::FrontierModernAi, 0.99),
+        ("community", ModelSpecialty::CrossGeneratorForensics, 0.95),
+    ]
+    .into_iter()
+    .map(|(id, specialty, p)| {
+        build_per_model_ensemble_entry(id, id, specialty, p, None, p, p, None, None, 5, 10)
+    })
+    .collect();
+    summarize_neural_ensemble(models, vec![], vec![], false)
+}
+
+#[test]
+fn camera_exif_is_not_a_forgery_when_a_model_disagrees() {
+    let pixels = make_textured_rgba(320, 240, 951);
+    let mut exif = b"Exif\0\0".to_vec();
+    exif.extend_from_slice(&build_exif_tiff_le(
+        Some("Canon"),
+        Some("Canon EOS R5"),
+        None,
+        None,
+        Some("2026:11:10 12:30:00"),
+        Some((320, 240)),
+        None,
+    ));
+    let jpeg = inject_jpeg_app_segment(&encode_rgba_as_jpeg(&pixels, 96), 0xE1, &exif);
+    let mut report = analyze_authenticity_generic(
+        &jpeg,
+        &pixels,
+        ImageSourceFormat::Jpeg,
+        FileContextHint::default(),
+        DEFAULT_ELA_QUALITY,
+        DEFAULT_ELA_SCALE,
+    );
+    assert!(!report.ai_report.scores.is_graphic_or_low_color);
+    assert!(report.container.exif.is_some());
+    fuse_authenticity_neural(
+        &mut report,
+        NeuralModelResult {
+            model_id: "single".into(),
+            model_name: "Single".into(),
+            ai_probability: 0.99,
+            real_probability: 0.01,
+            tta_crops: 5,
+            inference_ms: 42,
+        },
+    );
+    for pass in 0..2 {
+        if pass == 1 {
+            fuse_authenticity_ensemble(&mut report, two_high_scores());
+            refresh_authenticity_ela(&mut report, &pixels, 90, 10.0);
+        }
+        assert_eq!(report.ai_report.verdict, AiVerdict::Inconclusive);
+        assert_eq!(
+            report.verdict,
+            AuthenticityVerdict::Inconclusive,
+            "{:?}",
+            report.contradictions
+        );
+        assert!(report.summary_zh.contains("相机"));
+        assert!(!report
+            .contradictions
+            .iter()
+            .any(|c| c.id == "CAMERA_EXIF_VS_AI_EVIDENCE"));
+        assert!(report.overall_risk_score < 50.0);
+        assert_eq!(report.pillars[2].tier, EvidenceTier::ProbabilityInference);
+    }
+}
+
+#[test]
+fn renamed_screenshot_keeps_software_hint_but_comments_do_not_count() {
+    let img = make_textured_rgba(192, 160, 42);
+    for (key, expected) in [("Software", true), ("Comment", false)] {
+        let mut doc =
+            build_png_document_from_rgba(img.width, img.height, &img.pixels, 6, None).unwrap();
+        let chunk = make_text_chunk(&mut doc, key, "ShareX");
+        doc.insert_chunk(1, chunk.chunk_type, chunk.data).unwrap();
+        let bytes = doc.to_bytes();
+        let name = "IMG_0001.png";
+        let batch = lovely_png_core::inspect_container_forensics(&bytes, Some(name), None);
+        assert_eq!(lovely_png_core::has_screenshot_metadata(&batch), expected);
+        let report = analyze_authenticity_png(
+            &doc,
+            &bytes,
+            Some(&img),
+            FileContextHint {
+                file_name: Some(name.into()),
+                ..Default::default()
+            },
+            DEFAULT_ELA_QUALITY,
+            DEFAULT_ELA_SCALE,
+        );
+        assert_eq!(
+            report
+                .ai_report
+                .evidence
+                .iter()
+                .any(|e| e.kind == lovely_png_core::AiEvidenceKind::Screenshot),
+            expected
+        );
+    }
+}
+
+#[test]
+fn screenshot_context_limits_model_claims_but_preserves_direct_provenance() {
+    let img = make_textured_rgba(320, 240, 808);
+    let doc = build_png_document_from_rgba(img.width, img.height, &img.pixels, 6, None).unwrap();
+    let file = |name: &str| FileContextHint {
+        file_name: Some(name.into()),
+        ..Default::default()
+    };
+    let raw = doc.to_bytes();
+    let analyze = |name: &str| {
+        analyze_authenticity_png(
+            &doc,
+            &raw,
+            Some(&img),
+            file(name),
+            DEFAULT_ELA_QUALITY,
+            DEFAULT_ELA_SCALE,
+        )
+    };
+    let mut plain = analyze("sample.png");
+    assert!(!plain.ai_report.scores.is_graphic_or_low_color);
+    fuse_authenticity_ensemble(&mut plain, two_high_scores());
+    assert_eq!(plain.ai_report.verdict, AiVerdict::LikelyAi);
+    assert_eq!(plain.verdict, AuthenticityVerdict::AiOrSyntheticSuspected);
+    assert_eq!(
+        plain.neural_ensemble.unwrap().recommendation,
+        EnsembleRecommendationKind::FullImageAiGenerated
+    );
+
+    for name in [
+        "Screenshot_20261212.png",
+        "屏幕截图 2026-12-12.png",
+        "螢幕截圖.png",
+        "微信截图_20261212080800.png",
+        "QQ截图20261212081200.png",
+    ] {
+        let mut capture = analyze(name);
+        fuse_authenticity_ensemble(&mut capture, two_high_scores());
+        assert_eq!(capture.verdict, AuthenticityVerdict::Inconclusive);
+        assert_eq!(capture.ai_report.verdict, AiVerdict::Inconclusive);
+        assert!(capture.summary_zh.contains("截屏"));
+        assert_eq!(capture.pillars[2].status, PillarStatus::Info);
+        let json: serde_json::Value =
+            serde_json::from_str(&export_authenticity_report_json(&capture).unwrap()).unwrap();
+        assert_eq!(json["ai_report"]["verdict"], "Inconclusive");
+        assert_eq!(json["neural_ensemble"]["recommendation"], "Inconclusive");
+        assert!(
+            json["neural_ensemble"]["model_entries"][0]["global_ai_prob"]
+                .as_f64()
+                .unwrap()
+                > 0.98
+        );
+        let html = export_authenticity_report_html(&capture, None, None);
+        assert!(html.contains("证据不足 · 无法判断"));
+        assert!(!html.contains("多模型倾向全图 AI 生成"));
+    }
+
+    let generated = lovely_png_core::generate_sample_png("ai_artwork").unwrap();
+    let mut direct = analyze_authenticity_png(
+        &generated,
+        &generated.to_bytes(),
+        None,
+        file("Screenshot.png"),
+        DEFAULT_ELA_QUALITY,
+        DEFAULT_ELA_SCALE,
+    );
+    let mut models = two_high_scores().model_entries;
+    models[1].global_ai_prob = 0.01;
+    let split = summarize_neural_ensemble(models, vec![], vec![], false);
+    assert_eq!(
+        split.recommendation,
+        EnsembleRecommendationKind::ModelDisagreementReview
+    );
+    fuse_authenticity_ensemble(&mut direct, split);
+    assert_eq!(direct.ai_report.verdict, AiVerdict::ConfirmedAi);
+    assert_eq!(direct.verdict, AuthenticityVerdict::AiGeneratedConfirmed);
+    assert_eq!(direct.pillars[2].tier, EvidenceTier::HardEvidence);
 }
 
 // ---------------------------------------------------------------------------
@@ -1249,14 +1442,14 @@ fn scenario_7_copy_move_tiering_and_ui_screenshot_zero_false_positives() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn scenario_8_neural_ensemble_all_five_scenarios_fusion_and_local_overlay() {
+fn scenario_8_neural_ensemble_fusion_and_local_overlay() {
     let img = make_textured_rgba(256, 256, 808);
     let doc = build_png_document_from_rgba(img.width, img.height, &img.pixels, 6, None)
         .expect("build PNG");
     let raw_bytes = doc.to_bytes();
 
-    // 1. User's exact FLUX.2 face-swap scenario:
-    //    SMOGY = 0% + Deepfake v2 = 73% global / 91% face crop / 4% background
+    // A second model must corroborate the face contrast. The legacy
+    // detector still disagrees on the whole-image score.
     let smogy_entry = build_per_model_ensemble_entry(
         "smogy_int8",
         "SMOGY Swin AI Detector",
@@ -1313,14 +1506,31 @@ fn scenario_8_neural_ensemble_all_five_scenarios_fusion_and_local_overlay() {
             top_model_name: "Deepfake v2 Face Specialist".to_owned(),
         },
     ];
-    let fs_ensemble =
-        summarize_neural_ensemble(vec![smogy_entry, deepfake_entry], vec![face_box], tiles, true);
+    let face_corroboration = build_per_model_ensemble_entry(
+        "three_class",
+        "Three Class",
+        ModelSpecialty::ThreeClassSynthetic,
+        0.30,
+        Some(0.89),
+        0.89,
+        0.08,
+        None,
+        None,
+        5,
+        100,
+    );
+    let fs_ensemble = summarize_neural_ensemble(
+        vec![smogy_entry, deepfake_entry, face_corroboration],
+        vec![face_box],
+        tiles,
+        true,
+    );
     assert_eq!(
         fs_ensemble.recommendation,
         EnsembleRecommendationKind::LocalFaceSwapOrInpaint
     );
     assert!(fs_ensemble.effective_ai_probability >= 0.82);
-    assert!(fs_ensemble.reason_zh.contains("SMOGY"));
+    assert!(fs_ensemble.reason_zh.contains("同一人脸"));
     assert!(!fs_ensemble.reason_zh.contains('!') && !fs_ensemble.reason_zh.contains('！'));
 
     // Fuse into AuthenticityReport and check Pillar 3, Pillar 5, cross-check, JSON & HTML export
@@ -1345,25 +1555,26 @@ fn scenario_8_neural_ensemble_all_five_scenarios_fusion_and_local_overlay() {
             .as_ref()
             .unwrap()
             .model_name,
-        "多模型联合复核 (2 模型)"
+        "多模型联合复核 (3 模型)"
     );
     let contrast_finding = report
         .contradictions
         .iter()
         .find(|c| c.id == "LOCAL_NEURAL_FACESWAP_CONTRAST")
         .expect("must emit LOCAL_NEURAL_FACESWAP_CONTRAST");
-    assert_eq!(contrast_finding.tier, EvidenceTier::StrongFingerprint);
-    assert_eq!(contrast_finding.severity, ContradictionSeverity::High);
+    assert_eq!(contrast_finding.tier, EvidenceTier::ProbabilityInference);
+    assert_eq!(contrast_finding.severity, ContradictionSeverity::Low);
     assert_eq!(report.pillars[2].id, "ai_watermark");
-    assert_eq!(report.pillars[2].status, PillarStatus::Alert);
+    assert_eq!(report.pillars[2].status, PillarStatus::Warning);
     assert_eq!(report.pillars[4].id, "local_tamper");
-    assert_eq!(report.pillars[4].status, PillarStatus::Alert);
+    assert_eq!(report.pillars[4].status, PillarStatus::Warning);
     assert!(
         report.summary_zh.contains("局部换脸") || report.summary_zh.contains("局部 AI 重绘"),
         "summary_zh should highlight local face-swap: {}",
         report.summary_zh
     );
-    assert_ne!(report.verdict, AuthenticityVerdict::AuthenticConsistent);
+    assert_eq!(report.verdict, AuthenticityVerdict::AiOrSyntheticSuspected);
+    assert_eq!(report.ai_report.verdict, AiVerdict::Suspicious);
 
     // JSON export includes neural_ensemble
     let json_str = export_authenticity_report_json(&report).expect("JSON export");
@@ -1372,7 +1583,13 @@ fn scenario_8_neural_ensemble_all_five_scenarios_fusion_and_local_overlay() {
         json_val["neural_ensemble"]["recommendation"],
         "LocalFaceSwapOrInpaint"
     );
-    assert_eq!(json_val["neural_ensemble"]["model_entries"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        json_val["neural_ensemble"]["model_entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 
     // HTML export includes ensemble section, per-model table, and escapes XSS cleanly
     let overlay = render_neural_local_overlay(&img, &fs_ensemble);
@@ -1436,9 +1653,16 @@ fn scenario_8_neural_ensemble_all_five_scenarios_fusion_and_local_overlay() {
         dis_ensemble.recommendation,
         EnsembleRecommendationKind::ModelDisagreementReview
     );
-    assert!(dis_ensemble.effective_ai_probability >= 0.55);
+    assert_eq!(dis_ensemble.recommended_confidence, 0.0);
+    fuse_authenticity_ensemble(&mut report, dis_ensemble);
+    assert_eq!(report.verdict, AuthenticityVerdict::Inconclusive);
+    assert_eq!(report.ai_report.verdict, AiVerdict::Inconclusive);
+    assert!(report
+        .contradictions
+        .iter()
+        .all(|c| c.id != "LOCAL_NEURAL_FACESWAP_CONTRAST"));
 
-    // 3. Frontier2026 = 99% + SMOGY = 1% on full FLUX.2 image -> FullImageAiGenerated
+    // 3. One confident detector and one strong negative require review.
     let full_ai_ensemble = summarize_neural_ensemble(
         vec![
             build_per_model_ensemble_entry(
@@ -1474,9 +1698,14 @@ fn scenario_8_neural_ensemble_all_five_scenarios_fusion_and_local_overlay() {
     );
     assert_eq!(
         full_ai_ensemble.recommendation,
-        EnsembleRecommendationKind::FullImageAiGenerated
+        EnsembleRecommendationKind::ModelDisagreementReview
     );
-    assert!(full_ai_ensemble.effective_ai_probability >= 0.85);
+    assert!(full_ai_ensemble.max_model_spread > 0.95);
+    fuse_authenticity_ensemble(&mut report, full_ai_ensemble);
+    assert_eq!(report.verdict, AuthenticityVerdict::Inconclusive);
+    assert_eq!(report.ai_report.verdict, AiVerdict::Inconclusive);
+    assert_eq!(report.pillars[2].tier, EvidenceTier::ProbabilityInference);
+    assert_eq!(report.pillars[2].status, PillarStatus::Info);
 
     // 4. All models < 10% -> ConsistentAuthentic (plus teal face border check in overlay)
     let auth_ensemble = summarize_neural_ensemble(

@@ -24,6 +24,7 @@ pub enum AiVerdict {
     ConfirmedAi,
     LikelyAi,
     Suspicious,
+    Inconclusive,
     LikelyOrganic,
 }
 
@@ -33,7 +34,8 @@ impl AiVerdict {
             AiVerdict::ConfirmedAi => "确定为 AI 生成",
             AiVerdict::LikelyAi => "高度疑似 AI 生成",
             AiVerdict::Suspicious => "存在 AI 特征 · 建议复核",
-            AiVerdict::LikelyOrganic => "偏向实拍或常规图像",
+            AiVerdict::Inconclusive => "证据不足 · 无法判断",
+            AiVerdict::LikelyOrganic => "未见明确 AI 生成迹象",
         }
     }
 
@@ -42,7 +44,8 @@ impl AiVerdict {
             AiVerdict::ConfirmedAi => "Confirmed AI-Generated",
             AiVerdict::LikelyAi => "Likely AI-Generated",
             AiVerdict::Suspicious => "Suspicious · Review Advised",
-            AiVerdict::LikelyOrganic => "Likely Organic / Standard",
+            AiVerdict::Inconclusive => "Inconclusive · Review Advised",
+            AiVerdict::LikelyOrganic => "No Clear AI Signal",
         }
     }
 }
@@ -90,6 +93,7 @@ pub enum AiEvidenceKind {
     PatchConsistency,
     ResolutionCodec,
     CameraExif,
+    Screenshot,
 }
 
 /// Output produced by an offline neural ONNX AI-detection model.
@@ -261,6 +265,11 @@ pub struct PerModelEnsembleEntry {
     pub specialty_en: String,
     pub global_ai_prob: f32,
     pub face_max_prob: Option<f32>,
+    /// Aligned to the report's face and tile lists. Missing views never vote.
+    #[serde(default)]
+    pub face_scores: Vec<Option<f32>>,
+    #[serde(default)]
+    pub tile_scores: Vec<Option<f32>>,
     pub local_max_prob: f32,
     pub background_median_prob: f32,
     pub local_vs_bg_delta: f32,
@@ -279,6 +288,7 @@ pub enum EnsembleRecommendationKind {
     LocalFaceSwapOrInpaint,
     FullImageAiGenerated,
     ModelDisagreementReview,
+    Inconclusive,
     SuspiciousSynthetic,
     ConsistentAuthentic,
 }
@@ -286,21 +296,23 @@ pub enum EnsembleRecommendationKind {
 impl EnsembleRecommendationKind {
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::LocalFaceSwapOrInpaint => "高度疑似局部换脸 / 局部 AI 重绘",
-            Self::FullImageAiGenerated => "高置信全图 AI 生成",
-            Self::ModelDisagreementReview => "模型存在架构或局部视角分歧 · 倾向疑似，建议复核",
-            Self::SuspiciousSynthetic => "中度疑似 AI 或局部合成 · 建议结合画布复核",
-            Self::ConsistentAuthentic => "多模型一致偏向真实拍摄",
+            Self::LocalFaceSwapOrInpaint => "疑似局部换脸或重绘 · 建议复核",
+            Self::FullImageAiGenerated => "多模型倾向全图 AI 生成",
+            Self::ModelDisagreementReview => "模型分歧 · 无法判断",
+            Self::Inconclusive => "证据不足 · 无法判断",
+            Self::SuspiciousSynthetic => "疑似合成 · 建议复核",
+            Self::ConsistentAuthentic => "未见明确 AI 生成迹象",
         }
     }
 
     pub fn label_en(self) -> &'static str {
         match self {
             Self::LocalFaceSwapOrInpaint => "Suspected Local Face-Swap or AI Inpainting",
-            Self::FullImageAiGenerated => "High-Confidence Full-Image AI Generation",
-            Self::ModelDisagreementReview => "Model Disagreement · Suspicious, Review Advised",
-            Self::SuspiciousSynthetic => "Moderately Suspicious AI / Composite · Review Advised",
-            Self::ConsistentAuthentic => "Consistent Multi-Model Authentic / Real",
+            Self::FullImageAiGenerated => "Likely Full-Image AI Generation",
+            Self::ModelDisagreementReview => "Model Disagreement · Inconclusive",
+            Self::Inconclusive => "Insufficient Evidence · Inconclusive",
+            Self::SuspiciousSynthetic => "Possible Synthetic Content · Review Advised",
+            Self::ConsistentAuthentic => "No Clear AI Signal",
         }
     }
 }
@@ -401,6 +413,8 @@ pub struct AiSignalScores {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiDetectionReport {
     pub verdict: AiVerdict,
+    /// Legacy synthetic score (0..100). An inconclusive result has no
+    /// confidence score. Inspect the raw model and signal scores instead.
     pub confidence: f32,
     pub has_hard_evidence: bool,
     pub detected_tools: Vec<String>,
@@ -3866,14 +3880,14 @@ fn assemble_detection_report(
         }
 
         let conf = blended.clamp(2.0, 92.0);
-        let verdict = if conf >= 68.0 {
-            AiVerdict::LikelyAi
-        } else if conf >= 40.0 {
-            AiVerdict::Suspicious
+        // Periodic textures and correlated noise also occur in screen captures
+        // and processed photos. Statistics alone do not establish AI origin.
+        let verdict = if conf >= 40.0 {
+            AiVerdict::Inconclusive
         } else {
             AiVerdict::LikelyOrganic
         };
-        (verdict, conf)
+        (verdict, if verdict == AiVerdict::Inconclusive { 0.0 } else { conf })
     };
 
     let scores = AiSignalScores {
@@ -3885,13 +3899,10 @@ fn assemble_detection_report(
         is_graphic_or_low_color: spatial.is_graphic_or_low_color,
     };
 
-    let (summary_zh, summary_en) = build_summary_strings(
+    let (summary_zh, summary_en) = build_initial_summary(
         verdict,
-        confidence,
         &hard.detected_tools,
-        hard.has_hard_evidence,
-        &scores,
-        spectral.fft_peak_coords.len(),
+        spatial.is_graphic_or_low_color,
     );
 
     let (caveat_zh, caveat_en) = build_caveat_strings(
@@ -4019,190 +4030,176 @@ pub fn detect_ai_generic_image(
     assemble_detection_report(format, hard, spatial, spectral, codec_exif)
 }
 
-fn compute_heuristic_baseline_score(report: &AiDetectionReport) -> f32 {
-    let stat_signal = (0.42 * report.scores.spectral_fft_score
-        + 0.25 * report.scores.noise_residual_score
-        + 0.20 * report.scores.patch_consistency_score
-        + 0.13 * report.scores.codec_fingerprint_score)
-        .clamp(0.0, 100.0);
-
-    let counter_delta: f32 = report
+/// A capture hint limits what can be inferred from model scores. It cannot
+/// establish the origin of the content on screen or rule out later edits.
+fn capture_caution(report: &AiDetectionReport) -> Option<(&'static str, &'static str)> {
+    if report
         .evidence
         .iter()
-        .filter(|e| {
-            matches!(
-                e.kind,
-                AiEvidenceKind::CameraExif | AiEvidenceKind::C2paCredential
-            ) && e.strength == AiEvidenceStrength::CounterEvidence
-        })
-        .map(|e| e.score_delta)
-        .sum();
-
-    // Centered around 50.0 when neutral: statistical anomalies push upward toward 100,
-    // real camera EXIF / digitalCapture C2PA counter-evidence pulls downward toward 0.
-    (50.0 + stat_signal * 0.65 + counter_delta * 1.8).clamp(0.0, 100.0)
+        .any(|e| e.kind == AiEvidenceKind::Screenshot)
+    {
+        Some((
+            "文件有截屏线索。截屏可能包含照片、界面或生成内容，建议检查屏幕中显示的原图。",
+            "Screenshot indicators found. Check the original content shown on screen.",
+        ))
+    } else if report.scores.is_graphic_or_low_color {
+        Some((
+            "图像具有平面图形、低色数、透明或小尺寸特征，模型对这类图像的判断不稳定。",
+            "Flat graphics, limited colors, transparency or small dimensions can skew the models.",
+        ))
+    } else if report.evidence.iter().any(|e| {
+        matches!(
+            e.kind,
+            AiEvidenceKind::CameraExif | AiEvidenceKind::C2paCredential
+        ) && e.strength == AiEvidenceStrength::CounterEvidence
+    }) {
+        Some((
+            "文件带有相机拍摄信息。模型分数无法证明这些信息为伪造，建议核对原始文件和编辑记录。",
+            "Camera capture metadata is present. Model scores cannot establish metadata forgery. Check the original file and editing history.",
+        ))
+    } else {
+        None
+    }
 }
 
-/// Fuses an offline neural ONNX detector prediction into an existing `AiDetectionReport`.
-///
-/// Idempotent across repeated calls (e.g. switching models): any prior `NeuralModel` evidence
-/// entry is replaced cleanly, hard provenance (`ConfirmedAi`) is always preserved, and without
-/// hard evidence the neural prediction carries 85% primary weight with `±15%` gentle EXIF/spectral
-/// calibration.
-pub fn fuse_neural_result(report: &mut AiDetectionReport, neural: NeuralModelResult) {
-    let ai_prob = neural.ai_probability.clamp(0.0, 1.0);
-    let real_prob = neural.real_probability.clamp(0.0, 1.0);
-    let ai_pct = ai_prob * 100.0;
-    let real_pct = real_prob * 100.0;
-    let safe_model_name = sanitize_snippet(&neural.model_name, 80);
-
-    // 1. Remove any prior neural evidence item so model switching stays idempotent
-    report
-        .evidence
-        .retain(|item| item.kind != AiEvidenceKind::NeuralModel);
-
-    // 2. Build and prepend crisp NeuralModel evidence item
-    let strength = if ai_prob >= 0.75 || ai_prob <= 0.25 {
-        AiEvidenceStrength::Strong
-    } else {
-        AiEvidenceStrength::Moderate
-    };
-    let score_delta = ((ai_prob - 0.5) * 170.0).round();
-    let stance_zh = if ai_prob >= 0.75 {
-        "高度倾向 AI 生成"
-    } else if ai_prob >= 0.45 {
-        "介于疑似与不确定区间"
-    } else {
-        "高度倾向实拍或常规图像"
-    };
-    let stance_en = if ai_prob >= 0.75 {
-        "strongly leans AI-generated"
-    } else if ai_prob >= 0.45 {
-        "falls in an uncertain borderline band"
-    } else {
-        "strongly leans real/organic"
-    };
-
-    let neural_item = AiEvidenceItem {
-        kind: AiEvidenceKind::NeuralModel,
-        strength,
-        score_delta,
-        title_zh: format!("本地神经模型推断：AI 概率 {ai_pct:.1}%"),
-        title_en: format!("Local neural model inference: {ai_pct:.1}% AI probability"),
-        detail_zh: format!(
-            "模型 {safe_model_name} 给出 AI 概率 {ai_pct:.1}% · 实拍概率 {real_pct:.1}%（{} 裁剪 TTA · 耗时 {}ms），判断{stance_zh}。",
-            neural.tta_crops, neural.inference_ms
-        ),
-        detail_en: format!(
-            "Model {safe_model_name} predicted AI {ai_pct:.1}% · Real {real_pct:.1}% ({} TTA crop(s) · {}ms), which {stance_en}.",
-            neural.tta_crops, neural.inference_ms
-        ),
-        explain_zh: "离线 ONNX 视觉神经网络直接从图像语义纹理、光影结构与微特征评估生成概率，在无硬溯源元数据时作为核心判定信号（85% 主权重），并结合 EXIF 与频谱特征做轻量校准。".to_string(),
-        explain_en: "The offline ONNX vision network evaluates image semantics, lighting structure, and micro-textures directly. Without hard provenance it acts as the primary signal (85% weight) with gentle EXIF and spectral calibration.".to_string(),
+pub(crate) fn note_screenshot_hint(report: &mut AiDetectionReport) {
+    report.evidence.push(AiEvidenceItem {
+        kind: AiEvidenceKind::Screenshot,
+        strength: AiEvidenceStrength::Weak,
+        score_delta: 0.0,
+        title_zh: "可能是屏幕截图".into(),
+        title_en: "Possible screenshot".into(),
+        detail_zh: "文件名或编码特征符合截屏工具的输出习惯。".into(),
+        detail_en: "The filename or encoding matches a screenshot convention.".into(),
+        explain_zh: "截屏线索只说明可能的保存方式，无法证明画面来源。".into(),
+        explain_en: "A screenshot hint concerns how a file was saved. Its content may come from another source.".into(),
         chunk_index: None,
-    };
-    report.evidence.insert(0, neural_item);
+    });
+}
 
-    // 3. Apply score fusion policy
-    if report.has_hard_evidence {
-        report.verdict = AiVerdict::ConfirmedAi;
-        report.confidence = report.confidence.clamp(96.0, 100.0);
-
-        let tools_str = if report.detected_tools.is_empty() {
-            "AI 生成工具".to_string()
-        } else {
-            report.detected_tools.join(" / ")
-        };
-        let tools_str_en = if report.detected_tools.is_empty() {
-            "an AI generator".to_string()
-        } else {
-            report.detected_tools.join(" / ")
-        };
-        report.summary_zh = format!(
-            "命中直接溯源硬证据（{tools_str}），综合置信度 {:.0}%，可确认为 AI 生成图像；本地神经模型 {safe_model_name} 复核 AI 概率 {ai_pct:.1}%。",
-            report.confidence
-        );
-        report.summary_en = format!(
-            "Verified hard provenance matched ({tools_str_en}) with {:.0}% confidence, confirming AI generation; local neural model {safe_model_name} corroborated with {ai_pct:.1}% AI probability.",
-            report.confidence
-        );
-        report.neural_result = Some(neural);
+/// Apply image context once, before the ensemble is displayed, exported or
+/// used in cross-checks. Keep individual outputs available for inspection.
+pub(crate) fn contextualize_ensemble(report: &AiDetectionReport, ens: &mut NeuralEnsembleReport) {
+    use EnsembleRecommendationKind as Kind;
+    if report.has_hard_evidence || ens.recommendation == Kind::ConsistentAuthentic {
         return;
     }
-
-    let heur_score = compute_heuristic_baseline_score(report);
-    let mut calibration = ((heur_score - 50.0) * 0.30).clamp(-15.0, 15.0);
-    if report.scores.is_graphic_or_low_color {
-        calibration *= 0.25;
+    if let Some((zh, en)) = capture_caution(report) {
+        if ens.recommendation != Kind::ModelDisagreementReview {
+            ens.recommendation = Kind::Inconclusive;
+            ens.title_zh = ens.recommendation.label_zh().into();
+            ens.title_en = ens.recommendation.label_en().into();
+            ens.reason_zh = "仅凭模型分数无法判断是否由 AI 生成。".into();
+            ens.reason_en = "Model scores alone cannot establish AI generation.".into();
+        }
+        ens.recommended_confidence = 0.0;
+        if !ens.reason_zh.ends_with(zh) {
+            ens.reason_zh.push_str(zh);
+            ens.reason_en.push(' ');
+            ens.reason_en.push_str(en);
+        }
     }
+}
 
-    let fused = (ai_prob * 100.0 + calibration).clamp(0.0, 100.0);
-    let verdict = if fused >= 75.0 {
-        AiVerdict::LikelyAi
-    } else if fused >= 45.0 {
-        AiVerdict::Suspicious
+/// Replace earlier model evidence when switching presets. A standalone
+/// classifier can flag a lead, but its score is not provenance.
+pub fn fuse_neural_result(report: &mut AiDetectionReport, neural: NeuralModelResult) {
+    fuse_neural_assessment(report, neural, None);
+}
+
+pub(crate) fn fuse_neural_assessment(
+    report: &mut AiDetectionReport,
+    mut neural: NeuralModelResult,
+    ensemble: Option<&NeuralEnsembleReport>,
+) {
+    use EnsembleRecommendationKind as Kind;
+    report
+        .evidence
+        .retain(|e| e.kind != AiEvidenceKind::NeuralModel);
+    let valid = neural.ai_probability.is_finite() && neural.real_probability.is_finite();
+    neural.ai_probability = clean_prob(neural.ai_probability);
+    neural.real_probability = clean_prob(neural.real_probability);
+    let ai_pct = neural.ai_probability * 100.0;
+    let name = sanitize_snippet(&neural.model_name, 80);
+
+    // Never re-threshold an ensemble's score as if it were another classifier.
+    let (verdict, summary_zh, summary_en) = if report.has_hard_evidence {
+        (
+            AiVerdict::ConfirmedAi,
+            report.summary_zh.clone(),
+            report.summary_en.clone(),
+        )
+    } else if let Some(ens) = ensemble {
+        let verdict = match ens.recommendation {
+            Kind::FullImageAiGenerated => AiVerdict::LikelyAi,
+            Kind::LocalFaceSwapOrInpaint | Kind::SuspiciousSynthetic => AiVerdict::Suspicious,
+            Kind::Inconclusive | Kind::ModelDisagreementReview => AiVerdict::Inconclusive,
+            Kind::ConsistentAuthentic => AiVerdict::LikelyOrganic,
+        };
+        (verdict, ens.reason_zh.clone(), ens.reason_en.clone())
+    } else if !valid {
+        (
+            AiVerdict::Inconclusive,
+            "模型返回了无效分数。".into(),
+            "Invalid model output.".into(),
+        )
+    } else if ai_pct < 45.0 {
+        (
+            AiVerdict::LikelyOrganic,
+            format!("未发现直接生成标记，{name} 的合成分数为 {ai_pct:.1}%。低分无法证明图像为实拍。"),
+            format!("No direct generation marker found. {name} scored {ai_pct:.1}%. A low score cannot prove camera origin."),
+        )
     } else {
-        AiVerdict::LikelyOrganic
+        let (zh, en) = capture_caution(report).unwrap_or((
+            "单个模型不足以判断来源，建议运行多模型联合复核。",
+            "A single model cannot establish origin. Compare multiple detectors.",
+        ));
+        (
+            AiVerdict::Inconclusive,
+            format!("{name} 的合成分数为 {ai_pct:.1}%。{zh}"),
+            format!("{name} scored {ai_pct:.1}%. {en}"),
+        )
     };
 
-    report.confidence = fused;
+    let explanation_zh = "模型分数仅供筛查，不能作为生成证明。截图、压缩与缩放都可能影响结果。";
+    let explanation_en = "Model scores are screening signals. Screenshots, compression and resizing can affect them.";
+    report.evidence.insert(
+        0,
+        AiEvidenceItem {
+            kind: AiEvidenceKind::NeuralModel,
+            strength: if verdict == AiVerdict::Inconclusive {
+                AiEvidenceStrength::Weak
+            } else {
+                AiEvidenceStrength::Moderate
+            },
+            score_delta: 0.0,
+            title_zh: format!("神经模型合成分数 {ai_pct:.1}%"),
+            title_en: format!("Neural synthetic score {ai_pct:.1}%"),
+            detail_zh: format!(
+                "{name} · 合成分数 {ai_pct:.1}% · {} 个视图 · {}ms",
+                neural.tta_crops, neural.inference_ms
+            ),
+            detail_en: format!(
+                "{name} · synthetic score {ai_pct:.1}% · {} view(s) · {}ms",
+                neural.tta_crops, neural.inference_ms
+            ),
+            explain_zh: explanation_zh.into(),
+            explain_en: explanation_en.into(),
+            chunk_index: None,
+        },
+    );
+    if !report.has_hard_evidence {
+        report.confidence = if verdict == AiVerdict::Inconclusive {
+            0.0
+        } else {
+            ai_pct
+        };
+        report.caveat_zh = explanation_zh.into();
+        report.caveat_en = explanation_en.into();
+    }
     report.verdict = verdict;
-
-    let (summary_zh, summary_en) = match verdict {
-        AiVerdict::LikelyAi => (
-            format!(
-                "未发现明文溯源硬证据，但本地神经模型 {safe_model_name} 预测 AI 概率 {ai_pct:.1}%（实拍 {real_pct:.1}%），结合 EXIF 与频谱轻量校准后综合风险 {fused:.0}%。"
-            ),
-            format!(
-                "No explicit hard provenance found, but local neural model {safe_model_name} predicted {ai_pct:.1}% AI ({real_pct:.1}% Real); fused score is {fused:.0}% after gentle EXIF/spectral calibration."
-            ),
-        ),
-        AiVerdict::Suspicious => (
-            format!(
-                "未发现直接溯源硬证据，本地神经模型 {safe_model_name} 预测 AI 概率 {ai_pct:.1}%（实拍 {real_pct:.1}%），融合校准评分 {fused:.0}%，建议结合频谱图与热力图进一步复核。"
-            ),
-            format!(
-                "No direct provenance found; local neural model {safe_model_name} predicted {ai_pct:.1}% AI ({real_pct:.1}% Real) with a fused score of {fused:.0}%. Review the FFT and patch overlays alongside this score."
-            ),
-        ),
-        AiVerdict::LikelyOrganic => (
-            format!(
-                "未检出 AI 溯源硬证据，本地神经模型 {safe_model_name} 预测实拍概率 {real_pct:.1}%（AI 概率 {ai_pct:.1}%），融合校准评分 {fused:.0}%，整体偏向实拍或常规图像。"
-            ),
-            format!(
-                "No AI provenance detected; local neural model {safe_model_name} predicted {real_pct:.1}% Real ({ai_pct:.1}% AI) with a fused score of {fused:.0}%, leaning organic/standard."
-            ),
-        ),
-        AiVerdict::ConfirmedAi => (
-            format!("命中直接溯源硬证据，置信度 {fused:.0}%。"),
-            format!("Hard provenance evidence verified ({fused:.0}% confidence)."),
-        ),
-    };
-
-    let (caveat_zh, caveat_en) = if report.scores.is_graphic_or_low_color {
-        (
-            format!(
-                "说明：当前综合结论以离线神经模型 {safe_model_name} 推断为主，并已对平面图形/低色数图像的统计校准做了衰减；二次压缩、风格化插画或重绘裁剪仍可能带来一定误差。"
-            ),
-            format!(
-                "Note: This verdict is primarily driven by offline neural model {safe_model_name} with dampened statistical calibration for graphic/low-color content. Heavy recompression, stylized artwork, or cropping can still introduce uncertainty."
-            ),
-        )
-    } else {
-        (
-            format!(
-                "说明：未发现直接溯源硬证据时，结论以离线神经模型 {safe_model_name}（85% 主权重）结合 EXIF 与频谱轻量校准（正负 15%）得出；强烈后期修图、截图重压或大幅缩放可能影响概率评估。"
-            ),
-            format!(
-                "Note: Without hard provenance, this result combines offline neural model {safe_model_name} (85% primary weight) with gentle EXIF and spectral calibration (up to 15% adjustment). Heavy retouching, screenshots, or aggressive resizing can shift probabilities."
-            ),
-        )
-    };
-
     report.summary_zh = summary_zh;
     report.summary_en = summary_en;
-    report.caveat_zh = caveat_zh;
-    report.caveat_en = caveat_en;
     report.neural_result = Some(neural);
 }
 
@@ -4288,63 +4285,32 @@ pub fn build_per_model_ensemble_entry(
         }
     }
 
-    let (verdict_zh, verdict_en) = if let Some(fp) = fm {
-        if fp >= 0.65 && bg <= 0.45 && (fp - bg) >= 0.22 {
-            (
-                format!(
-                    "人脸裁剪高危 {:.0}%（背景 {:.0}%，疑似局部换脸）",
-                    fp * 100.0,
-                    bg * 100.0
-                ),
-                format!(
-                    "High face-crop risk {:.0}% vs {:.0}% background (suspected face-swap)",
-                    fp * 100.0,
-                    bg * 100.0
-                ),
-            )
-        } else if effective >= 0.72 {
-            (
-                format!("高置信倾向 AI 生成（综合 {:.0}%）", effective * 100.0),
-                format!("High-confidence AI signal ({:.0}% effective)", effective * 100.0),
-            )
-        } else if effective >= 0.45 {
-            (
-                format!("中度疑似合成特征（综合 {:.0}%）", effective * 100.0),
-                format!("Moderately suspicious synthetic cues ({:.0}%)", effective * 100.0),
-            )
-        } else {
-            (
-                format!("偏向真实拍摄（全图 {:.0}% · 人脸 {:.0}%）", g * 100.0, fp * 100.0),
-                format!("Leans authentic (global {:.0}%, face {:.0}%)", g * 100.0, fp * 100.0),
-            )
-        }
-    } else if lm >= 0.75 && bg <= 0.35 && delta >= 0.35 {
+    let (verdict_zh, verdict_en) = if specialty == ModelSpecialty::FaceDeepfake && fm.is_none() {
+        (
+            "无人脸裁剪，全图分数仅供参考".to_owned(),
+            "No face crop. Whole-image score for reference only.".to_owned(),
+        )
+    } else if lm >= 0.80 && bg <= 0.35 {
         (
             format!(
-                "局部区块异常 {:.0}%（背景 {:.0}%，疑似局部重绘）",
+                "局部峰值 {:.0}% · 背景 {:.0}%，需交叉复核",
                 lm * 100.0,
                 bg * 100.0
             ),
             format!(
-                "Local tile anomaly {:.0}% vs {:.0}% background (suspected inpaint)",
+                "Local peak {:.0}% vs background {:.0}%. Cross-check this region.",
                 lm * 100.0,
                 bg * 100.0
             ),
-        )
-    } else if effective >= 0.72 {
-        (
-            format!("高置信倾向 AI 生成（综合 {:.0}%）", effective * 100.0),
-            format!("High-confidence AI signal ({:.0}% effective)", effective * 100.0),
-        )
-    } else if effective >= 0.45 {
-        (
-            format!("中度疑似合成特征（综合 {:.0}%）", effective * 100.0),
-            format!("Moderately suspicious synthetic cues ({:.0}%)", effective * 100.0),
         )
     } else {
         (
-            format!("偏向真实拍摄（综合 {:.0}%）", effective * 100.0),
-            format!("Leans authentic ({:.0}%)", effective * 100.0),
+            format!("全图分数 {:.0}% · 局部峰值 {:.0}%", g * 100.0, lm * 100.0),
+            format!(
+                "Whole-image score {:.0}% · local peak {:.0}%",
+                g * 100.0,
+                lm * 100.0
+            ),
         )
     };
 
@@ -4356,6 +4322,8 @@ pub fn build_per_model_ensemble_entry(
         specialty_en: specialty.label_en().to_string(),
         global_ai_prob: g,
         face_max_prob: fm,
+        face_scores: Vec::new(),
+        tile_scores: Vec::new(),
         local_max_prob: lm,
         background_median_prob: bg,
         local_vs_bg_delta: delta,
@@ -4371,17 +4339,17 @@ pub fn build_per_model_ensemble_entry(
 
 /// Aggregates multi-view (global, face crop, local tile, background) outputs across one or more
 /// offline neural models using specialist-weighted, disagreement-aware consensus logic.
-///
-/// Explicitly prevents outdated global detectors (such as legacy diffusion models reading 0% on
-/// FLUX.2 or localized face-swaps) from diluting specialist face-crop or frontier 2026 detections.
+/// Each model contributes at most one global vote. Local agreement is checked separately.
 pub fn summarize_neural_ensemble(
     model_entries: Vec<PerModelEnsembleEntry>,
     detected_faces: Vec<DetectedFaceRegion>,
     local_tiles: Vec<NeuralTileScore>,
     face_detector_used: bool,
 ) -> NeuralEnsembleReport {
+    let mut seen = HashSet::new();
     let entries: Vec<PerModelEnsembleEntry> = model_entries
         .into_iter()
+        .filter(|e| e.global_ai_prob.is_finite() && seen.insert(e.model_id.clone()))
         .map(|mut e| {
             e.model_name = sanitize_snippet(&e.model_name, 80);
             e.specialty_zh = sanitize_snippet(
@@ -4439,7 +4407,7 @@ pub fn summarize_neural_ensemble(
         .fold(0u64, |acc, e| acc.saturating_add(e.inference_ms));
 
     if entries.is_empty() {
-        let rec = EnsembleRecommendationKind::ConsistentAuthentic;
+        let rec = EnsembleRecommendationKind::Inconclusive;
         return NeuralEnsembleReport {
             recommendation: rec,
             recommended_confidence: 0.0,
@@ -4464,579 +4432,198 @@ pub fn summarize_neural_ensemble(
         };
     }
 
-    // 1. Specialist-weighted global, background, and effective averages
-    let mut sum_global_w = 0.0_f32;
-    let mut sum_global = 0.0_f32;
-    let mut sum_bg = 0.0_f32;
-    let mut sum_eff_w = 0.0_f32;
-    let mut sum_eff = 0.0_f32;
-
-    for e in &entries {
-        let gw = e.specialty.global_weight();
-        sum_global_w += gw;
-        sum_global += e.global_ai_prob * gw;
-        sum_bg += e.background_median_prob * gw;
-
-        let lw = e.specialty.local_weight();
-        sum_eff_w += lw;
-        sum_eff += e.effective_prob * lw;
-    }
-
-    let global_consensus_prob = if sum_global_w > 0.0 {
-        (sum_global / sum_global_w).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let background_consensus_prob = if sum_global_w > 0.0 {
-        (sum_bg / sum_global_w).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let weighted_effective_prob = if sum_eff_w > 0.0 {
-        (sum_eff / sum_eff_w).clamp(0.0, 1.0)
-    } else {
-        global_consensus_prob
-    };
-
-    // 2. Specialist-weighted face consensus (never let legacy 0% erase face specialist detections)
-    let mut face_all_w = 0.0_f32;
-    let mut face_all_sum = 0.0_f32;
-    let mut face_spec_w = 0.0_f32;
-    let mut face_spec_sum = 0.0_f32;
-    let mut face_specialist_max = 0.0_f32;
-    let mut top_face_model: Option<&PerModelEnsembleEntry> = None;
-
-    for e in &entries {
-        if let Some(fp) = e.face_max_prob {
-            let fw = e.specialty.face_weight();
-            face_all_w += fw;
-            face_all_sum += fp * fw;
-            if e.specialty.is_face_specialist() || e.specialty == ModelSpecialty::CrossGeneratorForensics
-            {
-                face_spec_w += fw;
-                face_spec_sum += fp * fw;
-            }
-            if e.specialty.is_face_specialist() && fp > face_specialist_max {
-                face_specialist_max = fp;
-                top_face_model = Some(e);
-            }
+    // Compare like with like. Local maxima are selected from many crops and
+    // must never be votes for full-image generation. A face classifier and
+    // the Deepfake class of a three-way head assess manipulation, not whole-image origin.
+    let global_score =
+        |e: &PerModelEnsembleEntry| e.three_class.map_or(e.global_ai_prob, |tc| tc.artificial);
+    let voters: Vec<_> = entries
+        .iter()
+        .filter(|e| e.specialty != ModelSpecialty::FaceDeepfake)
+        .collect();
+    let total_weight: f32 = voters.iter().map(|e| e.specialty.global_weight()).sum();
+    let weighted = |score: &dyn Fn(&PerModelEnsembleEntry) -> f32| {
+        if total_weight == 0.0 {
+            return 0.0;
         }
-    }
+        let sum: f32 = voters
+            .iter()
+            .map(|e| score(e) * e.specialty.global_weight())
+            .sum();
+        clean_prob(sum / total_weight)
+    };
+    let global_consensus_prob = weighted(&global_score);
+    let background_consensus_prob = weighted(&|e| e.background_median_prob);
+    let face_consensus_prob = faces.iter().map(|f| f.mean_fake_prob).reduce(f32::max);
 
     let has_non_legacy = entries
         .iter()
         .any(|e| e.specialty != ModelSpecialty::LegacyDiffusion);
-    let active_for_local: Vec<&PerModelEnsembleEntry> = if has_non_legacy {
-        entries
-            .iter()
-            .filter(|e| e.specialty != ModelSpecialty::LegacyDiffusion)
-            .collect()
-    } else {
-        entries.iter().collect()
-    };
-
-    let face_box_peak = faces
+    let local_entries: Vec<_> = entries
         .iter()
-        .map(|f| f.best_fake_prob)
-        .fold(0.0_f32, f32::max);
-    let entry_local_peak = active_for_local
+        .filter(|e| !has_non_legacy || e.specialty != ModelSpecialty::LegacyDiffusion)
+        .collect();
+    let local_peak_prob = local_entries
         .iter()
-        .map(|e| e.local_max_prob.max(e.face_max_prob.unwrap_or(0.0)))
-        .fold(0.0_f32, f32::max);
-
-    let face_consensus_prob = if face_all_w > 0.0 {
-        let all_avg = (face_all_sum / face_all_w).clamp(0.0, 1.0);
-        let blended = if face_spec_w > 0.0 && face_specialist_max >= 0.65 {
-            let spec_avg = (face_spec_sum / face_spec_w).clamp(0.0, 1.0);
-            all_avg.max(0.75 * spec_avg + 0.25 * all_avg)
-        } else {
-            all_avg
-        };
-        Some(blended.clamp(0.0, 1.0))
-    } else if !faces.is_empty() {
-        Some(face_box_peak)
-    } else {
-        None
-    };
-
-    let has_face_evidence = !faces.is_empty() || face_consensus_prob.is_some();
-    let local_peak_prob = entry_local_peak.clamp(0.0, 1.0);
-
-    // Compute local-vs-background contrast strictly from same-model deltas on non-legacy
-    // entries (falling back to all entries only when all entries are LegacyDiffusion), so a
-    // flat-100% LegacyDiffusion outlier (delta == 0%) can never manufacture phantom contrast.
-    let local_vs_bg_delta = active_for_local
+        .map(|e| e.local_max_prob)
+        .fold(0.0, f32::max);
+    let local_vs_bg_delta = local_entries
         .iter()
         .map(|e| e.local_vs_bg_delta)
-        .fold(0.0_f32, f32::max)
-        .clamp(0.0, 1.0);
+        .fold(0.0, f32::max);
 
-    // 3. Model spread and top/bottom entries
-    let mut hi_entry = &entries[0];
-    let mut lo_entry = &entries[0];
-    for e in &entries[1..] {
-        if e.effective_prob > hi_entry.effective_prob {
-            hi_entry = e;
+    // Require contrast against each model's own background at the SAME position.
+    // Per-model maxima alone may refer to completely different faces or tiles.
+    let region_score = |idx: usize, face: bool| {
+        let mut count = 0;
+        let mut sum = 0.0;
+        for e in &local_entries {
+            let score = if face {
+                // Older callers only supplied a maximum. It is unambiguous for one face.
+                if faces.len() == 1 && e.face_scores.is_empty() {
+                    e.face_max_prob
+                } else {
+                    e.face_scores.get(idx).copied().flatten()
+                }
+            } else if e.specialty != ModelSpecialty::FaceDeepfake {
+                e.tile_scores.get(idx).copied().flatten()
+            } else {
+                None
+            };
+            if let Some(p) = score.map(clean_prob) {
+                if p >= 0.80 && e.background_median_prob <= 0.35 {
+                    count += 1;
+                    sum += p;
+                }
+            }
         }
-        if e.effective_prob < lo_entry.effective_prob {
-            lo_entry = e;
+        if count >= 2 {
+            Some(sum / count as f32)
+        } else {
+            None
         }
-    }
-    let max_model_spread = if entries.len() >= 2 {
-        (hi_entry.effective_prob - lo_entry.effective_prob).clamp(0.0, 1.0)
+    };
+    let face_hit = (0..faces.len())
+        .filter_map(|i| region_score(i, true))
+        .reduce(f32::max);
+    let tile_hit = tiles
+        .iter()
+        .enumerate()
+        .filter(|(_, tile)| !tile.is_face_region)
+        .filter_map(|(i, _)| region_score(i, false))
+        .reduce(f32::max);
+
+    // Display the range of raw whole-image scores, even for a model whose
+    // specialty does not apply. The vote and spread never use the top crop.
+    let hi = entries
+        .iter()
+        .max_by(|a, b| a.global_ai_prob.total_cmp(&b.global_ai_prob))
+        .unwrap();
+    let lo = entries
+        .iter()
+        .min_by(|a, b| a.global_ai_prob.total_cmp(&b.global_ai_prob))
+        .unwrap();
+    let max_model_spread = hi.global_ai_prob - lo.global_ai_prob;
+    let (disagreement_note_zh, disagreement_note_en) = if max_model_spread >= 0.35 {
+        (
+            Some(format!("全图原始分数相差 {:.0} 个百分点，{} 为 {:.0}%，{} 为 {:.0}%。各模型的训练数据和适用图像不同。",
+                max_model_spread * 100.0, hi.model_name, hi.global_ai_prob * 100.0, lo.model_name, lo.global_ai_prob * 100.0)),
+            Some(format!("Raw whole-image scores differ by {:.0} points. {} scored {:.0}% and {} scored {:.0}%. Training data and intended inputs vary by model.",
+                max_model_spread * 100.0, hi.model_name, hi.global_ai_prob * 100.0, lo.model_name, lo.global_ai_prob * 100.0)),
+        )
     } else {
-        0.0
+        (None, None)
     };
 
-    // 4. Specialist signals for the 5-scenario decision matrix
-    let frontier_entry = entries
+    use EnsembleRecommendationKind as Kind;
+    let has_majority = |threshold: f32| {
+        let count = voters
+            .iter()
+            .filter(|e| global_score(e) >= threshold)
+            .count();
+        count >= 2 && count * 2 > voters.len() && global_consensus_prob >= threshold
+    };
+    // A face model or the Deepfake component of a three-class detector can
+    // disagree with otherwise unanimous image classifiers. Keep their raw
+    // spread above for inspection, but compare only votes on the same task.
+    let (low, high) = voters
         .iter()
-        .filter(|e| e.specialty == ModelSpecialty::FrontierModernAi)
-        .max_by(|a, b| a.global_ai_prob.total_cmp(&b.global_ai_prob));
-
-    let is_full_frontier_ai = frontier_entry.is_some_and(|e| {
-        e.global_ai_prob >= 0.78
-            && (background_consensus_prob >= 0.50 || e.background_median_prob >= 0.50)
+        .map(|e| global_score(e))
+        .fold((1.0f32, 0.0f32), |(lo, hi), score| {
+            (lo.min(score), hi.max(score))
+        });
+    let divided = high - low >= 0.45;
+    let insufficient_models = voters.len() < 2;
+    let isolated_peak = local_entries.iter().any(|e| {
+        let peak = if e.specialty == ModelSpecialty::FaceDeepfake {
+            e.face_max_prob.unwrap_or_default()
+        } else {
+            e.local_max_prob
+        };
+        peak >= 0.80 && e.background_median_prob <= 0.35
     });
 
-    let non_face_tile_peak = if tiles.iter().any(|t| !t.is_face_region) {
-        tiles
-            .iter()
-            .filter(|t| !t.is_face_region)
-            .map(|t| t.fake_prob)
-            .fold(0.0_f32, f32::max)
-    } else if !has_face_evidence && tiles.is_empty() {
-        entries
-            .iter()
-            .filter(|e| {
-                e.specialty != ModelSpecialty::LegacyDiffusion
-                    && (e.local_max_prob - e.background_median_prob) >= 0.35
-            })
-            .map(|e| e.local_max_prob)
-            .fold(0.0_f32, f32::max)
+    let pct = global_consensus_prob * 100.0;
+    let (recommendation, effective_ai_probability, reason_zh, reason_en) = if let Some(p) =
+        face_hit.or(tile_hit)
+    {
+        let (region_zh, region_en) = if face_hit.is_some() {
+            ("同一人脸", "the same face")
+        } else {
+            ("同一区块", "the same tile")
+            };
+        (
+                Kind::LocalFaceSwapOrInpaint,
+                p,
+                format!("至少两个模型在{region_zh}给出高分，且各自的背景分数较低。建议对照局部热图和原图，复核是否存在局部换脸或重绘。"),
+                format!("At least two models scored {region_en} highly against their own low backgrounds. Inspect the heatmap and original image. This is a local finding."),
+            )
+    } else if !divided && has_majority(0.75) {
+        (
+                Kind::FullImageAiGenerated,
+                global_consensus_prob,
+                format!("多个模型的全图分数一致偏高，加权分数为 {pct:.0}%。这属于模型推断，仍需核实来源。"),
+                format!("Multiple models have high whole-image scores ({pct:.0}% weighted). Verify the origin independently."),
+            )
+    } else if has_majority(0.65) {
+        (
+                Kind::SuspiciousSynthetic,
+                global_consensus_prob,
+                format!("多数适用模型的全图分数偏高，加权分数为 {pct:.0}%。请结合各模型差异和原图复核。"),
+                format!("A majority of applicable detectors scored the image highly ({pct:.0}% weighted). Check model differences and the original file."),
+            )
+    } else if divided || (insufficient_models && max_model_spread >= 0.45) {
+        (
+                Kind::ModelDisagreementReview,
+                global_consensus_prob,
+                "模型结果有分歧，缺少足够的全图模型支持。建议核对原图及生成或编辑记录。".into(),
+                "Model results diverge without sufficient support from whole-image classifiers. Check the original file and any generation or editing records.".into(),
+            )
+    } else if voters.is_empty()
+        || global_consensus_prob >= 0.45
+        || high >= 0.65
+        || (insufficient_models && hi.global_ai_prob >= 0.65)
+        || isolated_peak
+    {
+        (
+                Kind::Inconclusive,
+                global_consensus_prob,
+                "全图判断需要至少两个全图模型支持，局部判断需要多个模型指向同一区域。当前证据不足。".into(),
+                "Whole-image findings require two applicable image classifiers. Local findings require support for the same region. Evidence is insufficient.".into(),
+            )
     } else {
-        0.0
+        (
+                Kind::ConsistentAuthentic,
+                global_consensus_prob,
+                format!("全图加权分数为 {pct:.0}%，未见明确生成迹象。低分无法证明图像为实拍。"),
+                format!("The weighted whole-image score is {pct:.0}%. A low score cannot establish camera origin."),
+            )
     };
-
-    let three_class_face_entry = entries
-        .iter()
-        .filter_map(|e| e.three_class_face.map(|tc| (e, tc)))
-        .max_by(|a, b| a.1.deepfake.total_cmp(&b.1.deepfake));
-    let three_class_face_deepfake = three_class_face_entry
-        .map(|(_, tc)| tc.deepfake)
-        .unwrap_or(0.0);
-
-    let high_global_model_count = entries.iter().filter(|e| e.global_ai_prob >= 0.72).count();
-
-    let strong_specialist_entry = entries
-        .iter()
-        .filter(|e| e.specialty.is_high_recall_specialist())
-        .max_by(|a, b| a.effective_prob.total_cmp(&b.effective_prob));
-    let strong_specialist_max = strong_specialist_entry
-        .map(|e| e.effective_prob)
-        .unwrap_or(0.0);
-
-    // Scenario 1 triggers (Local Face-Swap / Local AI Inpainting)
-    let cond_face_contrast = has_face_evidence
-        && (face_consensus_prob.is_some_and(|fc| fc >= 0.62) || face_specialist_max >= 0.68)
-        && background_consensus_prob <= 0.45
-        && local_vs_bg_delta >= 0.25
-        && !is_full_frontier_ai;
-
-    let cond_non_face_inpaint = non_face_tile_peak >= 0.75
-        && background_consensus_prob <= 0.35
-        && local_vs_bg_delta >= 0.35
-        && !is_full_frontier_ai;
-
-    let cond_3class_deepfake_face =
-        three_class_face_deepfake >= 0.55 && background_consensus_prob <= 0.45 && !is_full_frontier_ai;
-
-    // Scenario 2 trigger (Full-Image AI Generated)
-    let cond_full_ai =
-        global_consensus_prob >= 0.70 || is_full_frontier_ai || high_global_model_count >= 2;
-
-    // Scenario 3 trigger (Model Disagreement Review)
-    let cond_disagreement =
-        entries.len() >= 2 && max_model_spread >= 0.45 && strong_specialist_max >= 0.65;
-
-    // Baseline candidate for Scenario 4 vs Scenario 5
-    let mut candidate_eff = weighted_effective_prob.max(global_consensus_prob);
-    if strong_specialist_max >= 0.65 {
-        candidate_eff = candidate_eff.max(0.65 * strong_specialist_max + 0.35 * candidate_eff);
-    }
-
-    let (
-        recommendation,
-        effective_ai_probability,
-        recommended_confidence,
-        reason_zh,
-        reason_en,
-    ) = if cond_face_contrast || cond_non_face_inpaint || cond_3class_deepfake_face {
-        let rec = EnsembleRecommendationKind::LocalFaceSwapOrInpaint;
-        let eff = if cond_face_contrast || cond_3class_deepfake_face {
-            let fc = face_consensus_prob.unwrap_or(face_specialist_max);
-            let tc_syn = three_class_face_entry
-                .map(|(_, tc)| tc.synthetic_prob().max(tc.deepfake))
-                .unwrap_or(0.0);
-            let spec_peak = face_specialist_max.max(tc_syn).max(fc);
-            let blended = (0.60 * spec_peak + 0.40 * fc).max(fc);
-            blended.clamp(0.62, 0.995)
-        } else {
-            non_face_tile_peak.clamp(0.68, 0.995)
-        };
-        let conf = (eff * 100.0).clamp(62.0, 99.0);
-
-        let lead_name = top_face_model
-            .map(|e| e.model_name.as_str())
-            .or_else(|| three_class_face_entry.map(|(e, _)| e.model_name.as_str()))
-            .unwrap_or(&hi_entry.model_name);
-
-        let bg_pct = background_consensus_prob * 100.0;
-        let delta_pct = local_vs_bg_delta * 100.0;
-
-        let legacy_note_zh = if lo_entry.specialty == ModelSpecialty::LegacyDiffusion
-            && lo_entry.effective_prob <= 0.20
-            && entries.len() >= 2
-        {
-            format!(
-                "经典全图模型 {} 仅给出 {:.0}%，原因是传统全图视角容易被大片真实背景稀释或存在 FLUX.2 等新一代换脸盲区，联合引擎已优先采纳人脸/局部专精对比信号。",
-                lo_entry.model_name,
-                lo_entry.global_ai_prob * 100.0
-            )
-        } else {
-            "全图平均分容易被周围真实背景拉低，联合引擎以局部与背景的显著反差作为核心判据。".to_string()
-        };
-        let legacy_note_en = if lo_entry.specialty == ModelSpecialty::LegacyDiffusion
-            && lo_entry.effective_prob <= 0.20
-            && entries.len() >= 2
-        {
-            format!(
-                "Legacy whole-image detector {} read only {:.0}% because global pooling dilutes small edits against authentic backgrounds or misses modern FLUX.2 swaps; specialist local/face contrast is prioritized.",
-                lo_entry.model_name,
-                lo_entry.global_ai_prob * 100.0
-            )
-        } else {
-            "Whole-image pooling often dilutes localized edits against a real background, so the ensemble prioritizes this sharp local-vs-background contrast.".to_string()
-        };
-
-        let (r_zh, r_en) = if cond_face_contrast || cond_3class_deepfake_face {
-            let face_peak_pct = face_specialist_max
-                .max(face_consensus_prob.unwrap_or(0.0))
-                .max(three_class_face_deepfake)
-                * 100.0;
-            let tc_clause_zh = if let Some((e, tc)) = three_class_face_entry {
-                if tc.deepfake >= 0.55 {
-                    format!(
-                        "三分类模型 {} 在人脸裁剪上判定 Deepfake 占比 {:.0}%（AI {:.0}% · 实拍 {:.0}%）。",
-                        e.model_name,
-                        tc.deepfake * 100.0,
-                        tc.artificial * 100.0,
-                        tc.real * 100.0
-                    )
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            };
-            let tc_clause_en = if let Some((e, tc)) = three_class_face_entry {
-                if tc.deepfake >= 0.55 {
-                    format!(
-                        " Three-class model {} scored {:.0}% Deepfake on the face crop ({:.0}% Artificial, {:.0}% Real).",
-                        e.model_name,
-                        tc.deepfake * 100.0,
-                        tc.artificial * 100.0,
-                        tc.real * 100.0
-                    )
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            };
-            (
-                format!(
-                    "在检测到的人脸区域中，专精模型 {} 给出高达 {:.0}% 的伪造倾向，而周围非人脸背景中位值仅 {:.0}%（局部与背景反差达 {:.0}%），呈典型局部换脸或人脸 AI 重绘特征。{}{}",
-                    lead_name, face_peak_pct, bg_pct, delta_pct, tc_clause_zh, legacy_note_zh
-                ),
-                format!(
-                    "On the detected face region, specialist {} flagged {:.0}% synthetic/fake probability while surrounding background tiles averaged only {:.0}% (contrast delta {:.0}%), matching a local face-swap or facial AI inpaint.{tc_clause_en} {legacy_note_en}",
-                    lead_name, face_peak_pct, bg_pct, delta_pct
-                ),
-            )
-        } else {
-            let tile_pct = non_face_tile_peak * 100.0;
-            (
-                format!(
-                    "非人脸局部扫描区块检出高达 {:.0}% 的 AI 生成峰值，而周围背景中位值仅 {:.0}%（局部与背景反差达 {:.0}%），高度疑似局部 AI 重绘或涂抹替换。{}",
-                    tile_pct, bg_pct, delta_pct, legacy_note_zh
-                ),
-                format!(
-                    "A non-face local scan tile peaked at {:.0}% AI probability while surrounding background tiles remained at {:.0}% (delta {:.0}%), strongly indicating local AI inpainting or regional synthesis. {legacy_note_en}",
-                    tile_pct, bg_pct, delta_pct
-                ),
-            )
-        };
-        (rec, eff, conf, r_zh, r_en)
-    } else if cond_full_ai {
-        let rec = EnsembleRecommendationKind::FullImageAiGenerated;
-        let eff = if is_full_frontier_ai {
-            let f_prob = frontier_entry
-                .map(|e| e.global_ai_prob)
-                .unwrap_or(global_consensus_prob);
-            (0.80 * f_prob + 0.20 * global_consensus_prob)
-                .max(global_consensus_prob)
-                .clamp(0.75, 0.995)
-        } else if high_global_model_count >= 2 {
-            let mut hi_w = 0.0_f32;
-            let mut hi_sum = 0.0_f32;
-            for e in &entries {
-                if e.global_ai_prob >= 0.72 {
-                    let w = e.specialty.global_weight();
-                    hi_w += w;
-                    hi_sum += e.global_ai_prob * w;
-                }
-            }
-            let hi_avg = if hi_w > 0.0 {
-                hi_sum / hi_w
-            } else {
-                global_consensus_prob
-            };
-            global_consensus_prob
-                .max(0.90 * hi_avg + 0.10 * global_consensus_prob)
-                .clamp(0.72, 0.995)
-        } else {
-            global_consensus_prob.clamp(0.70, 0.995)
-        };
-        let conf = (eff * 100.0).clamp(70.0, 99.0);
-
-        let (r_zh, r_en) = if is_full_frontier_ai {
-            let fe = frontier_entry.unwrap();
-            if lo_entry.specialty == ModelSpecialty::LegacyDiffusion
-                && lo_entry.global_ai_prob <= 0.25
-                && entries.len() >= 2
-            {
-                (
-                    format!(
-                        "2026 前沿取证模型 {} 在全图（{:.0}%）与背景区域（{:.0}%）均检出强生成特征，符合新一代 FLUX.2 / 前沿扩散模型全图生成表现；旧代模型 {} 仅给出 {:.0}% 属跨代架构盲区，已按专精权重消除稀释。",
-                        fe.model_name,
-                        fe.global_ai_prob * 100.0,
-                        fe.background_median_prob * 100.0,
-                        lo_entry.model_name,
-                        lo_entry.global_ai_prob * 100.0
-                    ),
-                    format!(
-                        "Frontier 2026 detector {} strongly flagged both the full image ({:.0}%) and background ({:.0}%), consistent with full-image FLUX.2 or frontier-model generation; legacy model {} reading {:.0}% reflects a known generational blind spot.",
-                        fe.model_name,
-                        fe.global_ai_prob * 100.0,
-                        fe.background_median_prob * 100.0,
-                        lo_entry.model_name,
-                        lo_entry.global_ai_prob * 100.0
-                    ),
-                )
-            } else {
-                (
-                    format!(
-                        "全图加权共识达 {:.0}%，前沿模型 {} 全图判定 {:.0}% 且背景区域同步呈现 {:.0}% 生成特征，指向整图 AI 生成。",
-                        global_consensus_prob * 100.0,
-                        fe.model_name,
-                        fe.global_ai_prob * 100.0,
-                        fe.background_median_prob * 100.0
-                    ),
-                    format!(
-                        "Weighted global consensus reached {:.0}%, led by frontier detector {} at {:.0}% global and {:.0}% background, pointing to full-image AI generation.",
-                        global_consensus_prob * 100.0,
-                        fe.model_name,
-                        fe.global_ai_prob * 100.0,
-                        fe.background_median_prob * 100.0
-                    ),
-                )
-            }
-        } else {
-            (
-                format!(
-                    "共 {} 个模型参与联合评估，全图加权共识 {:.0}%（其中 {} 个模型全图概率超过 72%，背景共识 {:.0}%），整体一致指向全图 AI 生成。",
-                    entries.len(),
-                    global_consensus_prob * 100.0,
-                    high_global_model_count,
-                    background_consensus_prob * 100.0
-                ),
-                format!(
-                    "Across {} ensemble model(s), weighted global consensus reached {:.0}% ({} model(s) >= 72% global, background consensus {:.0}%), consistently indicating full-image AI generation.",
-                    entries.len(),
-                    global_consensus_prob * 100.0,
-                    high_global_model_count,
-                    background_consensus_prob * 100.0
-                ),
-            )
-        };
-        (rec, eff, conf, r_zh, r_en)
-    } else if cond_disagreement {
-        let rec = EnsembleRecommendationKind::ModelDisagreementReview;
-        let spec_e = strong_specialist_entry.unwrap_or(hi_entry);
-        let eff = (0.72 * spec_e.effective_prob
-            + 0.28 * global_consensus_prob.max(weighted_effective_prob))
-            .clamp(0.55, spec_e.effective_prob.max(0.55));
-        let conf = (eff * 100.0).clamp(55.0, 85.0);
-
-        let r_zh = format!(
-            "各模型结论跨度达 {:.0}%：专精模型 {} 给出 {:.0}% 高风险预警，而 {} 仅给出 {:.0}%。为避免简单算术平均将新一代生成或未检出人脸的局部合成误判为真实照片，已保留高召回专精风险（{:.0}%），建议切换画布热力图并结合 8 维元数据证据复核。",
-            max_model_spread * 100.0,
-            spec_e.model_name,
-            spec_e.effective_prob * 100.0,
-            lo_entry.model_name,
-            lo_entry.effective_prob * 100.0,
-            eff * 100.0
-        );
-        let r_en = format!(
-            "Ensemble models diverge by {:.0}%: specialist {} flagged {:.0}% risk while {} read only {:.0}%. Rather than naively averaging into a false 'real' verdict, the consensus retains an elevated {:.0}% suspicious risk; inspect canvas overlays and 8-pillar provenance evidence.",
-            max_model_spread * 100.0,
-            spec_e.model_name,
-            spec_e.effective_prob * 100.0,
-            lo_entry.model_name,
-            lo_entry.effective_prob * 100.0,
-            eff * 100.0
-        );
-        (rec, eff, conf, r_zh, r_en)
-    } else if candidate_eff >= 0.45 || strong_specialist_max >= 0.65 {
-        let rec = EnsembleRecommendationKind::SuspiciousSynthetic;
-        let eff = candidate_eff.clamp(0.45, 0.695);
-        let conf = (eff * 100.0).clamp(45.0, 74.0);
-        let r_zh = format!(
-            "多模型联合综合合成倾向为 {:.0}%（全图共识 {:.0}% · 局部峰值 {:.0}% · 背景共识 {:.0}%），处于中度疑似区间，建议结合神经局部热力图、ELA 与元数据交叉核验。",
-            eff * 100.0,
-            global_consensus_prob * 100.0,
-            local_peak_prob * 100.0,
-            background_consensus_prob * 100.0
-        );
-        let r_en = format!(
-            "Combined synthetic likelihood is {:.0}% (global consensus {:.0}%, local peak {:.0}%, background {:.0}%), falling in a moderately suspicious band; verify with neural local heatmaps, ELA, and metadata.",
-            eff * 100.0,
-            global_consensus_prob * 100.0,
-            local_peak_prob * 100.0,
-            background_consensus_prob * 100.0
-        );
-        (rec, eff, conf, r_zh, r_en)
-    } else {
-        let rec = EnsembleRecommendationKind::ConsistentAuthentic;
-        let eff = candidate_eff.clamp(0.0, 0.449);
-        let base_auth = (1.0 - eff) * 100.0;
-        let conf = if entries.len() >= 2 {
-            (base_auth - max_model_spread * 20.0).clamp(55.0, 98.0)
-        } else {
-            base_auth.clamp(55.0, 92.0)
-        };
-        let face_clause_zh = match face_consensus_prob {
-            Some(fc) => format!("、人脸区域共识 {:.0}%", fc * 100.0),
-            None => String::new(),
-        };
-        let face_clause_en = match face_consensus_prob {
-            Some(fc) => format!(", face consensus {:.0}%", fc * 100.0),
-            None => String::new(),
-        };
-        let r_zh = format!(
-            "共 {} 个离线模型在全图（共识 {:.0}%）{}与局部区块（峰值 {:.0}%）上均保持低伪造风险，各模型间最大分歧仅 {:.0}%，整体一致偏向真实拍摄或常规图像。",
-            entries.len(),
-            global_consensus_prob * 100.0,
-            face_clause_zh,
-            local_peak_prob * 100.0,
-            max_model_spread * 100.0
-        );
-        let r_en = format!(
-            "All {} offline model(s) agree on low synthetic probability across global ({:.0}%){face_clause_en} and local tiles (peak {:.0}%), with max spread {:.0}%, consistently leaning authentic.",
-            entries.len(),
-            global_consensus_prob * 100.0,
-            local_peak_prob * 100.0,
-            max_model_spread * 100.0
-        );
-        (rec, eff, conf, r_zh, r_en)
+    let recommended_confidence = match recommendation {
+        Kind::ModelDisagreementReview | Kind::Inconclusive => 0.0,
+        Kind::ConsistentAuthentic => 100.0 * (1.0 - effective_ai_probability),
+        _ => 100.0 * effective_ai_probability,
     };
-
-    // 5. Disagreement explanation note whenever spread >= 0.35 across >= 2 models
-    let (disagreement_note_zh, disagreement_note_en) =
-        if entries.len() >= 2 && max_model_spread >= 0.35 {
-            if lo_entry.specialty == ModelSpecialty::LegacyDiffusion
-                && hi_entry.specialty == ModelSpecialty::FrontierModernAi
-            {
-                (
-                    Some(format!(
-                        "分歧溯源：{}（{}，{:.0}%）针对 2026 前沿模型（FLUX.2 / Seedream / MJ7）训练，而 {}（{}，{:.0}%）主要覆盖早期扩散模型，对新一代生成器常出现接近 0% 的漏检。",
-                        hi_entry.model_name,
-                        hi_entry.specialty_zh,
-                        hi_entry.effective_prob * 100.0,
-                        lo_entry.model_name,
-                        lo_entry.specialty_zh,
-                        lo_entry.effective_prob * 100.0
-                    )),
-                    Some(format!(
-                        "Disagreement cause: {} ({}, {:.0}%) covers 2026 frontier generators (FLUX.2 / Seedream / MJ7), whereas {} ({}, {:.0}%) targets earlier diffusion models and frequently misses modern generators near 0%.",
-                        hi_entry.model_name,
-                        hi_entry.specialty_en,
-                        hi_entry.effective_prob * 100.0,
-                        lo_entry.model_name,
-                        lo_entry.specialty_en,
-                        lo_entry.effective_prob * 100.0
-                    )),
-                )
-            } else if recommendation == EnsembleRecommendationKind::LocalFaceSwapOrInpaint {
-                (
-                    Some(format!(
-                        "分歧溯源：{} 在局部/人脸视角检出 {:.0}% 高风险，而 {} 综合仅 {:.0}%。局部换脸或重绘仅占画面较小面积，非人脸专精或传统全图模型极易被真实背景稀释。",
-                        hi_entry.model_name,
-                        hi_entry.effective_prob * 100.0,
-                        lo_entry.model_name,
-                        lo_entry.effective_prob * 100.0
-                    )),
-                    Some(format!(
-                        "Disagreement cause: {} flagged {:.0}% on local/face views while {} read {:.0}%. Localized face-swaps occupy a small area, causing legacy whole-image models to be diluted by authentic background pixels.",
-                        hi_entry.model_name,
-                        hi_entry.effective_prob * 100.0,
-                        lo_entry.model_name,
-                        lo_entry.effective_prob * 100.0
-                    )),
-                )
-            } else if lo_entry.specialty == ModelSpecialty::LegacyDiffusion {
-                (
-                    Some(format!(
-                        "分歧溯源：专精模型 {} 给出 {:.0}%，经典扩散模型 {} 给出 {:.0}%（跨度 {:.0}%）。不同训练年代与架构的检测盲区差异显著，建议优先参考高召回专精模型及画布热力图。",
-                        hi_entry.model_name,
-                        hi_entry.effective_prob * 100.0,
-                        lo_entry.model_name,
-                        lo_entry.effective_prob * 100.0,
-                        max_model_spread * 100.0
-                    )),
-                    Some(format!(
-                        "Disagreement cause: specialist {} read {:.0}% vs legacy diffusion detector {} at {:.0}% (spread {:.0}%). Prefer high-recall specialist models and visual heatmaps over legacy blind spots.",
-                        hi_entry.model_name,
-                        hi_entry.effective_prob * 100.0,
-                        lo_entry.model_name,
-                        lo_entry.effective_prob * 100.0,
-                        max_model_spread * 100.0
-                    )),
-                )
-            } else {
-                (
-                    Some(format!(
-                        "模型分歧提示：{}（{:.0}%）与 {}（{:.0}%）相差 {:.0}%，不同骨干网络对压缩、磨皮与局部合成的敏感度存在差异，建议结合画布热力图人工复核。",
-                        hi_entry.model_name,
-                        hi_entry.effective_prob * 100.0,
-                        lo_entry.model_name,
-                        lo_entry.effective_prob * 100.0,
-                        max_model_spread * 100.0
-                    )),
-                    Some(format!(
-                        "Model spread notice: {} ({:.0}%) and {} ({:.0}%) differ by {:.0}% due to distinct backbones and training distributions; review visual overlays alongside this result.",
-                        hi_entry.model_name,
-                        hi_entry.effective_prob * 100.0,
-                        lo_entry.model_name,
-                        lo_entry.effective_prob * 100.0,
-                        max_model_spread * 100.0
-                    )),
-                )
-            }
-        } else {
-            (None, None)
-        };
 
     NeuralEnsembleReport {
         recommendation,
@@ -5062,86 +4649,37 @@ pub fn summarize_neural_ensemble(
     }
 }
 
-fn build_summary_strings(
+/// Only embedded generation markers can establish origin before inference.
+fn build_initial_summary(
     verdict: AiVerdict,
-    confidence: f32,
     detected_tools: &[String],
-    has_hard_evidence: bool,
-    scores: &AiSignalScores,
-    fft_peaks: usize,
+    is_graphic: bool,
 ) -> (String, String) {
-    if has_hard_evidence {
-        let tools_str = if detected_tools.is_empty() {
-            "AI 生成工具".to_string()
-        } else {
-            detected_tools.join(" / ")
-        };
-        let tools_str_en = if detected_tools.is_empty() {
-            "an AI generator".to_string()
-        } else {
-            detected_tools.join(" / ")
-        };
-        return (
-            format!(
-                "命中直接溯源硬证据（{}），综合置信度 {:.0}%，可确认为 AI 生成图像。",
-                tools_str, confidence
-            ),
-            format!(
-                "Verified hard provenance matched ({}) with {:.0}% confidence, confirming AI generation.",
-                tools_str_en, confidence
-            ),
-        );
-    }
-
     match verdict {
-        AiVerdict::LikelyAi => (
-            format!(
-                "未发现明文 AI 元数据，但频谱（{} 处周期尖峰）与噪声统计显著偏离常规实拍，综合风险 {:.0}%。",
-                fft_peaks, confidence
-            ),
-            format!(
-                "No explicit AI metadata found, but spectral ({} periodic peaks) and noise statistics strongly deviate from organic images ({:.0}% score).",
-                fft_peaks, confidence
-            ),
-        ),
-        AiVerdict::Suspicious => (
-            format!(
-                "未检出直接 AI 溯源证据，但部分频域或局部噪声特征存在异常（综合评分 {:.0}%），建议结合频谱图与热力图人工复核。",
-                confidence
-            ),
-            format!(
-                "No direct provenance found, though moderate spectral or patch anomalies appeared ({:.0}% score); review the FFT and heatmap overlays.",
-                confidence
-            ),
-        ),
-        AiVerdict::LikelyOrganic => {
-            if scores.is_graphic_or_low_color {
-                (
-                    format!(
-                        "未检出 AI 溯源标记或隐形水印；图像属于平面图形、索引调色板或透明图标类型，已自动抑制统计误报（评分 {:.0}%）。",
-                        confidence
-                    ),
-                    format!(
-                        "No AI provenance or stealth watermark detected; flat graphic, indexed palette, or icon/alpha image safely dampened against statistical false positives ({:.0}% score).",
-                        confidence
-                    ),
-                )
-            } else {
-                (
-                    format!(
-                        "未检出 AI 生成元数据、C2PA/国标标识或隐形水印，频谱与噪声分布处于常规图像区间（评分 {:.0}%）。",
-                        confidence
-                    ),
-                    format!(
-                        "No AI metadata, C2PA/AIGC credential, or stealth watermark found; spectral and noise metrics lie within normal organic ranges ({:.0}% score).",
-                        confidence
-                    ),
-                )
+        AiVerdict::ConfirmedAi => {
+            let tools = detected_tools.join(" / ");
+            if tools.is_empty() {
+                return (
+                    "检出直接的 AI 生成标记，请查看来源记录。".into(),
+                    "Direct AI generation markers found. Check the provenance records.".into(),
+                );
             }
+            (
+                format!("检出 AI 生成标记，记录的来源为 {tools}。"),
+                format!("AI generation markers identify {tools} as the source."),
+            )
         }
-        AiVerdict::ConfirmedAi => (
-            format!("命中直接溯源硬证据，置信度 {:.0}%。", confidence),
-            format!("Hard provenance evidence verified ({:.0}% confidence).", confidence),
+        AiVerdict::Inconclusive => (
+            "频谱或噪声存在异常，也可能来自截图、压缩或后期处理。缺少直接生成标记，无法判断来源。".into(),
+            "Spectral or noise anomalies can also arise from screenshots, compression or processing. The origin is uncertain.".into(),
+        ),
+        _ if is_graphic => (
+            "未检出 AI 生成标记。图像具有平面图形、低色数、透明或小尺寸特征，统计分析的参考价值有限。".into(),
+            "No AI generation marker found. Flat graphics, limited colors, transparency or small dimensions make statistical analysis less reliable.".into(),
+        ),
+        _ => (
+            "未检出 AI 生成标记，频谱和噪声也未见明显异常。仅凭这些线索无法确认图像来源。".into(),
+            "No AI generation markers or clear spectral or noise anomalies found. This cannot establish the image’s origin.".into(),
         ),
     }
 }
@@ -5626,20 +5164,15 @@ pub fn format_ai_report_summary(report: &AiDetectionReport, is_zh: bool) -> Stri
     if is_zh {
         lines.push("LovelyPNG · AI 生成图像检测报告".to_string());
         lines.push(format!("图像格式：{fmt_label}"));
-        lines.push(format!(
-            "判定结论：{}（综合置信度 {:.0}%）",
-            report.verdict.label_zh(),
-            report.confidence
-        ));
+        lines.push(format!("判定结论：{}", report.verdict.label_zh()));
         if !report.detected_tools.is_empty() {
             lines.push(format!("识别来源：{}", report.detected_tools.join(" / ")));
         }
         if let Some(ref nr) = report.neural_result {
             let safe_name = sanitize_snippet(&nr.model_name, 80);
             lines.push(format!(
-                "神经模型：{safe_name}（AI {:.1}% · 实拍 {:.1}% · {}x TTA · {}ms）",
+                "神经模型：{safe_name}（合成分数 {:.1}% · {} 个视图 · {}ms）",
                 nr.ai_probability.clamp(0.0, 1.0) * 100.0,
-                nr.real_probability.clamp(0.0, 1.0) * 100.0,
                 nr.tta_crops,
                 nr.inference_ms
             ));
@@ -5663,20 +5196,15 @@ pub fn format_ai_report_summary(report: &AiDetectionReport, is_zh: bool) -> Stri
     } else {
         lines.push("LovelyPNG · AI Generated Image Detection Report".to_string());
         lines.push(format!("Source Format: {fmt_label}"));
-        lines.push(format!(
-            "Verdict: {} (Confidence {:.0}%)",
-            report.verdict.label_en(),
-            report.confidence
-        ));
+        lines.push(format!("Verdict: {}", report.verdict.label_en()));
         if !report.detected_tools.is_empty() {
             lines.push(format!("Detected Tools: {}", report.detected_tools.join(" / ")));
         }
         if let Some(ref nr) = report.neural_result {
             let safe_name = sanitize_snippet(&nr.model_name, 80);
             lines.push(format!(
-                "Neural Model: {safe_name} (AI {:.1}% · Real {:.1}% · {}x TTA · {}ms)",
+                "Neural Model: {safe_name} (synthetic score {:.1}% · {} view(s) · {}ms)",
                 nr.ai_probability.clamp(0.0, 1.0) * 100.0,
-                nr.real_probability.clamp(0.0, 1.0) * 100.0,
                 nr.tta_crops,
                 nr.inference_ms
             ));
@@ -6361,7 +5889,7 @@ mod tests {
         assert!(!report.has_hard_evidence);
         assert!(report.neural_result.is_none());
 
-        // 1. High AI probability -> LikelyAi (85% neural weight + ±15% gentle calibration)
+        // 1. A single high score remains visible without establishing AI origin.
         let model_a_ai = NeuralModelResult {
             model_id: "distilled_int8".to_string(),
             model_name: "ai-image-detect-distilled (INT8)".to_string(),
@@ -6371,11 +5899,11 @@ mod tests {
             inference_ms: 42,
         };
         fuse_neural_result(&mut report, model_a_ai.clone());
-        assert_eq!(report.verdict, AiVerdict::LikelyAi);
-        assert!(report.confidence >= 75.0 && report.confidence <= 100.0);
+        assert_eq!(report.verdict, AiVerdict::Inconclusive);
+        assert_eq!(report.confidence, 0.0);
         assert_eq!(report.neural_result, Some(model_a_ai.clone()));
         assert_eq!(report.evidence[0].kind, AiEvidenceKind::NeuralModel);
-        assert_eq!(report.evidence[0].strength, AiEvidenceStrength::Strong);
+        assert_eq!(report.evidence[0].strength, AiEvidenceStrength::Weak);
         assert!(report.evidence[0].detail_en.contains("92.0%"));
         assert!(report.evidence[0].detail_en.contains("42ms"));
         let summary_en = format_ai_report_summary(&report, false);
@@ -6412,7 +5940,7 @@ mod tests {
         // 3. Switch back to model_a_ai -> exact same fused confidence as first run (full idempotency)
         fuse_neural_result(&mut report, model_a_ai);
         assert!((report.confidence - first_conf).abs() < 1e-4);
-        assert_eq!(report.verdict, AiVerdict::LikelyAi);
+        assert_eq!(report.verdict, AiVerdict::Inconclusive);
 
         // 4. Hard-evidence report stays ConfirmedAi (96..=100) even if neural model says Real
         let doc = generate_sample_png("ai_artwork").unwrap();
@@ -6477,8 +6005,112 @@ mod tests {
         }
     }
 
+    fn model_score(id: &str, score: f32) -> PerModelEnsembleEntry {
+        build_per_model_ensemble_entry(
+            id,
+            id,
+            ModelSpecialty::Custom,
+            score,
+            None,
+            score,
+            score,
+            None,
+            None,
+            1,
+            1,
+        )
+    }
+
     #[test]
-    fn neural_ensemble_covers_all_five_recommendation_scenarios() {
+    fn global_votes_require_distinct_applicable_models_and_a_majority() {
+        use EnsembleRecommendationKind as Kind;
+        let summarize = |models| summarize_neural_ensemble(models, vec![], vec![], false);
+        let high = model_score("a", 0.99);
+        let repeated = summarize(vec![high.clone(), high.clone()]);
+        assert_eq!(repeated.model_entries.len(), 1);
+        assert_eq!(repeated.recommendation, Kind::Inconclusive);
+
+        let mut face_only = model_score("face", 0.99);
+        face_only.specialty = ModelSpecialty::FaceDeepfake;
+        let low = summarize(vec![
+            model_score("a", 0.02),
+            model_score("b", 0.03),
+            face_only.clone(),
+        ]);
+        assert_eq!(low.recommendation, Kind::ConsistentAuthentic);
+        assert!(
+            low.disagreement_note_zh.is_some(),
+            "the raw difference remains visible"
+        );
+        face_only.face_max_prob = Some(0.99);
+        let mut three_class = model_score("three", 0.99);
+        three_class.specialty = ModelSpecialty::ThreeClassSynthetic;
+        three_class.three_class = Some(ThreeClassProbs {
+            artificial: 0.04,
+            deepfake: 0.95,
+            real: 0.01,
+        });
+        let unrelated = summarize(vec![high.clone(), face_only, three_class]);
+        assert!(unrelated.global_consensus_prob < 0.55);
+        assert_eq!(unrelated.recommendation, Kind::ModelDisagreementReview);
+
+        let split = summarize(vec![
+            high.clone(),
+            model_score("b", 0.99),
+            model_score("c", 0.01),
+            model_score("d", 0.01),
+        ]);
+        assert_eq!(split.recommendation, Kind::ModelDisagreementReview);
+        let majority = summarize(vec![high, model_score("b", 0.99), model_score("c", 0.12)]);
+        assert_eq!(majority.recommendation, Kind::SuspiciousSynthetic);
+        assert!(majority.disagreement_note_zh.is_some());
+        assert_eq!(
+            summarize(vec![model_score("a", 0.68), model_score("b", 0.70)]).recommendation,
+            Kind::SuspiciousSynthetic
+        );
+    }
+
+    #[test]
+    fn local_votes_must_match_the_same_tile_with_low_background() {
+        use EnsembleRecommendationKind as Kind;
+        let tile = |x| NeuralTileScore {
+            x,
+            y: 0,
+            width: 32,
+            height: 32,
+            is_face_region: false,
+            fake_prob: 0.90,
+            top_model_name: String::new(),
+        };
+        let mut a = model_score("a", 0.08);
+        a.tile_scores = vec![Some(0.95), Some(0.08)];
+        a.local_max_prob = 0.95;
+        a.local_vs_bg_delta = 0.87;
+        let mut b = a.clone();
+        b.model_id = "b".into();
+        let summarize = |other| {
+            summarize_neural_ensemble(
+                vec![a.clone(), other],
+                vec![],
+                vec![tile(0), tile(32)],
+                false,
+            )
+        };
+        assert_eq!(
+            summarize(b.clone()).recommendation,
+            Kind::LocalFaceSwapOrInpaint
+        );
+        b.tile_scores.swap(0, 1);
+        assert_eq!(summarize(b.clone()).recommendation, Kind::Inconclusive);
+        b.tile_scores[0] = None;
+        assert_eq!(summarize(b.clone()).recommendation, Kind::Inconclusive);
+        b.tile_scores[0] = Some(0.98);
+        b.background_median_prob = 0.88;
+        assert_eq!(summarize(b).recommendation, Kind::Inconclusive);
+    }
+
+    #[test]
+    fn neural_ensemble_requires_corroboration_for_global_and_local_predictions() {
         // Scenario 1A (Exact user FLUX.2 face-swap case):
         // SMOGY = 0% + Deepfake v2 = 73% global / 91% face crop / 4% background
         let smogy_fs = build_per_model_ensemble_entry(
@@ -6542,17 +6174,18 @@ mod tests {
             ],
             true,
         );
+        // A lone specialist's peak is still available in the overlay.
         assert_eq!(
             rep_fs.recommendation,
-            EnsembleRecommendationKind::LocalFaceSwapOrInpaint
+            EnsembleRecommendationKind::ModelDisagreementReview
         );
-        assert!(
-            rep_fs.effective_ai_probability >= 0.80,
-            "local face-swap must not be diluted to ~36%: {}",
-            rep_fs.effective_ai_probability
-        );
+        assert!(rep_fs.local_peak_prob >= 0.90);
         assert!(rep_fs.local_vs_bg_delta >= 0.70);
-        assert!(rep_fs.reason_zh.contains("SMOGY"));
+        assert!(rep_fs
+            .disagreement_note_zh
+            .as_deref()
+            .unwrap()
+            .contains("SMOGY"));
         assert!(rep_fs.disagreement_note_zh.is_some());
         assert_no_exclamation_in_ensemble(&rep_fs);
 
@@ -6595,9 +6228,9 @@ mod tests {
         );
         assert_eq!(
             rep_3c.recommendation,
-            EnsembleRecommendationKind::LocalFaceSwapOrInpaint
+            EnsembleRecommendationKind::Inconclusive
         );
-        assert!(rep_3c.reason_zh.contains("Deepfake"));
+        assert!(rep_3c.model_entries[0].three_class_face.unwrap().deepfake > 0.75);
         assert_no_exclamation_in_ensemble(&rep_3c);
 
         // Scenario 1C: Non-face local AI inpainting hotspot (>= 0.75 vs <= 0.35 bg)
@@ -6641,9 +6274,9 @@ mod tests {
         );
         assert_eq!(
             rep_inpaint.recommendation,
-            EnsembleRecommendationKind::LocalFaceSwapOrInpaint
+            EnsembleRecommendationKind::Inconclusive
         );
-        assert!(rep_inpaint.effective_ai_probability >= 0.80);
+        assert!(rep_inpaint.local_peak_prob >= 0.80);
         assert_no_exclamation_in_ensemble(&rep_inpaint);
 
         // Scenario 2: Full-image FLUX.2 where Frontier2026 = 99% and SMOGY = 1%
@@ -6676,9 +6309,13 @@ mod tests {
         let rep_full = summarize_neural_ensemble(vec![frontier_full, smogy_full], vec![], vec![], true);
         assert_eq!(
             rep_full.recommendation,
-            EnsembleRecommendationKind::FullImageAiGenerated
+            EnsembleRecommendationKind::ModelDisagreementReview
         );
-        assert!(rep_full.effective_ai_probability >= 0.85);
+        assert_eq!(rep_full.recommended_confidence, 0.0);
+        assert_eq!(
+            rep_full.effective_ai_probability,
+            rep_full.global_consensus_prob
+        );
         assert!(rep_full.disagreement_note_zh.is_some());
         assert_no_exclamation_in_ensemble(&rep_full);
 
@@ -6714,16 +6351,16 @@ mod tests {
             rep_dis.recommendation,
             EnsembleRecommendationKind::ModelDisagreementReview
         );
-        assert!(
-            rep_dis.effective_ai_probability >= 0.55,
-            "must NOT average 0% and 73% down to 36% real: {}",
-            rep_dis.effective_ai_probability
+        assert_eq!(rep_dis.recommended_confidence, 0.0);
+        assert_eq!(
+            rep_dis.global_consensus_prob, 0.0,
+            "no face for the face model to evaluate"
         );
         assert!(rep_dis.max_model_spread >= 0.70);
         assert!(rep_dis.disagreement_note_zh.is_some());
         assert_no_exclamation_in_ensemble(&rep_dis);
 
-        // Scenario 4: SuspiciousSynthetic (borderline moderate consensus ~56%)
+        // Scenario 4: two models near chance do not establish a positive signal.
         let mod_a = build_per_model_ensemble_entry(
             "commfor",
             "Community Forensics ViT",
@@ -6753,7 +6390,7 @@ mod tests {
         let rep_sus = summarize_neural_ensemble(vec![mod_a, mod_b], vec![], vec![], true);
         assert_eq!(
             rep_sus.recommendation,
-            EnsembleRecommendationKind::SuspiciousSynthetic
+            EnsembleRecommendationKind::Inconclusive
         );
         assert!((0.45..0.70).contains(&rep_sus.effective_ai_probability));
         assert_no_exclamation_in_ensemble(&rep_sus);

@@ -31,11 +31,11 @@ pub use ai_detect::{
 pub use authenticity::{
     analyze_authenticity_generic, analyze_authenticity_png, export_authenticity_report_html,
     export_authenticity_report_json, fuse_authenticity_ensemble, fuse_authenticity_neural,
-    parse_timestamp_to_epoch_secs, refresh_authenticity_ela, AuthenticityReport,
-    AuthenticityVerdict, ContradictionFinding, ContradictionSeverity, EvidenceTier,
-    FileContextHint, PillarStatus, PillarSummary, ProvenanceNode, ProvenanceStageKind,
-    TimelineAnomaly, TimelineEvent, ToolCategory, ToolFingerprint, TransmissionPathReport,
-    TransmissionPlatformHint,
+    has_screenshot_metadata, is_screenshot_filename, parse_timestamp_to_epoch_secs,
+    refresh_authenticity_ela, AuthenticityReport, AuthenticityVerdict, ContradictionFinding,
+    ContradictionSeverity, EvidenceTier, FileContextHint, PillarStatus, PillarSummary,
+    ProvenanceNode, ProvenanceStageKind, TimelineAnomaly, TimelineEvent, ToolCategory,
+    ToolFingerprint, TransmissionPathReport, TransmissionPlatformHint,
 };
 pub use authenticity_c2pa::{
     analyze_c2pa_bytes, analyze_c2pa_full, decode_cbor, decode_cbor_prefix,

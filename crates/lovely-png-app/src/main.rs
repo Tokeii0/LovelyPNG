@@ -184,6 +184,9 @@ fn choose_initial_window_size(cx: &App) -> (f32, f32) {
 }
 
 fn main() {
+    if onnx_ai::run_worker_if_requested() {
+        return;
+    }
     let startup_options = parse_startup_options(std::env::args().skip(1));
 
     Application::new()
@@ -352,4 +355,3 @@ mod tests {
         assert!(opts.auto_repair);
     }
 }
-

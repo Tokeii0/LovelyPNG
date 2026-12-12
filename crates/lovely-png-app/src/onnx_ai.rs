@@ -15,6 +15,12 @@ use ort::session::Session;
 use ort::value::Tensor;
 use serde::{Deserialize, Serialize};
 
+mod acceleration;
+mod impact;
+pub mod review;
+pub use acceleration::{run_worker_if_requested, InferenceBackend, InferenceOptions};
+pub use impact::{run_region_impact, ImpactCell, RegionImpact};
+
 // ---------------------------------------------------------------------------
 // Verified ONNX Runtime & Hugging Face Model Catalog Constants
 // ---------------------------------------------------------------------------
@@ -81,8 +87,10 @@ pub const BUILTIN_PRESETS: [AiModelPreset; 6] = [
     AiModelPreset::SmogyInt8,
 ];
 
-pub const RECOMMENDED_ENSEMBLE_PRESETS: [AiModelPreset; 2] = [
+// Two whole-image classifiers are needed even when no faces are present.
+pub const RECOMMENDED_ENSEMBLE_PRESETS: [AiModelPreset; 3] = [
     AiModelPreset::Frontier2026Fp16,
+    AiModelPreset::CommunityForensicsViT,
     AiModelPreset::DeepfakeV2Int8,
 ];
 
@@ -1245,6 +1253,10 @@ fn get_or_init_ort_env(dll_path: &Path) -> Result<Environment, String> {
 }
 
 fn evict_cached_session_for_path(model_path: &Path) {
+    // Invalidate both caches before a model is removed or replaced on disk.
+    acceleration::clear_worker();
+    let canonical = model_path.canonicalize().ok();
+    let model_path = canonical.as_deref().unwrap_or(model_path);
     if let Some(lock) = CLASSIFIER_SESSION_CACHE.get() {
         if let Ok(mut guard) = lock.lock() {
             if guard.as_ref().is_some_and(|s| s.model_path == model_path) {
@@ -1273,6 +1285,7 @@ fn load_or_reuse_classifier_session<'a>(
     cache_slot: &'a mut Option<CachedSession>,
     env: &Environment,
     model_path: &Path,
+    backend: InferenceBackend,
 ) -> Result<&'a mut CachedSession, String> {
     let need_new_session = cache_slot
         .as_ref()
@@ -1280,17 +1293,7 @@ fn load_or_reuse_classifier_session<'a>(
     if need_new_session {
         // Drop existing session before constructing the replacement to minimize peak RAM.
         *cache_slot = None;
-        let session = Session::builder(env)
-            .map_err(|err| format!("Failed to create ONNX SessionBuilder: {err}"))?
-            .with_intra_threads(4)
-            .map_err(|err| format!("Failed to configure ONNX intra-op threads: {err}"))?
-            .commit_from_file(model_path)
-            .map_err(|err| {
-                format!(
-                    "Failed to load ONNX model from {}: {err}",
-                    model_path.display()
-                )
-            })?;
+        let session = acceleration::create_classifier(env, model_path, backend)?;
 
         let input_name = session
             .inputs()
@@ -1451,6 +1454,20 @@ pub fn detect_faces_yunet(rgba: &RgbaImageBuffer) -> Result<Vec<YunetFaceBox>, S
 
 type DecodedViewScore = (f32, f32, Option<RawThreeClassProbs>);
 
+fn average_global_scores(views: &[DecodedViewScore]) -> (f32, f32) {
+    let mut ai = 0.0f64;
+    let mut real = 0.0f64;
+    for &(ai_p, real_p, _) in views {
+        ai += f64::from(ai_p);
+        real += f64::from(real_p);
+    }
+    let count = views.len().max(1) as f64;
+    (
+        (ai / count).clamp(0.0, 1.0) as f32,
+        (real / count).clamp(0.0, 1.0) as f32,
+    )
+}
+
 fn run_single_view(
     cached: &mut CachedSession,
     chw_vec: &[f32],
@@ -1580,8 +1597,7 @@ pub fn run_onnx_ai_inference(
     img: &RgbaImageBuffer,
     preset: AiModelPreset,
     custom_path: Option<&Path>,
-    custom_ai_logit_index: usize,
-    tta_enabled: bool,
+    options: InferenceOptions,
 ) -> Result<OnnxInferenceOutput, String> {
     let dll_path = runtime_dll_path();
     if !is_runtime_installed() {
@@ -1606,34 +1622,17 @@ pub fn run_onnx_ai_inference(
 
     let start = Instant::now();
     let rgb = rgba_buffer_to_rgb_image(img)?;
-    let ([tta_crops, _channels, side, _width], tensors) =
-        build_tta_nchw_tensors(&rgb, tta_enabled, cfg);
+    let ([tta_crops, ..], tensors) = build_tta_nchw_tensors(&rgb, options.tta, cfg);
+    let (decoded, _, backend) =
+        acceleration::classify(options, preset, &model_path, &tensors, &[])?;
 
-    let env = get_or_init_ort_env(&dll_path)?;
-    let cache = CLASSIFIER_SESSION_CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache
-        .lock()
-        .map_err(|_| "ONNX Runtime inference mutex was poisoned.".to_string())?;
-    let cached = load_or_reuse_classifier_session(&mut guard, &env, &model_path)?;
-
-    let decoded = run_classifier_batch(cached, &tensors, side, preset, custom_ai_logit_index)?;
-
-    let mut ai_prob_sum = 0.0f64;
-    let mut real_prob_sum = 0.0f64;
-    for (ai_p, real_p, _) in &decoded {
-        ai_prob_sum += f64::from(*ai_p);
-        real_prob_sum += f64::from(*real_p);
-    }
-
-    let denom = tta_crops.max(1) as f64;
-    let ai_probability = (ai_prob_sum / denom).clamp(0.0, 1.0) as f32;
-    let real_probability = (real_prob_sum / denom).clamp(0.0, 1.0) as f32;
+    let (ai_probability, real_probability) = average_global_scores(&decoded);
     let inference_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let model_name = resolve_model_display_name(preset, &model_path);
 
     Ok(OnnxInferenceOutput {
         model_id: meta.id.to_string(),
-        model_name,
+        model_name: format!("[{backend}] {model_name}"),
         ai_probability,
         real_probability,
         tta_crops,
@@ -1645,8 +1644,7 @@ pub fn run_balanced_ensemble_inference<F>(
     rgba: &RgbaImageBuffer,
     presets: &[AiModelPreset],
     custom_model_path: Option<&Path>,
-    custom_ai_logit_index: usize,
-    use_tta: bool,
+    options: InferenceOptions,
     use_face_detector: bool,
     mut on_step: F,
 ) -> Result<RawEnsembleRunOutput, String>
@@ -1670,7 +1668,11 @@ where
             continue;
         }
         if let Some(path) = model_file_path(preset, custom_model_path) {
-            runnable.push((preset, path));
+            // A custom preset can point at an already selected built-in model.
+            let canonical = path.canonicalize().unwrap_or(path);
+            if !runnable.iter().any(|(_, p)| *p == canonical) {
+                runnable.push((preset, canonical));
+            }
         }
     }
     if runnable.is_empty() {
@@ -1702,7 +1704,6 @@ where
     let grid_tiles = build_local_scan_tiles(img_w, img_h, &detected_faces);
 
     // Step 3: Run each cached model cleanly in small ORT batches.
-    let env = get_or_init_ort_env(&dll_path)?;
     let total_models = runnable.len();
     let mut model_runs = Vec::with_capacity(total_models);
 
@@ -1713,21 +1714,11 @@ where
 
         let model_start = Instant::now();
         let cfg = preprocess_config(preset);
-        let side = cfg.input_size as usize;
 
-        let mut all_tensors: Vec<Vec<f32>> =
-            Vec::with_capacity(2 + face_crops.len() + grid_tiles.len());
-
-        // Global view (+ compact horizontal-flip TTA when `use_tta` is enabled)
-        let primary_global = build_primary_view(&rgb, cfg);
-        all_tensors.push(rgb_to_nchw_tensor(&primary_global, cfg));
-        let n_global = if use_tta {
-            let flipped = imageops::flip_horizontal(&primary_global);
-            all_tensors.push(rgb_to_nchw_tensor(&flipped, cfg));
-            2
-        } else {
-            1
-        };
+        // Use the same views and batch boundaries as standalone inference. Mixing
+        // local crops into a batch can change the scale of dynamic INT8 activations.
+        let ([n_global, ..], global_tensors) = build_tta_nchw_tensors(&rgb, options.tta, cfg);
+        let mut local_tensors = Vec::with_capacity(face_crops.len() + grid_tiles.len());
 
         // Expanded 1.55x face context crops (already squared -> preserve full blending border)
         for crop in &face_crops {
@@ -1740,7 +1731,7 @@ where
                 cfg.input_size,
                 cfg.resize_filter,
             );
-            all_tensors.push(rgb_to_nchw_tensor(&view, cfg));
+            local_tensors.push(rgb_to_nchw_tensor(&view, cfg));
         }
         let n_faces = face_crops.len();
 
@@ -1755,36 +1746,25 @@ where
             )
             .to_image();
             let view = build_primary_view(&sub, cfg);
-            all_tensors.push(rgb_to_nchw_tensor(&view, cfg));
+            local_tensors.push(rgb_to_nchw_tensor(&view, cfg));
         }
         let n_tiles = grid_tiles.len();
 
-        let decoded = {
-            let cache = CLASSIFIER_SESSION_CACHE.get_or_init(|| Mutex::new(None));
-            let mut guard = cache
-                .lock()
-                .map_err(|_| "ONNX Runtime inference mutex was poisoned.".to_string())?;
-            let cached = load_or_reuse_classifier_session(&mut guard, &env, &model_path)?;
-            run_classifier_batch(cached, &all_tensors, side, preset, custom_ai_logit_index)?
-        };
+        let (global_slice, local, backend) = acceleration::classify(
+            options, preset, &model_path, &global_tensors, &local_tensors,
+        )?;
+        let model_name = format!("[{backend}] {model_name}");
 
-        let global_slice = &decoded[..n_global];
-        let face_slice = &decoded[n_global..n_global + n_faces];
-        let tile_slice = &decoded[n_global + n_faces..n_global + n_faces + n_tiles];
+        let (face_slice, tile_slice) = local.split_at(n_faces);
 
-        let global_ai_prob = (global_slice
-            .iter()
-            .map(|(ai, _, _)| f64::from(*ai))
-            .sum::<f64>()
-            / global_slice.len().max(1) as f64)
-            .clamp(0.0, 1.0) as f32;
+        let (global_ai_prob, _) = average_global_scores(&global_slice);
 
         let three_class_global = if preset == AiModelPreset::AiDeepfakeReal3Class {
             let mut art_sum = 0.0f64;
             let mut df_sum = 0.0f64;
             let mut real_sum = 0.0f64;
             let mut count = 0usize;
-            for (_, _, tc) in global_slice {
+            for (_, _, tc) in &global_slice {
                 if let Some(p) = tc {
                     art_sum += f64::from(p.artificial);
                     df_sum += f64::from(p.deepfake);
@@ -3185,7 +3165,7 @@ pub fn download_runtime_and_model(
 }
 
 /// Downloads the recommended balanced ensemble stack (`onnxruntime.dll` + OpenCV YuNet 227 KB +
-/// `Frontier2026Fp16` 41.8 MB + `DeepfakeV2Int8` 83.3 MB), skipping any components already cached.
+/// Frontier, CommunityForensics and Deepfake v2), skipping components already cached.
 #[cfg(windows)]
 pub fn download_recommended_ensemble_bundle<F>(
     use_cn_mirror: bool,

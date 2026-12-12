@@ -1273,6 +1273,8 @@ pub struct PersistedSettings {
     pub ai_use_cn_mirror: bool,
     #[serde(default = "default_ai_tta_enabled")]
     pub ai_tta_enabled: bool,
+    #[serde(default)]
+    pub ai_backend: crate::onnx_ai::InferenceBackend,
     #[serde(default = "default_ai_custom_model_path")]
     pub ai_custom_model_path: Option<String>,
     #[serde(default = "default_ai_custom_logit_index")]
@@ -1290,6 +1292,7 @@ impl Default for PersistedSettings {
             ai_model_preset: default_ai_model_preset(),
             ai_use_cn_mirror: default_ai_use_cn_mirror(),
             ai_tta_enabled: default_ai_tta_enabled(),
+            ai_backend: Default::default(),
             ai_custom_model_path: default_ai_custom_model_path(),
             ai_custom_logit_index: default_ai_custom_logit_index(),
         }
@@ -1406,8 +1409,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn current_version_is_bumped_to_0_0_5() {
-        assert_eq!(CURRENT_VERSION, "0.0.5");
+    fn current_version_is_bumped_to_0_0_6() {
+        assert_eq!(CURRENT_VERSION, "0.0.6");
+        assert!(is_newer_version("0.0.5", CURRENT_VERSION));
         assert_eq!(GITHUB_OWNER, "Tokeii0");
         assert_eq!(GITHUB_REPO, "LovelyPNG");
         assert_eq!(GITHUB_REPO_URL, "https://github.com/Tokeii0/LovelyPNG");
@@ -1461,7 +1465,7 @@ mod tests {
         assert!(is_newer_version("0.0.1", "v0.0.2-alpha.1"));
         assert!(!is_newer_version("0.0.1", "v0.0.1"));
         assert!(!is_newer_version("0.0.2", "0.0.2-beta.1"));
-        assert!(!is_newer_version("0.1.0", "0.0.9"));
+        assert!(!is_newer_version("0.1.0", "0.0.6"));
         assert!(!is_newer_version("0.0.1", "not-a-version"));
     }
 
@@ -1676,6 +1680,7 @@ mod tests {
             ai_model_preset: "smogy_int8".to_string(),
             ai_use_cn_mirror: true,
             ai_tta_enabled: false,
+            ai_backend: crate::onnx_ai::InferenceBackend::DirectMl,
             ai_custom_model_path: Some(r"C:\models\detector.onnx".to_string()),
             ai_custom_logit_index: 1,
         };

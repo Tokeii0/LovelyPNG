@@ -32,6 +32,15 @@ use crate::theme::{
     ui_font_semibold,
 };
 
+mod batch;
+mod calibration;
+mod consensus;
+mod explanation;
+mod region_impact;
+mod review_job;
+mod selection;
+mod stability;
+
 const MODAL_WIDTH: f32 = 940.0;
 const MODAL_MAX_HEIGHT: f32 = 700.0;
 const MODAL_MIN_HEIGHT: f32 = 420.0;
@@ -103,7 +112,9 @@ fn verdict_palette(verdict: AuthenticityVerdict, theme: &ThemeColors) -> (Hsla, 
         AuthenticityVerdict::AiOrSyntheticSuspected | AuthenticityVerdict::EditedOrReencoded => {
             (theme.warning_soft, theme.warning)
         }
-        AuthenticityVerdict::InsufficientMetadata => (theme.slate_badge_bg, theme.slate_badge_fg),
+        AuthenticityVerdict::Inconclusive | AuthenticityVerdict::InsufficientMetadata => {
+            (theme.slate_badge_bg, theme.slate_badge_fg)
+        }
     }
 }
 
@@ -165,8 +176,8 @@ pub(crate) fn ensemble_recommendation_palette(
         EnsembleRecommendationKind::FullImageAiGenerated => {
             (theme.indigo_soft, theme.indigo, IconName::Sparkles)
         }
-        EnsembleRecommendationKind::ModelDisagreementReview => {
-            (theme.warning_soft, theme.warning, IconName::AlertTriangle)
+        EnsembleRecommendationKind::Inconclusive | EnsembleRecommendationKind::ModelDisagreementReview => {
+            (theme.info_soft, theme.info, IconName::Info)
         }
         EnsembleRecommendationKind::SuspiciousSynthetic => {
             (theme.warning_soft, theme.warning, IconName::Info)
@@ -183,11 +194,12 @@ pub(crate) fn ensemble_recommendation_short_tag(
 ) -> &'static str {
     match kind {
         EnsembleRecommendationKind::LocalFaceSwapOrInpaint => {
-            tr(lang, "局部换脸 / 重绘", "Local Swap / Inpaint")
+            tr(lang, "局部异常", "Local Anomaly")
         }
         EnsembleRecommendationKind::FullImageAiGenerated => {
-            tr(lang, "全图 AI 生成", "Full-Image AI")
+            tr(lang, "倾向全图生成", "Likely Full-Image AI")
         }
+        EnsembleRecommendationKind::Inconclusive => tr(lang, "无法判断", "Inconclusive"),
         EnsembleRecommendationKind::ModelDisagreementReview => {
             tr(lang, "模型分歧复核", "Disagreement Review")
         }
@@ -195,7 +207,7 @@ pub(crate) fn ensemble_recommendation_short_tag(
             tr(lang, "中度疑似合成", "Suspicious Synthetic")
         }
         EnsembleRecommendationKind::ConsistentAuthentic => {
-            tr(lang, "一致偏向实拍", "Consistent Authentic")
+            tr(lang, "未见明确信号", "No Clear Signal")
         }
     }
 }
@@ -567,6 +579,12 @@ struct ExifPreviewCache {
 pub struct AuthenticityModalView {
     store: Entity<AppStore>,
     exif_preview_cache: Option<ExifPreviewCache>,
+    impact: region_impact::ImpactPanel,
+    batch: batch::BatchPanel,
+    calibration: calibration::CalibrationPanel,
+    selection: selection::SelectionPanel,
+    consensus: consensus::ConsensusPanel,
+    stability: stability::StabilityPanel,
     stale_images: Vec<Arc<RenderImage>>,
     body_scroll_handle: ScrollHandle,
     exif_tags_scroll_handle: ScrollHandle,
@@ -581,6 +599,12 @@ impl AuthenticityModalView {
         Self {
             store,
             exif_preview_cache: None,
+            impact: region_impact::ImpactPanel::default(),
+            batch: Default::default(),
+            calibration: Default::default(),
+            selection: Default::default(),
+            consensus: Default::default(),
+            stability: Default::default(),
             stale_images: Vec::new(),
             body_scroll_handle: ScrollHandle::new(),
             exif_tags_scroll_handle: ScrollHandle::new(),
@@ -588,6 +612,19 @@ impl AuthenticityModalView {
             last_doc_tab_id: None,
             last_doc_revision: 0,
         }
+    }
+
+    fn current_pixels(&self, cx: &Context<Self>) -> Option<RgbaImageBuffer> {
+        let tab = self.store.read(cx).active_tab()?;
+        if let Some(image) = &tab.mod_decode {
+            return Some(image.image.clone());
+        }
+        if !tab.is_png() {
+            return None;
+        }
+        decode_document(&tab.doc, &tab.preview_options)
+            .ok()
+            .map(|d| d.image)
     }
 
     fn drain_stale_images(&mut self, window: &mut Window) {
@@ -890,20 +927,62 @@ impl AuthenticityModalView {
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let tab1_label = tr(lang, "加工链路与时间线", "Chain & Timeline");
+        if active_tab == AuthenticityModalTab::Batch && self.store.read(cx).active_tab().is_none() {
+            return div();
+        }
+        if active_tab.is_ai_tool() {
+            let mut nav = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.))
+                .w_full()
+                .px(px(16.))
+                .py(px(8.))
+                .bg(theme.subcard_bg)
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .flex_shrink_0();
+            for (i, &tab) in AuthenticityModalTab::ALL
+                .iter()
+                .filter(|t| t.is_ai_tool())
+                .enumerate()
+            {
+                nav = nav.child(
+                    segmented_pill_item(
+                        ("review-tab", i),
+                        tr(lang, tab.label_zh(), tab.label_en()),
+                        tab == active_tab,
+                        theme,
+                    )
+                    .px(px(9.))
+                    .on_click(cx.listener(move |this, _, _, cx| this.switch_modal_tab(tab, cx))),
+                );
+            }
+            return nav.child(div().flex_1()).child(
+                compact_button_with_icon(
+                    "review-to-report",
+                    IconName::Shield,
+                    tr(lang, "取证报告", "Report"),
+                    ButtonVariant::Secondary,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.switch_modal_tab(AuthenticityModalTab::ChainAndTimeline, cx);
+                })),
+            );
+        }
+        let tab1_label = tr(lang, "加工链路与时间线", "Timeline");
         let tab2_label = if contradiction_count > 0 {
             match lang {
                 Lang::Zh => format!("交叉印证与局部篡改 ({contradiction_count})"),
-                Lang::En => format!("Contradictions & Tamper ({contradiction_count})"),
+                Lang::En => format!("Tampering ({contradiction_count})"),
             }
         } else {
-            tr(lang, "交叉印证与局部篡改", "Contradictions & Tamper").to_string()
+            tr(lang, "交叉印证与局部篡改", "Tampering").to_string()
         };
-        let tab3_label = tr(
-            lang,
-            "C2PA / IPTC / 完整元数据树",
-            "C2PA / IPTC / Metadata",
-        );
+        let tab3_label = tr(lang, "元数据与 C2PA", "Metadata & C2PA");
 
         let tabs = segmented_pill_container(theme)
             .child(
@@ -937,6 +1016,19 @@ impl AuthenticityModalView {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.switch_modal_tab(AuthenticityModalTab::MetadataAndC2pa, cx);
+                })),
+            )
+            .child(
+                segmented_pill_item(
+                    "auth-tab-ai-tools",
+                    tr(lang, "AI 复核工具", "AI tools"),
+                    false,
+                    theme,
+                )
+                .bg(theme.accent_soft)
+                .text_color(theme.accent)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.switch_modal_tab(AuthenticityModalTab::Explanation, cx);
                 })),
             );
 
@@ -2310,15 +2402,10 @@ impl AuthenticityModalView {
         }
 
         // 1. Recommended Consensus Answer Header Card
-        let conf_pct = if ens.recommended_confidence.is_finite() {
-            ens.recommended_confidence.clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-        let conf_badge = pill_badge(
+        let spread_badge = pill_badge(
             match lang {
-                Lang::Zh => format!("推荐置信度 {conf_pct:.0}%"),
-                Lang::En => format!("Confidence {conf_pct:.0}%"),
+                Lang::Zh => format!("全图分差 {:.0} 点", ens.max_model_spread * 100.0),
+                Lang::En => format!("Spread {:.0} pts", ens.max_model_spread * 100.0),
             },
             rec_bg,
             rec_fg,
@@ -2550,8 +2637,8 @@ impl AuthenticityModalView {
                     IconName::Download,
                     tr(
                         lang,
-                        "下载推荐组合 (FLUX.2 + Deepfake v2 + YuNet)",
-                        "Download Bundle (FLUX.2 + Deepfake v2 + YuNet)",
+                        "下载推荐组合 (Frontier + CommunityForensics + Deepfake v2 + YuNet)",
+                        "Download Bundle (Frontier + CommunityForensics + Deepfake v2 + YuNet)",
                     ),
                     ButtonVariant::Secondary,
                     false,
@@ -2609,7 +2696,7 @@ impl AuthenticityModalView {
                                     ))),
                             ),
                     )
-                    .child(conf_badge),
+                    .child(spread_badge),
             )
             .child(kpi_row)
             .child(
@@ -2742,16 +2829,7 @@ impl AuthenticityModalView {
         }
 
         for (idx, entry) in entries.iter().enumerate() {
-            let high_risk_row = entry.effective_prob >= 0.65
-                || (entry.local_vs_bg_delta >= 0.25
-                    && entry.face_max_prob.is_some_and(|p| p >= 0.65));
-            let med_risk_row = !high_risk_row && entry.effective_prob >= 0.40;
-
-            let row_bg = if high_risk_row {
-                theme.danger_soft.opacity(if theme.is_dark { 0.35 } else { 0.48 })
-            } else if med_risk_row {
-                theme.warning_soft.opacity(if theme.is_dark { 0.28 } else { 0.42 })
-            } else if idx % 2 == 1 {
+            let row_bg = if idx % 2 == 1 {
                 theme.subcard_bg.opacity(0.65)
             } else {
                 theme.card_bg
@@ -3012,11 +3090,6 @@ impl AuthenticityModalView {
 
             if idx + 1 < entries.len() {
                 row = row.border_b_1().border_color(theme.border_subtle);
-            }
-            if high_risk_row {
-                row = row.border_l_2().border_color(theme.danger);
-            } else if med_risk_row {
-                row = row.border_l_2().border_color(theme.warning);
             }
 
             row = row
@@ -3288,8 +3361,8 @@ impl AuthenticityModalView {
                                     .text_color(theme.text_secondary)
                                     .child(tr(
                                         lang,
-                                        "单一全图检测器容易在真实背景中漏检局部换脸（如 FLUX.2 / ReActor 替换），或对新一代扩散架构产生盲区。联合复核会通过 YuNet 自动裁剪人脸与背景做局部反差比对，生成透明的多模型对照表与推荐答案。",
-                                        "Single whole-image detectors often miss localized face-swaps (such as FLUX.2 / ReActor edits) diluted by authentic backgrounds. Multi-model ensemble pairs YuNet face crops with local background contrast to deliver a transparent comparison table and consensus answer.",
+                                        "全图判断需要至少两个全图模型支持。人脸模型只参与局部复核，多个模型需在同一位置给出高分。截图、相机信息或模型分歧可能让来源无法判断。",
+                                        "Whole-image findings require at least two image classifiers. Face models only contribute to local checks, where models must agree on a region. Screenshots, camera metadata or model disagreement may leave the origin unclear.",
                                     )),
                             ),
                     ),
@@ -3334,8 +3407,8 @@ impl AuthenticityModalView {
                             } else {
                                 tr(
                                     lang,
-                                    "下载推荐组合 (FLUX.2 + Deepfake v2 + YuNet)",
-                                    "Download Bundle (FLUX.2 + Deepfake v2 + YuNet)",
+                                    "下载推荐组合 (Frontier + CommunityForensics + Deepfake v2 + YuNet)",
+                                    "Download Bundle (Frontier + CommunityForensics + Deepfake v2 + YuNet)",
                                 )
                             },
                             ButtonVariant::SoftAccent,
@@ -6166,6 +6239,25 @@ impl Render for AuthenticityModalView {
             )
         };
 
+        let active = is_open.then_some(active_modal_tab);
+        if active != Some(AuthenticityModalTab::RegionImpact) {
+            self.leave_impact_view();
+        }
+        if active != Some(AuthenticityModalTab::Selection) {
+            self.leave_selection();
+        }
+        if active != Some(AuthenticityModalTab::Batch) {
+            self.leave_batch();
+        }
+        if active != Some(AuthenticityModalTab::Calibration) {
+            self.leave_calibration();
+        }
+        if active != Some(AuthenticityModalTab::Stability) {
+            self.stability = Default::default();
+        }
+        if active != Some(AuthenticityModalTab::Consensus) {
+            self.leave_consensus();
+        }
         if !is_open {
             self.clear_exif_cache_to_stale();
             self.drain_stale_images(window);
@@ -6176,7 +6268,8 @@ impl Render for AuthenticityModalView {
         self.drain_stale_images(window);
 
         // Lazily populate or refresh the active tab's authenticity report if missing or stale.
-        let needs_ensure = {
+        let batch_open = active_modal_tab == AuthenticityModalTab::Batch;
+        let needs_ensure = !batch_open && {
             let store = self.store.read(cx);
             store.active_tab().is_some_and(|tab| {
                 let has_decoded = tab.mod_decode.is_some();
@@ -6194,7 +6287,7 @@ impl Render for AuthenticityModalView {
         // Snapshot active document metadata, AuthenticityReport & live ensemble state.
         let (snapshot, ensemble_status) = {
             let store = self.store.read(cx);
-            let snap = store.active_tab().map(|tab| {
+            let snap = store.active_tab().filter(|_| !batch_open).map(|tab| {
                 let file_name = tab
                     .file_context
                     .file_name
@@ -6271,8 +6364,16 @@ impl Render for AuthenticityModalView {
             cx,
         );
 
-        let body_inner = if let Some(report) = report_opt.as_ref() {
+        let body_inner = if batch_open {
+            self.render_batch(lang, &theme, window, cx)
+        } else if let Some(report) = report_opt.as_ref() {
             match active_modal_tab {
+                AuthenticityModalTab::Batch => unreachable!(),
+                AuthenticityModalTab::Explanation => self.render_explanation(report, &ensemble_status, lang, &theme, cx),
+                AuthenticityModalTab::Selection => self.render_selection(report, lang, &theme, window, cx),
+                AuthenticityModalTab::Stability => self.render_stability(lang, &theme, cx),
+                AuthenticityModalTab::Consensus => self.render_consensus(report, lang, &theme, window, cx),
+                AuthenticityModalTab::Calibration => self.render_calibration(report, lang, &theme, window, cx),
                 AuthenticityModalTab::ChainAndTimeline => {
                     Self::render_tab_chain_and_timeline(report, lang, &theme)
                 }
@@ -6286,6 +6387,9 @@ impl Render for AuthenticityModalView {
                     ),
                 AuthenticityModalTab::MetadataAndC2pa => {
                     self.render_tab_metadata_and_c2pa(report, lang, &theme)
+                }
+                AuthenticityModalTab::RegionImpact => {
+                    self.render_region_impact(lang, &theme, window, cx)
                 }
             }
         } else {
@@ -6415,13 +6519,14 @@ mod tests {
     }
 
     #[test]
-    fn ensemble_recommendation_palettes_and_tags_cover_all_five_kinds() {
+    fn ensemble_recommendation_palettes_and_tags_cover_all_kinds() {
         let light = ThemeColors::light();
         let dark = ThemeColors::dark();
         let kinds = [
             EnsembleRecommendationKind::LocalFaceSwapOrInpaint,
             EnsembleRecommendationKind::FullImageAiGenerated,
             EnsembleRecommendationKind::ModelDisagreementReview,
+            EnsembleRecommendationKind::Inconclusive,
             EnsembleRecommendationKind::SuspiciousSynthetic,
             EnsembleRecommendationKind::ConsistentAuthentic,
         ];

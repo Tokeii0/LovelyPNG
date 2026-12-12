@@ -15,7 +15,8 @@
 //! and a self-contained HTML5 visual forensic report exporter (`export_authenticity_report_html`).
 
 use crate::ai_detect::{
-    detect_ai_generic_image, detect_ai_image, fuse_neural_result, AiDetectionReport, AiVerdict,
+    contextualize_ensemble, detect_ai_generic_image, detect_ai_image, fuse_neural_assessment,
+    fuse_neural_result, note_screenshot_hint, AiDetectionReport, AiVerdict,
     EnsembleRecommendationKind, ImageSourceFormat, NeuralEnsembleReport, NeuralModelResult,
 };
 use crate::authenticity_c2pa::{
@@ -336,6 +337,7 @@ pub enum AuthenticityVerdict {
     AiGeneratedConfirmed,
     TamperedOrContradictory,
     AiOrSyntheticSuspected,
+    Inconclusive,
     EditedOrReencoded,
     InsufficientMetadata,
 }
@@ -347,6 +349,7 @@ impl AuthenticityVerdict {
             Self::AiGeneratedConfirmed => "确认 AI 生成",
             Self::TamperedOrContradictory => "检测到篡改或严重矛盾",
             Self::AiOrSyntheticSuspected => "疑似 AI 生成或深度伪造",
+            Self::Inconclusive => "来源不确定 · 建议复核",
             Self::EditedOrReencoded => "存在编辑或二次转码痕迹",
             Self::InsufficientMetadata => "元数据已剥离 · 建议结合画布复核",
         }
@@ -358,6 +361,7 @@ impl AuthenticityVerdict {
             Self::AiGeneratedConfirmed => "Confirmed AI-Generated",
             Self::TamperedOrContradictory => "Tampering or Contradiction Detected",
             Self::AiOrSyntheticSuspected => "AI or Synthetic Content Suspected",
+            Self::Inconclusive => "Origin Inconclusive · Review Advised",
             Self::EditedOrReencoded => "Edited or Re-Encoded",
             Self::InsufficientMetadata => "Metadata Stripped · Visual Review Advised",
         }
@@ -739,6 +743,69 @@ fn looks_like_camera_claim(make: Option<&str>, model: Option<&str>) -> Option<St
 fn is_editor_software(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     EDITOR_SOFTWARE_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+const SCREENSHOT_PLATFORM: &str = "System Screenshot / 系统截屏";
+
+/// A naming convention is a hint about capture, not the source of on-screen content.
+pub fn is_screenshot_filename(name: &str) -> bool {
+    let lower = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    lower.starts_with("screenshot")
+        || lower.starts_with("screen shot ")
+        || lower.starts_with("snipaste")
+        || lower.starts_with("截图")
+        || lower.starts_with("微信截图")
+        || lower.starts_with("qq截图")
+        || lower.starts_with("微信截圖")
+        || lower.starts_with("qq截圖")
+        || lower.contains("截屏")
+        || lower.contains("屏幕截图")
+        || lower.contains("螢幕截圖")
+        || lower.contains("螢幕擷取畫面")
+}
+
+fn is_screenshot_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "screenshot",
+        "snipping tool",
+        "snipaste",
+        "sharex",
+        "greenshot",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+}
+
+/// Use the same capture hints for individual reports and batch screening.
+/// Only inspect software fields. A prompt or comment may mention a tool by name.
+pub fn has_screenshot_metadata(container: &ContainerForensicsReport) -> bool {
+    container.extracted_text_blobs.iter().any(|(key, value)| {
+        key.starts_with("PNG:")
+            && key
+                .rsplit(':')
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("Software"))
+            && is_screenshot_tool(value)
+    }) || container
+        .codec
+        .png
+        .as_ref()
+        .is_some_and(|png| png.inferred_encoders.iter().any(|s| is_screenshot_tool(s)))
+        || container
+            .exif
+            .as_ref()
+            .and_then(|e| e.software.as_deref())
+            .is_some_and(is_screenshot_tool)
+        || container
+            .xmp
+            .as_ref()
+            .and_then(|x| x.creator_tool.as_deref())
+            .is_some_and(is_screenshot_tool)
 }
 
 fn is_non_camera_encoder_profile(profile: &str) -> bool {
@@ -1454,16 +1521,11 @@ fn build_transmission_path(
         });
     }
 
-    if fname_lower.starts_with("screenshot_")
-        || fname_lower.starts_with("screenshot ")
-        || fname_lower.starts_with("snipaste")
-        || fname_lower.contains("截屏")
-        || fname_lower.contains("屏幕截图")
-    {
+    if is_screenshot_filename(&fname_lower) {
         suspected_platforms.push(TransmissionPlatformHint {
-            name: "System Screenshot / 系统截屏".to_owned(),
+            name: SCREENSHOT_PLATFORM.to_owned(),
             confidence: 80.0,
-            tier: EvidenceTier::StrongFingerprint,
+            tier: EvidenceTier::ProbabilityInference,
             reasons_zh: vec!["文件名符合操作系统或截屏软件命名格式".to_owned()],
             reasons_en: vec!["Filename matches OS or screenshot capture convention".to_owned()],
         });
@@ -1794,9 +1856,7 @@ fn collect_tool_fingerprints(
     }
     if let Some(png) = &container.codec.png {
         for enc in &png.inferred_encoders {
-            let cat = if enc.to_ascii_lowercase().contains("screenshot")
-                || enc.to_ascii_lowercase().contains("apple")
-            {
+            let cat = if is_screenshot_tool(enc) {
                 ToolCategory::Screenshot
             } else {
                 ToolCategory::Encoder
@@ -1980,29 +2040,19 @@ fn run_cross_check_engine(
         }
 
         if editor_sw.is_some() || non_camera_codec.is_some() {
-            let severity = if (editor_sw.is_some() && non_camera_codec.is_some())
-                || (missing_maker_note && (editor_sw.is_some() || non_camera_codec.is_some()))
-            {
-                ContradictionSeverity::High
-            } else {
-                ContradictionSeverity::Medium
-            };
+            // Editors can preserve camera tags and strip MakerNote on export.
+            // Re-encoding also affects ELA, so don't count these as independent
+            // contradictions. The transmission layer still reports editing.
             findings.push(ContradictionFinding {
                 id: "CAMERA_EXIF_VS_EDITOR_OR_CODEC".to_owned(),
-                severity,
-                tier: EvidenceTier::StrongFingerprint,
-                title_zh: "声称相机直出 EXIF，但编码器或软件指向后期编辑".to_owned(),
-                title_en: "Camera EXIF Conflicts With Editor Software or Codec".to_owned(),
-                detail_zh: format!(
-                    "EXIF 声称由 {camera_name} 拍摄，但同时存在：{}。",
-                    reasons_zh.join("；")
-                ),
-                detail_en: format!(
-                    "EXIF claims capture by {camera_name}, yet {}.",
-                    reasons_en.join("; ")
-                ),
-                explain_zh: "这张图保留了相机型号信息，但实际保存时经过了修图软件或第三方编码库重新导出，并非原机直出原片。".to_owned(),
-                explain_en: "Camera tags remain in EXIF, but the file was re-saved through an image editor or software encoder rather than coming straight from the camera.".to_owned(),
+                severity: ContradictionSeverity::Low,
+                tier: EvidenceTier::ProbabilityInference,
+                title_zh: "相机照片可能经过编辑或转存".to_owned(),
+                title_en: "Possible photo editing or re-encoding".to_owned(),
+                detail_zh: format!("EXIF 记录了 {camera_name}。{}。", reasons_zh.join("，")),
+                detail_en: format!("EXIF lists {camera_name}. {}.", reasons_en.join(". ")),
+                explain_zh: "相机信息可以在转存后保留。通用编码器或厂商私有信息缺失无法单独证明篡改。".to_owned(),
+                explain_en: "Camera tags can survive re-encoding. A shared encoder or missing private tags alone cannot establish tampering.".to_owned(),
                 involved_sources: sources,
             });
         } else if missing_maker_note
@@ -2013,18 +2063,14 @@ fn run_cross_check_engine(
         {
             findings.push(ContradictionFinding {
                 id: "CAMERA_EXIF_MISSING_MAKERNOTE".to_owned(),
-                severity: ContradictionSeverity::Medium,
-                tier: EvidenceTier::StrongFingerprint,
-                title_zh: "声称相机 EXIF 但缺失原厂 MakerNote".to_owned(),
-                title_en: "Camera EXIF Present Without Manufacturer MakerNote".to_owned(),
-                detail_zh: format!(
-                    "EXIF 标注拍摄设备为 {camera_name}，但未包含厂商私有 MakerNote（常见于二次转存或人工写入 EXIF）。"
-                ),
-                detail_en: format!(
-                    "EXIF declares {camera_name} but omits the proprietary MakerNote block (common after re-encoding or synthetic EXIF injection)."
-                ),
-                explain_zh: "主流手机和相机直出照片通常会附带厂商私有参数块（MakerNote），缺失该结构说明图片可能被转存过或 EXIF 为后期补写。".to_owned(),
-                explain_en: "Genuine camera JPEGs normally include a proprietary MakerNote; its absence suggests re-saving or manually injected EXIF.".to_owned(),
+                severity: ContradictionSeverity::Low,
+                tier: EvidenceTier::ProbabilityInference,
+                title_zh: "相机信息缺少 MakerNote".to_owned(),
+                title_en: "Camera metadata without MakerNote".to_owned(),
+                detail_zh: format!("EXIF 记录了 {camera_name}，未包含厂商私有信息。"),
+                detail_en: format!("EXIF lists {camera_name} without proprietary camera metadata."),
+                explain_zh: "设备或转存软件可能省略此字段。".to_owned(),
+                explain_en: "The camera or export software may omit this field.".to_owned(),
                 involved_sources: vec!["EXIF Make/Model".to_owned(), "EXIF MakerNote".to_owned()],
             });
         }
@@ -2058,7 +2104,7 @@ fn run_cross_check_engine(
         }
     }
 
-    // Rule 6: Camera EXIF Claim vs Hard AI Evidence / Stealth / C2PA AI / DWT-DCT / Strong Neural (>= 0.80)
+    // Rule 6: a classifier prediction cannot establish a forged camera claim.
     if let Some(camera_name) = &claimed_camera {
         let has_hard_ai = ai_report.has_hard_evidence
             || c2pa_full.has_ai_action
@@ -2069,12 +2115,7 @@ fn run_cross_check_engine(
                 .any(|p| p.strength == SignatureStrength::Strong);
         let has_strong_dwtdct = dwtdct_watermark
             .is_some_and(|w| w.tier == WatermarkConfidenceTier::StrongFingerprint);
-        let neural_high_ai = ai_report
-            .neural_result
-            .as_ref()
-            .filter(|n| n.ai_probability >= 0.80);
-
-        if has_hard_ai || has_strong_dwtdct || neural_high_ai.is_some() {
+        if has_hard_ai || has_strong_dwtdct {
             let mut ai_clues_zh = Vec::new();
             let mut ai_clues_en = Vec::new();
             let mut sources = vec!["EXIF Camera Make/Model".to_owned()];
@@ -2099,20 +2140,17 @@ fn run_cross_check_engine(
                 ai_clues_en.push("DWT-DCT frequency invisible watermark".to_owned());
                 sources.push("DWT-DCT Watermark".to_owned());
             }
-            if let Some(n) = neural_high_ai {
-                ai_clues_zh.push(format!(
-                    "离线神经网络模型 {} 判定 AI 概率高达 {:.1}%",
-                    n.model_name,
-                    n.ai_probability * 100.0
-                ));
-                ai_clues_en.push(format!(
-                    "offline neural detector {} predicts {:.1}% AI probability",
-                    n.model_name,
-                    n.ai_probability * 100.0
-                ));
+            for hit in extended_platforms.iter().filter(|p| p.strength == SignatureStrength::Strong) {
+                ai_clues_zh.push(format!("命中平台指纹 {}", hit.platform_name_zh));
+                ai_clues_en.push(format!("platform signature for {}", hit.platform_name_en));
+                sources.push(hit.source_field.clone());
+            }
+            // Model scores may annotate an independently established conflict.
+            if let Some(n) = ai_report.neural_result.as_ref().filter(|n| n.ai_probability >= 0.80) {
+                ai_clues_zh.push(format!("{} 的合成分数为 {:.1}%（参考）", n.model_name, n.ai_probability * 100.0));
+                ai_clues_en.push(format!("{} synthetic score {:.1}% (context only)", n.model_name, n.ai_probability * 100.0));
                 sources.push("Neural AI Model".to_owned());
             }
-
             let tier = if has_hard_ai {
                 EvidenceTier::HardEvidence
             } else {
@@ -2125,15 +2163,15 @@ fn run_cross_check_engine(
                 title_zh: "声称相机实拍 EXIF，但检出强 AI 生成证据".to_owned(),
                 title_en: "Camera EXIF Contradicts Strong AI Generation Evidence".to_owned(),
                 detail_zh: format!(
-                    "文件 EXIF 声称由 {camera_name} 拍摄，但同时存在：{}，疑似人工伪造相机 EXIF 以掩盖 AI 来源。",
+                    "文件 EXIF 记录了 {camera_name} 的拍摄信息，同时存在以下线索。{}。",
                     ai_clues_zh.join("；")
                 ),
                 detail_en: format!(
-                    "EXIF claims capture by {camera_name}, yet the file exhibits {}, suggesting spoofed camera metadata to disguise AI origin.",
+                    "EXIF records capture by {camera_name}. Other evidence includes {}.",
                     ai_clues_en.join("; ")
                 ),
-                explain_zh: "真相机不会凭空写入 AI 生成参数或隐形水印，这种情况高度疑似把 AI 图套上了假相机信息。".to_owned(),
-                explain_en: "Real cameras do not emit AI generation metadata or AI watermarks; this strongly suggests fake camera EXIF was grafted onto an AI image.".to_owned(),
+                explain_zh: "照片经生成式编辑后可能保留相机信息。请核对原始文件及后续编辑记录。".to_owned(),
+                explain_en: "Generative edits may preserve camera metadata. Check the original file and editing history.".to_owned(),
                 involved_sources: sources,
             });
         }
@@ -2331,89 +2369,16 @@ fn run_cross_check_engine(
     // Rule 10: Neural Local/Face vs Background Contrast (Suspected Local Face-Swap / AI Inpainting)
     if let Some(ens) = neural_ensemble {
         if ens.recommendation == EnsembleRecommendationKind::LocalFaceSwapOrInpaint {
-            let agreeing_models = ens
-                .model_entries
-                .iter()
-                .filter(|e| {
-                    e.effective_prob >= 0.65
-                        || e.face_max_prob.is_some_and(|p| p >= 0.65)
-                        || e.three_class_face.is_some_and(|tc| tc.deepfake >= 0.55)
-                })
-                .count();
-            let tier = if agreeing_models >= 2 || ens.effective_ai_probability >= 0.80 {
-                EvidenceTier::StrongFingerprint
-            } else {
-                EvidenceTier::ProbabilityInference
-            };
-            let severity = if agreeing_models >= 2
-                || (ens.effective_ai_probability >= 0.85 && ens.local_vs_bg_delta >= 0.45)
-            {
-                ContradictionSeverity::High
-            } else {
-                ContradictionSeverity::Medium
-            };
-
-            let focus_pct = ens
-                .face_consensus_prob
-                .unwrap_or(ens.local_peak_prob)
-                .max(ens.effective_ai_probability)
-                * 100.0;
-            let bg_pct = ens.background_consensus_prob * 100.0;
-            let delta_pct = ens.local_vs_bg_delta * 100.0;
-            let face_count = ens.detected_faces.len();
-
-            let top_model = ens
-                .model_entries
-                .iter()
-                .max_by(|a, b| a.effective_prob.total_cmp(&b.effective_prob))
-                .map(|m| m.model_name.as_str())
-                .unwrap_or("多模型联合复核");
-
-            let (detail_zh, detail_en) = if face_count > 0 || ens.face_consensus_prob.is_some() {
-                (
-                    format!(
-                        "检测到 {} 处人脸区域，专精模型 {} 等给出人脸/局部伪造峰值 {:.0}%，而周围背景中位仅 {:.0}%（局部对比反差 {:.0}%，有效风险 {:.0}%）。",
-                        face_count.max(1),
-                        top_model,
-                        focus_pct,
-                        bg_pct,
-                        delta_pct,
-                        ens.effective_ai_probability * 100.0
-                    ),
-                    format!(
-                        "Detected {} face region(s) where specialist {} peaked at {:.0}% fake probability versus {:.0}% background median (contrast delta {:.0}%, effective risk {:.0}%).",
-                        face_count.max(1),
-                        top_model,
-                        focus_pct,
-                        bg_pct,
-                        delta_pct,
-                        ens.effective_ai_probability * 100.0
-                    ),
-                )
-            } else {
-                (
-                    format!(
-                        "非人脸局部扫描区域峰值达 {:.0}%，而周围背景中位仅 {:.0}%（局部对比反差 {:.0}%，领衔模型 {}）。",
-                        focus_pct, bg_pct, delta_pct, top_model
-                    ),
-                    format!(
-                        "Non-face local tile peaked at {:.0}% versus {:.0}% background median (contrast delta {:.0}%, lead model {}).",
-                        focus_pct, bg_pct, delta_pct, top_model
-                    ),
-                )
-            };
-
             findings.push(ContradictionFinding {
                 id: "LOCAL_NEURAL_FACESWAP_CONTRAST".to_owned(),
-                severity,
-                tier,
-                title_zh: "神经局部/人脸对比异常：疑似局部换脸或 AI 重绘".to_owned(),
-                title_en: "Neural Local/Face Contrast Anomaly: Suspected Face-Swap or AI Inpainting"
-                    .to_owned(),
-                detail_zh,
-                detail_en,
-                explain_zh: "真实照片若只替换了人脸或局部重绘，整图背景仍呈现自然实拍统计，但人脸裁剪与局部扫描块会出现极高的合成/换脸概率反差，建议结合神经局部热力图画布复核边界。".to_owned(),
-                explain_en: "When an authentic photo undergoes local face-swapping or AI inpainting, the background stays organic while cropped face or local tiles spike sharply; inspect the neural local heatmap overlay to verify boundaries.".to_owned(),
+                severity: ContradictionSeverity::Low,
+                tier: EvidenceTier::ProbabilityInference,
+                title_zh: "多个模型检出局部与背景分数差异".to_owned(),
+                title_en: "Multiple models found local contrast".to_owned(),
+                detail_zh: ens.reason_zh.clone(),
+                detail_en: ens.reason_en.clone(),
+                explain_zh: "局部与背景分数的差异只能定位需要检查的区域，无法证明发生过换脸或重绘。".to_owned(),
+                explain_en: "Local contrast identifies an area to inspect. It cannot establish a face-swap or inpainting.".to_owned(),
                 involved_sources: vec![
                     "Neural Ensemble Consensus".to_owned(),
                     "Face / Local Tile Contrast".to_owned(),
@@ -3193,44 +3158,23 @@ fn build_pillar_summaries(
         .iter()
         .any(|p| p.strength == SignatureStrength::Strong);
 
-    let ensemble_alert = neural_ensemble.is_some_and(|e| {
-        matches!(
-            e.recommendation,
-            EnsembleRecommendationKind::LocalFaceSwapOrInpaint
-                | EnsembleRecommendationKind::FullImageAiGenerated
-        )
-    });
-    let ensemble_warn = neural_ensemble.is_some_and(|e| {
-        matches!(
-            e.recommendation,
-            EnsembleRecommendationKind::ModelDisagreementReview
-                | EnsembleRecommendationKind::SuspiciousSynthetic
-        )
-    });
-
-    let p3_status = if has_hard_ai
-        || has_strong_wm
-        || has_strong_plat
-        || ensemble_alert
+    let p3_status = if has_hard_ai || has_strong_wm || has_strong_plat
         || matches!(ai_report.verdict, AiVerdict::ConfirmedAi | AiVerdict::LikelyAi)
     {
         PillarStatus::Alert
     } else if ai_report.verdict == AiVerdict::Suspicious
-        || ensemble_warn
         || dwtdct_watermark.is_some()
         || !extended_platforms.is_empty()
     {
         PillarStatus::Warning
+    } else if ai_report.verdict == AiVerdict::Inconclusive {
+        PillarStatus::Info
     } else {
         PillarStatus::Clean
     };
     let p3_tier = if has_hard_ai {
         EvidenceTier::HardEvidence
-    } else if has_strong_wm
-        || has_strong_plat
-        || ai_report.neural_result.is_some()
-        || neural_ensemble.is_some()
-    {
+    } else if has_strong_wm || has_strong_plat {
         EvidenceTier::StrongFingerprint
     } else {
         EvidenceTier::ProbabilityInference
@@ -3239,36 +3183,14 @@ fn build_pillar_summaries(
         + usize::from(dwtdct_watermark.is_some())
         + extended_platforms.len();
 
-    let (p3_headline_zh, p3_headline_en) = if let Some(ens) =
-        neural_ensemble.filter(|_| !has_hard_ai)
-    {
-        (
-            format!(
-                "{}（有效风险 {:.0}% · {} 模型）",
-                ens.recommendation.label_zh(),
-                ens.effective_ai_probability * 100.0,
-                ens.model_entries.len()
-            ),
-            format!(
-                "{} ({:.0}% effective · {} model(s))",
-                ens.recommendation.label_en(),
-                ens.effective_ai_probability * 100.0,
-                ens.model_entries.len()
-            ),
-        )
-    } else {
-        (
-            format!(
-                "{}（综合倾向 {:.0}%）",
-                ai_report.verdict.label_zh(),
-                ai_report.confidence
-            ),
-            format!(
-                "{} ({:.0}% confidence)",
-                ai_report.verdict.label_en(),
-                ai_report.confidence
-            ),
-        )
+    let (p3_headline_zh, p3_headline_en) =
+        if let Some(ens) = neural_ensemble.filter(|_| !has_hard_ai) {
+            (ens.title_zh.clone(), ens.title_en.clone())
+        } else {
+            (
+                ai_report.verdict.label_zh().to_owned(),
+                ai_report.verdict.label_en().to_owned(),
+            )
     };
 
     let p3 = PillarSummary {
@@ -3284,8 +3206,6 @@ fn build_pillar_summaries(
             wm.summary_zh.clone()
         } else if let Some(hit) = extended_platforms.first() {
             format!("命中平台指纹：{}（{}）", hit.platform_name_zh, hit.source_field)
-        } else if let Some(ens) = neural_ensemble.filter(|_| !has_hard_ai) {
-            ens.reason_zh.clone()
         } else {
             ai_report.summary_zh.clone()
         },
@@ -3293,8 +3213,6 @@ fn build_pillar_summaries(
             wm.summary_en.clone()
         } else if let Some(hit) = extended_platforms.first() {
             format!("Matched platform signature: {} ({})", hit.platform_name_en, hit.source_field)
-        } else if let Some(ens) = neural_ensemble.filter(|_| !has_hard_ai) {
-            ens.reason_en.clone()
         } else {
             ai_report.summary_en.clone()
         },
@@ -3371,19 +3289,7 @@ fn build_pillar_summaries(
         && block_grid.blockiness_score >= 22.0;
     let local_faceswap = neural_ensemble
         .filter(|e| e.recommendation == EnsembleRecommendationKind::LocalFaceSwapOrInpaint);
-    let local_faceswap_strong = local_faceswap.is_some_and(|e| {
-        let agreeing = e
-            .model_entries
-            .iter()
-            .filter(|m| {
-                m.effective_prob >= 0.65
-                    || m.face_max_prob.is_some_and(|p| p >= 0.65)
-                    || m.three_class_face.is_some_and(|tc| tc.deepfake >= 0.55)
-            })
-            .count();
-        agreeing >= 2 || e.effective_ai_probability >= 0.80
-    });
-    let p5_status = if thumb_mismatch || cm_strong || ela_bg_strong || local_faceswap_strong {
+    let p5_status = if thumb_mismatch || cm_strong || ela_bg_strong {
         PillarStatus::Alert
     } else if cm_hit
         || local_faceswap.is_some()
@@ -3397,7 +3303,7 @@ fn build_pillar_summaries(
     };
     let p5_tier = if thumb_mismatch {
         EvidenceTier::HardEvidence
-    } else if cm_strong || local_faceswap_strong {
+    } else if cm_strong {
         EvidenceTier::StrongFingerprint
     } else {
         EvidenceTier::ProbabilityInference
@@ -3651,24 +3557,11 @@ fn compute_verdict_and_summary(
             .iter()
             .any(|p| p.strength == SignatureStrength::Strong);
 
-    let ensemble_suspected = neural_ensemble.is_some_and(|e| {
-        matches!(
-            e.recommendation,
-            EnsembleRecommendationKind::LocalFaceSwapOrInpaint
-                | EnsembleRecommendationKind::FullImageAiGenerated
-                | EnsembleRecommendationKind::ModelDisagreementReview
-                | EnsembleRecommendationKind::SuspiciousSynthetic
-        )
-    });
-
+    // The AI layer already contextualized model outputs. Do not promote an
+    // abstention by thresholding the same raw score or spread a second time.
     let suspected_ai = matches!(ai_report.verdict, AiVerdict::LikelyAi | AiVerdict::Suspicious)
-        || ensemble_suspected
         || dwtdct_watermark.is_some()
-        || !extended_platforms.is_empty()
-        || ai_report
-            .neural_result
-            .as_ref()
-            .is_some_and(|n| n.ai_probability >= 0.65);
+        || !extended_platforms.is_empty();
 
     let has_edits_or_reencode = transmission.likely_reencoded
         || container
@@ -3702,6 +3595,8 @@ fn compute_verdict_and_summary(
         AuthenticityVerdict::AiGeneratedConfirmed
     } else if suspected_ai {
         AuthenticityVerdict::AiOrSyntheticSuspected
+    } else if ai_report.verdict == AiVerdict::Inconclusive {
+        AuthenticityVerdict::Inconclusive
     } else if has_edits_or_reencode || med_count == 1 {
         AuthenticityVerdict::EditedOrReencoded
     } else if has_authentic_provenance {
@@ -3727,9 +3622,8 @@ fn compute_verdict_and_summary(
             EnsembleRecommendationKind::FullImageAiGenerated => {
                 risk = risk.max(ens.effective_ai_probability * 82.0);
             }
-            EnsembleRecommendationKind::ModelDisagreementReview => {
-                risk = risk.max(ens.effective_ai_probability * 75.0);
-            }
+            EnsembleRecommendationKind::ModelDisagreementReview
+            | EnsembleRecommendationKind::Inconclusive => {}
             EnsembleRecommendationKind::SuspiciousSynthetic => {
                 risk = risk.max(ens.effective_ai_probability * 68.0);
             }
@@ -3750,99 +3644,58 @@ fn compute_verdict_and_summary(
         };
         risk = risk.max(pixel_risk.min(48.0));
     }
-    if matches!(verdict, AuthenticityVerdict::EditedOrReencoded) {
+    if matches!(verdict, AuthenticityVerdict::EditedOrReencoded)
+        || (verdict == AuthenticityVerdict::Inconclusive && (has_edits_or_reencode || med_count == 1))
+    {
         risk = risk.max(28.0);
-    } else if matches!(verdict, AuthenticityVerdict::InsufficientMetadata) {
+    } else if matches!(verdict, AuthenticityVerdict::InsufficientMetadata | AuthenticityVerdict::Inconclusive) {
         risk = risk.max(20.0);
     } else if matches!(verdict, AuthenticityVerdict::AuthenticConsistent) {
         risk = risk.min(18.0);
     }
     let overall_risk_score = risk.clamp(0.0, 100.0);
 
-    let local_faceswap_ens = neural_ensemble
-        .filter(|e| e.recommendation == EnsembleRecommendationKind::LocalFaceSwapOrInpaint);
-
-    let (summary_zh, summary_en) = if let Some(ens) = local_faceswap_ens {
-        (
+    let (summary_zh, summary_en) = match verdict {
+        AuthenticityVerdict::TamperedOrContradictory => (
             format!(
-                "多模型人脸/局部联合复核检出高度疑似局部换脸或局部 AI 重绘（局部/人脸有效风险 {:.0}% vs 背景共识 {:.0}%，对比反差 {:.0}%，综合风险分 {:.0}/100），建议优先查看神经局部热力图与交叉矛盾明细。",
-                ens.effective_ai_probability * 100.0,
-                ens.background_consensus_prob * 100.0,
-                ens.local_vs_bg_delta * 100.0,
-                overall_risk_score
+                "综合 8 维离线取证检出 {} 项高危矛盾与 {} 项中度异常，综合风险分 {:.0}/100，建议重点核查交叉矛盾列表与画布定位视图。",
+                high_count, med_count, overall_risk_score
             ),
             format!(
-                "Multi-model face/local ensemble flagged suspected local face-swap or AI inpainting ({:.0}% local/face risk vs {:.0}% background, delta {:.0}%, overall risk {:.0}/100); inspect the neural local heatmap and cross-check findings.",
-                ens.effective_ai_probability * 100.0,
-                ens.background_consensus_prob * 100.0,
-                ens.local_vs_bg_delta * 100.0,
-                overall_risk_score
+                "8-pillar offline forensics flagged {} high and {} medium contradiction(s) (risk {:.0}/100); review the cross-check table and visual overlays.",
+                high_count, med_count, overall_risk_score
             ),
-        )
-    } else {
-        match verdict {
-            AuthenticityVerdict::TamperedOrContradictory => (
-                format!(
-                    "综合 8 维离线取证检出 {} 项高危矛盾与 {} 项中度异常，综合风险分 {:.0}/100，建议重点核查交叉矛盾列表与画布定位视图。",
-                    high_count, med_count, overall_risk_score
-                ),
-                format!(
-                    "8-pillar offline forensics flagged {} high and {} medium contradiction(s) (risk {:.0}/100); review the cross-check table and visual overlays.",
-                    high_count, med_count, overall_risk_score
-                ),
-            ),
-            AuthenticityVerdict::AiGeneratedConfirmed => (
-                format!(
-                    "命中可核验的 AI 生成硬证据或强指纹（AI 倾向 {:.0}%），且未发现伪装相机元数据的对抗矛盾。",
-                    ai_report.confidence
-                ),
-                format!(
-                    "Verifiable AI generation metadata, credentials, or strong watermark detected ({:.0}% AI confidence) with no conflicting camera spoofing.",
-                    ai_report.confidence
-                ),
-            ),
-            AuthenticityVerdict::AiOrSyntheticSuspected => {
-                if let Some(ens) = neural_ensemble.filter(|e| {
-                    e.recommendation == EnsembleRecommendationKind::ModelDisagreementReview
-                }) {
-                    (
-                        format!(
-                            "多模型神经联合复核存在显著架构或视角分歧（跨度 {:.0}%），高召回专精模型发出预警（有效风险 {:.0}%），建议结合画布热力图与逐模型明细人工复核。",
-                            ens.max_model_spread * 100.0,
-                            ens.effective_ai_probability * 100.0
-                        ),
-                        format!(
-                            "Multi-model ensemble shows significant disagreement ({:.0}% spread) with a high-recall specialist alert ({:.0}% effective risk); inspect visual overlays and per-model results.",
-                            ens.max_model_spread * 100.0,
-                            ens.effective_ai_probability * 100.0
-                        ),
-                    )
-                } else {
-                    (
-                        format!(
-                            "虽未命中硬性生成凭据，但频谱、水印、平台特征或神经网络模型指向疑似 AI 合成（参考倾向 {:.0}%），建议结合画布进一步复核。",
-                            ai_report.confidence
-                        ),
-                        format!(
-                            "No hard AI credential found, yet spectral, watermark, platform, or neural signals indicate suspected AI/synthetic origin ({:.0}%).",
-                            ai_report.confidence
-                        ),
-                    )
-                }
+        ),
+        AuthenticityVerdict::AiGeneratedConfirmed => (
+            "检出 AI 生成标识、内容凭据或强指纹，请查看对应的来源记录。".to_owned(),
+            "AI generation metadata, credentials or a strong fingerprint were detected. Review the source records.".to_owned(),
+        ),
+        AuthenticityVerdict::Inconclusive => (
+            ai_report.summary_zh.clone(),
+            ai_report.summary_en.clone(),
+        ),
+        AuthenticityVerdict::AiOrSyntheticSuspected => {
+            if matches!(ai_report.verdict, AiVerdict::LikelyAi | AiVerdict::Suspicious) {
+                (ai_report.summary_zh.clone(), ai_report.summary_en.clone())
+            } else {
+                (
+                    "检测到可能的水印或平台标识，请核对来源和原始文件。".into(),
+                    "Possible watermark or platform marker found. Check the source and original file.".into(),
+                )
             }
-            AuthenticityVerdict::EditedOrReencoded => (
-                "检测到后期修图软件记录、尺寸改动或二次转码特征，未发现恶意伪造级高危矛盾。".to_owned(),
-                "Post-processing software traces, dimension edits, or re-encoding detected without high-severity tampering contradictions.".to_owned(),
-            ),
-            AuthenticityVerdict::AuthenticConsistent => (
-                "文件魔数、元数据、编码指纹与局部像素分布相互一致，未检出明显篡改或 AI 合成特征。".to_owned(),
-                "Magic bytes, metadata, codec fingerprint, and pixel forensics are mutually consistent with no tampering or AI indicators.".to_owned(),
-            ),
-            AuthenticityVerdict::InsufficientMetadata => (
-                "文件缺少 EXIF、XMP 与 C2PA 溯源凭据，已基于编码与像素取证完成基础扫描，建议结合原图与画布热力图复核。".to_owned(),
-                "EXIF, XMP, and C2PA provenance metadata are absent; baseline pixel and codec checks completed, visual review advised.".to_owned(),
-            ),
         }
+        AuthenticityVerdict::EditedOrReencoded => (
+            "检测到后期修图软件记录、尺寸改动或二次转码特征，未发现恶意伪造级高危矛盾。".to_owned(),
+            "Post-processing software traces, dimension edits, or re-encoding detected without high-severity tampering contradictions.".to_owned(),
+        ),
+        AuthenticityVerdict::AuthenticConsistent => (
+            "文件魔数、元数据、编码指纹与局部像素分布相互一致，未检出明显篡改或 AI 合成特征。".to_owned(),
+            "Magic bytes, metadata, codec fingerprint, and pixel forensics are mutually consistent with no tampering or AI indicators.".to_owned(),
+        ),
+        AuthenticityVerdict::InsufficientMetadata => (
+            "文件缺少 EXIF、XMP 与 C2PA 溯源凭据，已基于编码与像素取证完成基础扫描，建议结合原图与画布热力图复核。".to_owned(),
+            "EXIF, XMP, and C2PA provenance metadata are absent; baseline pixel and codec checks completed, visual review advised.".to_owned(),
+        ),
     };
 
     let caveat_zh = "本报告严格区分“硬证据（可核验）”“强指纹特征”与“概率推断（需复核）”。社交平台转发、二次压缩或主动清除元数据会弱化取证信号，概率类结果仅供辅助研判。".to_owned();
@@ -3982,7 +3835,7 @@ fn orchestrate_report(
     raw_bytes: &[u8],
     pixel_buf: Option<&RgbaImageBuffer>,
     png_doc: Option<&PngDocument>,
-    ai_report: AiDetectionReport,
+    mut ai_report: AiDetectionReport,
     mut file_ctx: FileContextHint,
     ela_quality: u8,
     ela_scale: f32,
@@ -4052,6 +3905,14 @@ fn orchestrate_report(
     let (timeline, timeline_anomalies) =
         build_timeline(&container, &c2pa_full, png_time_iso.as_deref(), &file_ctx);
     let transmission = build_transmission_path(&container, &file_ctx, image_width, image_height);
+    let screenshot_hint = transmission
+        .suspected_platforms
+        .iter()
+        .any(|p| p.name == SCREENSHOT_PLATFORM)
+        || has_screenshot_metadata(&container);
+    if screenshot_hint {
+        note_screenshot_hint(&mut ai_report);
+    }
 
     let mut report = AuthenticityReport {
         verdict: AuthenticityVerdict::InsufficientMetadata,
@@ -4176,8 +4037,9 @@ pub fn fuse_authenticity_neural(report: &mut AuthenticityReport, neural: NeuralM
 /// statuses, local face-swap cross-check finding (`LOCAL_NEURAL_FACESWAP_CONTRAST`), and summary.
 pub fn fuse_authenticity_ensemble(
     report: &mut AuthenticityReport,
-    ensemble: NeuralEnsembleReport,
+    mut ensemble: NeuralEnsembleReport,
 ) {
+    contextualize_ensemble(&report.ai_report, &mut ensemble);
     let (model_id, model_name) = if ensemble.model_entries.len() == 1 {
         (
             ensemble.model_entries[0].model_id.clone(),
@@ -4189,8 +4051,14 @@ pub fn fuse_authenticity_ensemble(
             format!("多模型联合复核 ({} 模型)", ensemble.model_entries.len()),
         )
     };
-    let ai_prob = if ensemble.effective_ai_probability.is_finite() {
-        ensemble.effective_ai_probability.clamp(0.0, 1.0)
+    // With one model, display the same raw whole-image score as standalone
+    // inference, even for a face specialist excluded from whole-image voting.
+    let score = match ensemble.model_entries.as_slice() {
+        [only] => only.global_ai_prob,
+        _ => ensemble.effective_ai_probability,
+    };
+    let ai_prob = if score.is_finite() {
+        score.clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -4209,7 +4077,7 @@ pub fn fuse_authenticity_ensemble(
         inference_ms: ensemble.total_inference_ms,
     };
 
-    fuse_authenticity_neural(report, synthesized);
+    fuse_neural_assessment(&mut report.ai_report, synthesized, Some(&ensemble));
     report.neural_ensemble = Some(ensemble);
     recompute_derived_layers(report);
 }
@@ -4646,7 +4514,9 @@ pub fn export_authenticity_report_html(
         AuthenticityVerdict::AiGeneratedConfirmed | AuthenticityVerdict::AiOrSyntheticSuspected => {
             "verdict-ai"
         }
-        AuthenticityVerdict::EditedOrReencoded | AuthenticityVerdict::InsufficientMetadata => {
+        AuthenticityVerdict::EditedOrReencoded
+        | AuthenticityVerdict::Inconclusive
+        | AuthenticityVerdict::InsufficientMetadata => {
             "verdict-warn"
         }
     };
@@ -4789,7 +4659,7 @@ th {{ background: #f8fafc; color: #334155; font-weight: 700; }}
     <span>真实格式：{fmt} ({mime})</span>
     <span>分辨率：{w} x {h}</span>
     <span>文件大小：{size} 字节</span>
-    <span>AI 倾向：{ai_verdict} ({ai_conf:.0}%)</span>
+    <span>AI 检测：{ai_verdict}</span>
     <span>C2PA 状态：{c2pa_status}</span>
   </div>
   <div class="caveat">{caveat}</div>
@@ -4809,7 +4679,6 @@ th {{ background: #f8fafc; color: #334155; font-weight: 700; }}
             .file_size
             .unwrap_or(report.container.magic.boundary.actual_file_size as u64),
         ai_verdict = html_escape(report.ai_report.verdict.label_zh()),
-        ai_conf = report.ai_report.confidence,
         c2pa_status = html_escape(report.c2pa_full.hash_status.label_zh()),
         caveat = html_escape(&report.caveat_zh),
     );
@@ -4883,11 +4752,12 @@ th {{ background: #f8fafc; color: #334155; font-weight: 700; }}
     // Multi-Model Neural Ensemble Summary & Per-Model Comparison Table
     if let Some(ens) = &report.neural_ensemble {
         let ens_cls = match ens.recommendation {
+            EnsembleRecommendationKind::FullImageAiGenerated => "sev-high",
             EnsembleRecommendationKind::LocalFaceSwapOrInpaint
-            | EnsembleRecommendationKind::FullImageAiGenerated => "sev-high",
-            EnsembleRecommendationKind::ModelDisagreementReview
             | EnsembleRecommendationKind::SuspiciousSynthetic => "sev-med",
-            EnsembleRecommendationKind::ConsistentAuthentic => "sev-low",
+            EnsembleRecommendationKind::ModelDisagreementReview
+            | EnsembleRecommendationKind::Inconclusive
+            | EnsembleRecommendationKind::ConsistentAuthentic => "sev-low",
         };
         let face_str = match ens.face_consensus_prob {
             Some(fc) => format!("{:.1}%（{} 处人脸）", fc * 100.0, ens.detected_faces.len()),
@@ -4895,10 +4765,9 @@ th {{ background: #f8fafc; color: #334155; font-weight: 700; }}
         };
         let _ = write!(
             html,
-            "<section class=\"section\"><h2>多模型神经联合复核与局部/人脸对比</h2><div class=\"callout {ens_cls}\"><div class=\"callout-title\">{title} · 推荐置信度 {conf:.0}%</div><div style=\"font-size:13px;\">{reason}</div>",
+            "<section class=\"section\"><h2>多模型神经联合复核与局部/人脸对比</h2><div class=\"callout {ens_cls}\"><div class=\"callout-title\">{title}</div><div style=\"font-size:13px;\">{reason}</div>",
             ens_cls = ens_cls,
             title = html_escape(&ens.title_zh),
-            conf = ens.recommended_confidence,
             reason = html_escape(&ens.reason_zh),
         );
         if let Some(note) = &ens.disagreement_note_zh {
@@ -4910,8 +4779,7 @@ th {{ background: #f8fafc; color: #334155; font-weight: 700; }}
         }
         let _ = write!(
             html,
-            "</div><div class=\"meta-strip\" style=\"margin-bottom:12px;\"><span>有效 AI/伪造倾向：{:.1}%</span><span>全图加权共识：{:.1}%</span><span>人脸区域共识：{}</span><span>局部峰值：{:.1}%</span><span>背景中位共识：{:.1}%</span><span>局部与背景反差：{:.1}%</span><span>最大模型分歧：{:.1}%</span><span>总耗时：{} ms</span></div>",
-            ens.effective_ai_probability * 100.0,
+            "</div><div class=\"meta-strip\" style=\"margin-bottom:12px;\"><span>全图加权分数：{:.1}%</span><span>人脸区域共识：{}</span><span>局部峰值：{:.1}%</span><span>背景中位共识：{:.1}%</span><span>局部与背景反差：{:.1}%</span><span>全图原始分差：{:.1} 个百分点</span><span>总耗时：{} ms</span></div>",
             ens.global_consensus_prob * 100.0,
             html_escape(&face_str),
             ens.local_peak_prob * 100.0,
@@ -4921,15 +4789,14 @@ th {{ background: #f8fafc; color: #334155; font-weight: 700; }}
             ens.total_inference_ms,
         );
         if !ens.model_entries.is_empty() {
-            html.push_str("<table><thead><tr><th>模型名称</th><th>专长定位</th><th>全图</th><th>人脸峰值</th><th>局部峰值</th><th>背景中位</th><th>反差</th><th>综合评分</th><th>三分类 (AI/换脸/实拍)</th><th>结论</th><th>耗时</th></tr></thead><tbody>");
+            html.push_str("<table><thead><tr><th>模型名称</th><th>专长定位</th><th>全图</th><th>人脸峰值</th><th>局部峰值</th><th>背景中位</th><th>反差</th><th>全图三分类 (AI/换脸/实拍)</th><th>说明</th><th>耗时</th></tr></thead><tbody>");
             for m in &ens.model_entries {
                 let face_cell = m
                     .face_max_prob
                     .map(|p| format!("{:.1}%", p * 100.0))
                     .unwrap_or_else(|| "-".to_owned());
                 let tc_cell = m
-                    .three_class_face
-                    .or(m.three_class)
+                    .three_class
                     .map(|tc| {
                         format!(
                             "{:.0}% / {:.0}% / {:.0}%",
@@ -4939,14 +4806,9 @@ th {{ background: #f8fafc; color: #334155; font-weight: 700; }}
                         )
                     })
                     .unwrap_or_else(|| "-".to_owned());
-                let row_cls = if m.effective_prob >= 0.65 {
-                    " class=\"row-anom\""
-                } else {
-                    ""
-                };
                 let _ = write!(
                     html,
-                    "<tr{row_cls}><td>{}</td><td>{}</td><td>{:.1}%</td><td>{}</td><td>{:.1}%</td><td>{:.1}%</td><td>{:.1}%</td><td>{:.1}%</td><td>{}</td><td>{}</td><td>{} ms</td></tr>",
+                    "<tr><td>{}</td><td>{}</td><td>{:.1}%</td><td>{}</td><td>{:.1}%</td><td>{:.1}%</td><td>{:.1}%</td><td>{}</td><td>{}</td><td>{} ms</td></tr>",
                     html_escape(&m.model_name),
                     html_escape(&m.specialty_zh),
                     m.global_ai_prob * 100.0,
@@ -4954,7 +4816,6 @@ th {{ background: #f8fafc; color: #334155; font-weight: 700; }}
                     m.local_max_prob * 100.0,
                     m.background_median_prob * 100.0,
                     m.local_vs_bg_delta * 100.0,
-                    m.effective_prob * 100.0,
                     html_escape(&tc_cell),
                     html_escape(&m.verdict_zh),
                     m.inference_ms,

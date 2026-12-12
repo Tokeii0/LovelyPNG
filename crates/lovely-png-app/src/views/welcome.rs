@@ -559,6 +559,23 @@ pub fn render_welcome_view(
                 ),
         );
 
+    gallery_header = gallery_header.child(
+        crate::components::compact_button_with_icon(
+            "welcome-batch",
+            IconName::Layers,
+            tr(lang, "批量鉴定与图片关系", "Batch analysis & image links"),
+            crate::components::ButtonVariant::SoftAccent,
+            false,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.store.update(cx, |store, cx| {
+                store.open_authenticity_modal(crate::state::AuthenticityModalTab::Batch);
+                cx.notify();
+            });
+        })),
+    );
+
     if has_tabs {
         let back_group: SharedString = "welcome-back-grp".into();
         gallery_header = gallery_header.child(

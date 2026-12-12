@@ -100,6 +100,7 @@ fn ai_verdict_palette(verdict: AiVerdict, theme: &ThemeColors) -> (Hsla, Hsla, I
         AiVerdict::ConfirmedAi => (theme.danger_soft, theme.danger, IconName::AlertTriangle),
         AiVerdict::LikelyAi => (theme.warning_soft, theme.warning, IconName::AlertTriangle),
         AiVerdict::Suspicious => (theme.indigo_soft, theme.indigo, IconName::Info),
+        AiVerdict::Inconclusive => (theme.info_soft, theme.info, IconName::Info),
         AiVerdict::LikelyOrganic => (theme.success_soft, theme.success, IconName::CheckCircle),
     }
 }
@@ -172,7 +173,7 @@ fn authenticity_verdict_palette(
             (theme.warning_soft, theme.warning, IconName::AlertTriangle)
         }
         AuthenticityVerdict::EditedOrReencoded => (theme.info_soft, theme.info, IconName::Edit3),
-        AuthenticityVerdict::InsufficientMetadata => {
+        AuthenticityVerdict::Inconclusive | AuthenticityVerdict::InsufficientMetadata => {
             (theme.slate_badge_bg, theme.slate_badge_fg, IconName::Info)
         }
     }
@@ -274,8 +275,8 @@ fn ensemble_recommendation_palette(
         EnsembleRecommendationKind::FullImageAiGenerated => {
             (theme.indigo_soft, theme.indigo, IconName::Sparkles)
         }
-        EnsembleRecommendationKind::ModelDisagreementReview => {
-            (theme.warning_soft, theme.warning, IconName::AlertTriangle)
+        EnsembleRecommendationKind::Inconclusive | EnsembleRecommendationKind::ModelDisagreementReview => {
+            (theme.info_soft, theme.info, IconName::Info)
         }
         EnsembleRecommendationKind::SuspiciousSynthetic => {
             (theme.warning_soft, theme.warning, IconName::AlertTriangle)
@@ -287,12 +288,16 @@ fn ensemble_recommendation_palette(
 }
 
 /// Concise localized badge label for an [`EnsembleRecommendationKind`] inside narrow drawer chips.
-fn ensemble_recommendation_short_label(kind: EnsembleRecommendationKind, lang: Lang) -> &'static str {
+fn ensemble_recommendation_short_label(
+    kind: EnsembleRecommendationKind,
+    lang: Lang,
+) -> &'static str {
     match kind {
         EnsembleRecommendationKind::LocalFaceSwapOrInpaint => {
-            tr(lang, "局部换脸 / 重绘", "Local Face-Swap")
+            tr(lang, "局部异常 · 复核", "Local Anomaly")
         }
-        EnsembleRecommendationKind::FullImageAiGenerated => tr(lang, "全图 AI 生成", "Full-Image AI"),
+        EnsembleRecommendationKind::FullImageAiGenerated => tr(lang, "倾向全图生成", "Likely Full-Image AI"),
+        EnsembleRecommendationKind::Inconclusive => tr(lang, "无法判断", "Inconclusive"),
         EnsembleRecommendationKind::ModelDisagreementReview => {
             tr(lang, "模型分歧 · 复核", "Model Disagreement")
         }
@@ -300,7 +305,7 @@ fn ensemble_recommendation_short_label(kind: EnsembleRecommendationKind, lang: L
             tr(lang, "中度疑似合成", "Suspicious Synthetic")
         }
         EnsembleRecommendationKind::ConsistentAuthentic => {
-            tr(lang, "多模型一致实拍", "Consistent Authentic")
+            tr(lang, "未见明确信号", "No Clear Signal")
         }
     }
 }
@@ -512,7 +517,10 @@ fn onnx_preset_meta_subline(preset: AiModelPreset, lang: Lang) -> String {
 }
 
 /// Short localized card title & subtitle for each of the 7 ONNX presets.
-fn onnx_preset_chip_labels(preset: AiModelPreset, lang: Lang) -> (&'static str, &'static str) {
+pub(super) fn onnx_preset_chip_labels(
+    preset: AiModelPreset,
+    lang: Lang,
+) -> (&'static str, &'static str) {
     match preset {
         AiModelPreset::Frontier2026Fp16 => (
             tr(lang, "Frontier 2026", "Frontier 2026"),
@@ -943,6 +951,7 @@ struct RenderTabSnapshot {
     ai_model_preset: AiModelPreset,
     ai_use_cn_mirror: bool,
     ai_tta_enabled: bool,
+    ai_backend: onnx_ai::InferenceBackend,
     ai_custom_model_path: Option<PathBuf>,
     ai_custom_logit_index: usize,
     ai_model_download_state: AiModelDownloadState,
@@ -7962,74 +7971,11 @@ impl ExpertInspectorView {
         lang: Lang,
         theme: &ThemeColors,
     ) -> Div {
-        let eff = entry.effective_prob.clamp(0.0, 1.0);
-        let (verdict_pill_bg, verdict_pill_fg, verdict_pill_short) = if let Some(fp) =
-            entry.face_max_prob
-        {
-            if fp >= 0.65 && entry.background_median_prob <= 0.45 && (fp - entry.background_median_prob) >= 0.22 {
-                (
-                    theme.danger_soft,
-                    theme.danger,
-                    match lang {
-                        Lang::Zh => format!("人脸高危 {:.0}%", fp * 100.0),
-                        Lang::En => format!("Face {:.0}%", fp * 100.0),
-                    },
-                )
-            } else if eff >= 0.72 {
-                (
-                    theme.danger_soft,
-                    theme.danger,
-                    match lang {
-                        Lang::Zh => format!("高危 AI {:.0}%", eff * 100.0),
-                        Lang::En => format!("High AI {:.0}%", eff * 100.0),
-                    },
-                )
-            } else if eff >= 0.45 {
-                (
-                    theme.warning_soft,
-                    theme.warning,
-                    match lang {
-                        Lang::Zh => format!("疑似 {:.0}%", eff * 100.0),
-                        Lang::En => format!("Suspect {:.0}%", eff * 100.0),
-                    },
-                )
-            } else {
-                (
-                    theme.success_soft,
-                    theme.success,
-                    match lang {
-                        Lang::Zh => format!("偏向实拍 {:.0}%", eff * 100.0),
-                        Lang::En => format!("Real {:.0}%", eff * 100.0),
-                    },
-                )
-            }
-        } else if eff >= 0.72 {
-            (
-                theme.danger_soft,
-                theme.danger,
-                match lang {
-                    Lang::Zh => format!("高危 AI {:.0}%", eff * 100.0),
-                    Lang::En => format!("High AI {:.0}%", eff * 100.0),
-                },
-            )
-        } else if eff >= 0.45 {
-            (
-                theme.warning_soft,
-                theme.warning,
-                match lang {
-                    Lang::Zh => format!("疑似 {:.0}%", eff * 100.0),
-                    Lang::En => format!("Suspect {:.0}%", eff * 100.0),
-                },
-            )
-        } else {
-            (
-                theme.success_soft,
-                theme.success,
-                match lang {
-                    Lang::Zh => format!("偏向实拍 {:.0}%", eff * 100.0),
-                    Lang::En => format!("Real {:.0}%", eff * 100.0),
-                },
-            )
+        let verdict_pill_bg = theme.slate_badge_bg;
+        let verdict_pill_fg = theme.slate_badge_fg;
+        let verdict_pill_short = match lang {
+            Lang::Zh => format!("全图分数 {:.0}%", entry.global_ai_prob * 100.0),
+            Lang::En => format!("Global {:.0}%", entry.global_ai_prob * 100.0),
         };
 
         let specialty_text = match lang {
@@ -8125,13 +8071,7 @@ impl ExpertInspectorView {
             .rounded(px(8.0))
             .bg(theme.subcard_bg)
             .border_1()
-            .border_color(if eff >= 0.72 {
-                theme.danger.opacity(if theme.is_dark { 0.34 } else { 0.22 })
-            } else if eff >= 0.45 {
-                theme.warning.opacity(if theme.is_dark { 0.32 } else { 0.22 })
-            } else {
-                theme.border_subtle
-            })
+            .border_color(theme.border_subtle)
             .child(
                 div()
                     .flex()
@@ -8211,7 +8151,7 @@ impl ExpertInspectorView {
             )
     }
 
-    /// Renders the compact 1-card 「多模型联合推荐答案」 banner at the top of `AuthenticitySubTab::Overview`
+    /// Renders the ensemble review at the top of `AuthenticitySubTab::Overview`
     /// when a multi-model ensemble result is available.
     fn render_overview_ensemble_banner(
         &self,
@@ -8224,11 +8164,11 @@ impl ExpertInspectorView {
         let (ens_bg, ens_fg, ens_icon) =
             ensemble_recommendation_palette(ens.recommendation, theme);
         let short_badge = ensemble_recommendation_short_label(ens.recommendation, lang);
-        let conf_pct = ens.recommended_confidence.clamp(0.0, 100.0);
+        let spread = ens.max_model_spread * 100.0;
         let overlay_active = active_overlay == ForensicCanvasOverlay::NeuralLocal;
         let title = match lang {
-            Lang::Zh => format!("推荐答案：{}", ens.title_zh),
-            Lang::En => format!("Recommended: {}", ens.title_en),
+            Lang::Zh => ens.title_zh.clone(),
+            Lang::En => ens.title_en.clone(),
         };
 
         let mut metrics_strip = div()
@@ -8301,7 +8241,7 @@ impl ExpertInspectorView {
 
         drawer_section(theme)
             .child(drawer_section_header(
-                tr(lang, "多模型联合推荐答案", "Multi-Model Ensemble Verdict"),
+                tr(lang, "多模型联合复核", "Multi-Model Ensemble Verdict"),
                 Some(
                     match lang {
                         Lang::Zh => format!("{} 款模型", ens.model_entries.len()),
@@ -8356,8 +8296,8 @@ impl ExpertInspectorView {
                             .child(
                                 pill_badge(
                                     match lang {
-                                        Lang::Zh => format!("置信度 {conf_pct:.0}%"),
-                                        Lang::En => format!("Conf {conf_pct:.0}%"),
+                                        Lang::Zh => format!("分差 {spread:.0} 点"),
+                                        Lang::En => format!("Spread {spread:.0} pts"),
                                     },
                                     theme.card_bg.opacity(if theme.is_dark { 0.78 } else { 0.92 }),
                                     ens_fg,
@@ -8435,6 +8375,54 @@ impl ExpertInspectorView {
                             ),
                     ),
             )
+    }
+
+    fn render_region_impact_entry(
+        &self,
+        show_hint: bool,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .w_full()
+            .min_w_0()
+            .child(
+                compact_button_with_icon(
+                    "v2-auth-region-impact",
+                    IconName::Scan,
+                    tr(
+                        lang,
+                        "哪些区域影响了 AI 分数？",
+                        "Which areas affect the AI score?",
+                    ),
+                    ButtonVariant::SoftAccent,
+                    false,
+                    theme,
+                )
+                .w_full()
+                .h(px(if show_hint { 32.0 } else { 26.0 }))
+                .overflow_hidden()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_authenticity_workbench(AuthenticityModalTab::RegionImpact, cx);
+                })),
+            )
+            .when(show_hint, |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(theme.text_secondary)
+                        .child(tr(
+                            lang,
+                            "逐块模糊图片副本，看看全图分数如何变化。",
+                            "See how the score changes as each area of a copy is blurred.",
+                        )),
+                )
+            })
     }
 
     /// Renders the Multi-Model Ensemble Action Bar, Recommended Consensus Answer Card, and
@@ -8658,8 +8646,8 @@ impl ExpertInspectorView {
                             .min_w_0()
                             .child(tr(
                                 lang,
-                                "一键下载推荐组合 (FLUX.2 + 换脸 + 人脸定位)",
-                                "Download Recommended Bundle (FLUX.2 + Face + YuNet)",
+                                "下载推荐组合（Frontier、CommunityForensics、Deepfake v2、YuNet）",
+                                "Download Bundle (Frontier, CommunityForensics, Deepfake v2, YuNet)",
                             )),
                     ),
             );
@@ -8811,6 +8799,9 @@ impl ExpertInspectorView {
         }
 
         let mut sec = drawer_section(theme)
+            .when(runtime_ok && cached_count > 0, |el| {
+                el.child(self.render_region_impact_entry(true, lang, theme, cx))
+            })
             .child(drawer_section_header(
                 tr(lang, "多模型联合复核引擎", "Multi-Model Ensemble Engine"),
                 header_meta,
@@ -8823,7 +8814,7 @@ impl ExpertInspectorView {
             let (ens_bg, ens_fg, ens_icon) =
                 ensemble_recommendation_palette(ens.recommendation, theme);
             let short_badge = ensemble_recommendation_short_label(ens.recommendation, lang);
-            let conf_pct = ens.recommended_confidence.clamp(0.0, 100.0);
+            let spread = ens.max_model_spread * 100.0;
             let overlay_active = snap.forensic_overlay == ForensicCanvasOverlay::NeuralLocal;
 
             let face_metric_val = ens
@@ -8990,8 +8981,8 @@ impl ExpertInspectorView {
                         .child(
                             pill_badge(
                                 match lang {
-                                    Lang::Zh => format!("置信度 {conf_pct:.0}%"),
-                                    Lang::En => format!("Conf {conf_pct:.0}%"),
+                                    Lang::Zh => format!("分差 {spread:.0} 点"),
+                                    Lang::En => format!("Spread {spread:.0} pts"),
                                 },
                                 theme.card_bg.opacity(if theme.is_dark { 0.78 } else { 0.92 }),
                                 ens_fg,
@@ -9011,8 +9002,8 @@ impl ExpertInspectorView {
                         .w_full()
                         .min_w_0()
                         .child(match lang {
-                            Lang::Zh => format!("推荐答案：{}", ens.title_zh),
-                            Lang::En => format!("Recommended: {}", ens.title_en),
+                            Lang::Zh => ens.title_zh.clone(),
+                            Lang::En => ens.title_en.clone(),
                         }),
                 )
                 .child(metrics_2x2)
@@ -9170,7 +9161,143 @@ impl ExpertInspectorView {
         sec
     }
 
-    /// Renders the upgraded 7-preset 「离线 ONNX 神经模型」 section inside `AuthenticitySubTab::AiModels`.
+    fn render_inference_backend(
+        &self,
+        snap: &RenderTabSnapshot,
+        lang: Lang,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        use onnx_ai::InferenceBackend::{Auto, Cpu, Cuda, DirectMl};
+        let selected = snap.ai_backend;
+        let downloading = snap.ai_model_download_state.is_downloading();
+        let busy = downloading
+            || snap
+                .authenticity_cache
+                .as_ref()
+                .is_some_and(|c| c.neural_running || c.ensemble_running);
+        let mut choices = div().flex().flex_wrap().gap(px(4.0)).w_full();
+        for (id, backend) in [
+            ("ai-engine-auto", Auto),
+            ("ai-engine-cpu", Cpu),
+            ("ai-engine-cuda", Cuda),
+            ("ai-engine-dml", DirectMl),
+        ] {
+            let active = selected == backend;
+            let text = if backend == Auto {
+                tr(lang, "自动", "Auto")
+            } else {
+                backend.label()
+            };
+            let chip = div()
+                .id(id)
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .py(px(5.0))
+                .px(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .bg(if active {
+                    theme.accent_soft
+                } else {
+                    theme.subcard_bg
+                })
+                .border_color(if active {
+                    theme.accent_border
+                } else {
+                    theme.border_subtle
+                })
+                .text_color(if active {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                })
+                .font(ui_font_medium())
+                .text_size(px(11.0))
+                .whitespace_nowrap()
+                .child(text);
+            let hover = theme.surface_hover;
+            choices = choices.child(if busy || active {
+                chip
+            } else {
+                chip.cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |store, cx| {
+                            store.prefs.ai_backend = backend;
+                            store.persist_prefs();
+                            store
+                                .request_app_action(PendingAppAction::RunAuthenticityOnnxInference);
+                            cx.notify();
+                        });
+                    }))
+            });
+        }
+
+        let hint = match selected {
+            Auto if !Cuda.installed() && !DirectMl.installed() => tr(lang,
+                "当前使用 CPU。选择 CUDA 或 DirectML 可下载 GPU 运行库。",
+                "Using CPU. Select CUDA or DirectML to download a GPU runtime."),
+            Auto => tr(lang, "浮点模型优先使用 CUDA，其次 DirectML。内置 INT8 模型使用 CPU，可手动切换。",
+                "Prefer CUDA then DirectML for floating-point models. Built-in INT8 models use CPU unless overridden."),
+            Cpu => tr(lang,"仅使用 CPU，适合对比分数或节省显存。","Use CPU only to compare scores or save GPU memory."),
+            Cuda => tr(lang,"适用于 NVIDIA 显卡，需要 CUDA 12 和 cuDNN 9。不可用时回退到 CPU。",
+                "NVIDIA GPUs require CUDA 12 and cuDNN 9. Falls back to CPU if unavailable."),
+            DirectMl => tr(lang,"适用于支持 DirectX 12 的 NVIDIA、AMD 或 Intel 显卡。不可用时回退到 CPU。",
+                "For DirectX 12 GPUs from NVIDIA, AMD or Intel. Falls back to CPU if unavailable."),
+        };
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .font(ui_font_medium())
+                    .text_color(theme.text_primary)
+                    .text_size(px(11.5))
+                    .child(tr(lang, "推理后端", "Inference backend")),
+            )
+            .child(choices)
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .line_height(px(15.0))
+                    .text_color(theme.text_secondary)
+                    .child(hint),
+            );
+        if !selected.installed() && !busy {
+            let size = if selected == Cuda { "164 MB" } else { "12 MB" };
+            let name = selected.label();
+            let label = match lang {
+                Lang::Zh => format!("下载 {name} 运行库（{size}）"),
+                Lang::En => format!("Download {name} runtime ({size})"),
+            };
+            panel = panel.child(
+                rounded_button_with_icon(
+                    "ai-download-backend",
+                    IconName::Download,
+                    label,
+                    ButtonVariant::Secondary,
+                    false,
+                    theme,
+                )
+                .w_full()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.update(cx, |store, cx| {
+                        store.request_app_action(PendingAppAction::DownloadAiBackend(selected));
+                        cx.notify();
+                    });
+                })),
+            );
+        }
+        panel
+    }
+
+    /// Renders the offline classifier presets and their execution backend.
     fn render_onnx_model_section(
         &self,
         snap: &RenderTabSnapshot,
@@ -10100,13 +10227,15 @@ impl ExpertInspectorView {
                 header_meta,
                 theme,
             ))
+            .when(cfg!(all(windows, target_arch = "x86_64")), |section| {
+                section.child(self.render_inference_backend(snap, lang, theme, cx))
+            })
             .child(preset_grid)
             .child(meta_box)
             .child(toggles_row)
     }
 
-    /// Renders the dedicated crisp 「神经网络模型判定」 highlight strip cleanly separated from
-    /// the 4 traditional statistical bars below.
+    /// Renders the model scores separately from the statistical signals.
     fn render_neural_result_strip(
         &self,
         nr: &NeuralModelResult,
@@ -10116,7 +10245,7 @@ impl ExpertInspectorView {
         let ai_pct = (nr.ai_probability * 100.0).clamp(0.0, 100.0);
         let real_pct = (nr.real_probability * 100.0).clamp(0.0, 100.0);
         let ai_frac = nr.ai_probability.clamp(0.0, 1.0);
-        let fill_col = ai_score_bar_color(ai_pct, theme);
+        let fill_col = theme.info;
 
         let meta_line = match lang {
             Lang::Zh => format!(
@@ -10166,8 +10295,8 @@ impl ExpertInspectorView {
                                     .truncate()
                                     .child(tr(
                                         lang,
-                                        "神经网络模型判定",
-                                        "Neural Model Prediction",
+                                        "神经模型分数 · 仅供参考",
+                                        "Neural Model Scores · For Reference",
                                     )),
                             ),
                     )
@@ -10193,8 +10322,8 @@ impl ExpertInspectorView {
                             .text_color(fill_col)
                             .whitespace_nowrap()
                             .child(match lang {
-                                Lang::Zh => format!("AI 概率 {ai_pct:.1}%"),
-                                Lang::En => format!("AI {ai_pct:.1}%"),
+                                Lang::Zh => format!("合成分数 {ai_pct:.1}%"),
+                                Lang::En => format!("Synthetic {ai_pct:.1}%"),
                             }),
                     )
                     .child(
@@ -10204,8 +10333,8 @@ impl ExpertInspectorView {
                             .text_color(theme.text_secondary)
                             .whitespace_nowrap()
                             .child(match lang {
-                                Lang::Zh => format!("实拍/人类 {real_pct:.1}%"),
-                                Lang::En => format!("Real/Human {real_pct:.1}%"),
+                                Lang::Zh => format!("非合成分数 {real_pct:.1}%"),
+                                Lang::En => format!("Other {real_pct:.1}%"),
                             }),
                     ),
             )
@@ -10405,13 +10534,9 @@ impl ExpertInspectorView {
         } else if let Some(ref ens) = report.neural_ensemble {
             has_status_chip = true;
             let (_, ens_fg, _) = ensemble_recommendation_palette(ens.recommendation, theme);
-            let eff_pct = (ens.effective_ai_probability * 100.0).clamp(0.0, 100.0);
             status_chips = status_chips.child(
                 pill_badge(
-                    match lang {
-                        Lang::Zh => format!("多模型联合 {eff_pct:.0}%"),
-                        Lang::En => format!("Ensemble {eff_pct:.0}%"),
-                    },
+                    ensemble_recommendation_short_label(ens.recommendation, lang),
                     theme.card_bg.opacity(if theme.is_dark { 0.72 } else { 0.90 }),
                     ens_fg,
                 )
@@ -10434,7 +10559,7 @@ impl ExpertInspectorView {
             let ai_pct = (nr.ai_probability * 100.0).clamp(0.0, 100.0);
             status_chips = status_chips.child(
                 pill_badge(
-                    format!("ONNX AI {ai_pct:.0}%"),
+                    format!("ONNX {ai_pct:.0}%"),
                     theme.card_bg.opacity(if theme.is_dark { 0.72 } else { 0.90 }),
                     verdict_fg,
                 )
@@ -10580,11 +10705,28 @@ impl ExpertInspectorView {
             );
         }
 
+        let show_region_impact = active_subtab == AuthenticitySubTab::Overview
+            && (report.ai_report.neural_result.is_some() || report.neural_ensemble.is_some())
+            && onnx_ai::is_runtime_installed()
+            && !onnx_ai::cached_runnable_presets(snap.ai_custom_model_path.as_deref()).is_empty();
+
         drawer_section(theme)
             .child(hero_card)
             .child(caveat_row)
             .child(action_row)
+            .child(div().flex().w_full().gap(px(4.)).children([
+                ("auth-why", IconName::Info, tr(lang,"判定依据","Why?"), AuthenticityModalTab::Explanation),
+                ("auth-select", IconName::Scan, tr(lang,"框选截图","Select"), AuthenticityModalTab::Selection),
+                ("auth-votes", IconName::Layers, tr(lang,"共识热图","Votes"), AuthenticityModalTab::Consensus),
+            ].map(|(id, ico, title, tab)| {
+                compact_button_with_icon(id,ico,title,ButtonVariant::SoftAccent,false,theme)
+                    .px(px(3.)).flex_1().min_w_0()
+                    .on_click(cx.listener(move |this,_,_,cx| this.open_authenticity_workbench(tab,cx)))
+            })))
             .child(subtab_bar)
+            .when(show_region_impact, |el| {
+                el.child(self.render_region_impact_entry(false, lang, theme, cx))
+            })
     }
 
     /// Renders a single clickable pillar card in the 2×4 8-Dimension Forensic Checklist Grid.
@@ -12650,7 +12792,11 @@ impl ExpertInspectorView {
         let auth_report = &cache.report;
         let report = &auth_report.ai_report;
         let (ai_bg, ai_fg, ai_icon) = ai_verdict_palette(report.verdict, theme);
-        let conf_clamped = report.confidence.clamp(0.0, 100.0);
+        let score_label = if report.verdict == AiVerdict::Inconclusive {
+            "—".to_string()
+        } else {
+            format!("{:.0}%", report.confidence.clamp(0.0, 100.0))
+        };
 
         // 0. Multi-Model Ensemble Consensus & Per-Model Transparent Data Section
         let sec_ensemble = self.render_multi_model_ensemble_section(snap, cache, lang, theme, cx);
@@ -12668,7 +12814,7 @@ impl ExpertInspectorView {
         // 2. AI Signal Summary + Detected Tools + Extended Platforms + DWT-DCT Watermark
         let mut sec_ai_signals = drawer_section(theme).child(drawer_section_header(
             tr(lang, "AI 生成信号与水印", "AI Signals & Watermarks"),
-            Some(format!("{conf_clamped:.0}%").into()),
+            None,
             theme,
         ));
 
@@ -12723,7 +12869,7 @@ impl ExpertInspectorView {
                             .text_color(ai_fg)
                             .whitespace_nowrap()
                             .flex_shrink_0()
-                            .child(format!("{conf_clamped:.0}%")),
+                            .child(score_label),
                     ),
             );
 
@@ -13262,6 +13408,7 @@ impl Render for ExpertInspectorView {
                     ai_model_preset: store.prefs.ai_model_preset,
                     ai_use_cn_mirror: store.prefs.ai_use_cn_mirror,
                     ai_tta_enabled: store.prefs.ai_tta_enabled,
+                    ai_backend: store.prefs.ai_backend,
                     ai_custom_model_path: store.prefs.ai_custom_model_path.clone(),
                     ai_custom_logit_index: store.prefs.ai_custom_logit_index,
                     ai_model_download_state: store.prefs.ai_model_download_state.clone(),
@@ -13660,6 +13807,7 @@ mod tests {
             AiVerdict::ConfirmedAi,
             AiVerdict::LikelyAi,
             AiVerdict::Suspicious,
+            AiVerdict::Inconclusive,
             AiVerdict::LikelyOrganic,
         ];
         let auth_verdicts = [
@@ -13667,6 +13815,7 @@ mod tests {
             AuthenticityVerdict::AiGeneratedConfirmed,
             AuthenticityVerdict::TamperedOrContradictory,
             AuthenticityVerdict::AiOrSyntheticSuspected,
+            AuthenticityVerdict::Inconclusive,
             AuthenticityVerdict::EditedOrReencoded,
             AuthenticityVerdict::InsufficientMetadata,
         ];
@@ -13705,6 +13854,7 @@ mod tests {
             EnsembleRecommendationKind::LocalFaceSwapOrInpaint,
             EnsembleRecommendationKind::FullImageAiGenerated,
             EnsembleRecommendationKind::ModelDisagreementReview,
+            EnsembleRecommendationKind::Inconclusive,
             EnsembleRecommendationKind::SuspiciousSynthetic,
             EnsembleRecommendationKind::ConsistentAuthentic,
         ];
