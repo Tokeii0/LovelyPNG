@@ -11,6 +11,22 @@ crc32fast = "1.4"
 flate2 = "1.0"
 image = { version = "0.25.1", default-features = false, features = ["jpeg"] }
 lzma-rs = "0.3"
+# Pure-Rust ZXing port used for QR / Micro QR / rMQR / Data Matrix / Aztec / PDF417 / MaxiCode
+# and 1D barcode decoding. Only the decoders are enabled; no `image` crate or writer is pulled in.
+rxing = { version = "0.9.4", default-features = false, features = [
+    "decoders",
+    "aztec",
+    "datamatrix",
+    "maxicode",
+    "oned",
+    "pdf417",
+    "qrcode",
+    "encoding_rs",
+] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+
+[dev-dependencies]
+# The encoder is only needed to generate reference codes in tests.
+rxing = { version = "0.9.4", default-features = false, features = ["encoders", "qrcode", "datamatrix", "aztec"] }
