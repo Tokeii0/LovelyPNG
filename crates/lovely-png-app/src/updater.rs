@@ -970,7 +970,9 @@ pub fn download_release_asset(
         return Err("Release asset does not have a download URL.".to_string());
     }
 
-    let update_dir = std::env::temp_dir().join("LovelyPNG-update");
+    let update_dir = std::env::temp_dir()
+        .join("LovelyPNG-update")
+        .join(std::process::id().to_string());
     fs::create_dir_all(&update_dir)
         .map_err(|err| format!("Failed to create temporary update directory: {err}"))?;
 
@@ -1149,7 +1151,9 @@ pub fn launch_windows_self_update(downloaded_path: &Path) -> Result<SelfUpdateAc
         .map_err(|err| format!("Could not locate the running executable path: {err}"))?;
     let pid = std::process::id();
 
-    let update_dir = std::env::temp_dir().join("LovelyPNG-update");
+    let update_dir = std::env::temp_dir()
+        .join("LovelyPNG-update")
+        .join(std::process::id().to_string());
     fs::create_dir_all(&update_dir)
         .map_err(|err| format!("Failed to create temporary update directory: {err}"))?;
     let script_path = update_dir.join("apply_update.cmd");

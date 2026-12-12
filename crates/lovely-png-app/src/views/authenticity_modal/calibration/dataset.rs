@@ -141,6 +141,18 @@ impl Dataset {
 
     pub fn save(&self, previous: &Self) -> Result<(), String> {
         let path = dataset_path();
+        // Lock a stable sibling, not the JSON inode replaced by the atomic rename.
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let guard = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .map_err(|e| e.to_string())?;
+        guard.try_lock().map_err(|e| format!("Cannot lock feedback for writing: {e}"))?;
         if Self::read(&path)? != *previous {
             return Err("Feedback changed in another window".into());
         }
