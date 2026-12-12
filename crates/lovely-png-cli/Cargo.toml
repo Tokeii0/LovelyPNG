@@ -1,0 +1,25 @@
+[package]
+name = "lovely-png-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Headless command-line access to the LovelyPNG analysis engines"
+
+[[bin]]
+name = "lovelypng-cli"
+path = "src/main.rs"
+
+[dependencies]
+lovely-png-core = { path = "../lovely-png-core" }
+# Decodes JPEG, WebP, BMP, GIF and TIFF inputs; PNG goes through the core library's own decoder.
+image = { version = "0.25.1", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "bmp",
+    "gif",
+    "tiff",
+] }
+base64 = "0.22"
+serde_json = "1.0"

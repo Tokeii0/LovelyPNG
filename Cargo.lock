@@ -3048,6 +3048,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lovely-png-cli"
+version = "0.0.6"
+dependencies = [
+ "base64",
+ "image",
+ "lovely-png-core",
+ "serde_json",
+]
+
+[[package]]
 name = "lovely-png-core"
 version = "0.0.6"
 dependencies = [

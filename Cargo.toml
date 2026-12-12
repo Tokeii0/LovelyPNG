@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/lovely-png-core",
     "crates/lovely-png-app",
+    "crates/lovely-png-cli",
 ]
 
 [workspace.package]
