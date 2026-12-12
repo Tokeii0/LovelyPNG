@@ -1,3 +1,5 @@
+mod codes;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -170,6 +172,7 @@ pub struct LovelyPngApp {
     pub welcome_scroll_handle: ScrollHandle,
     pub settings_scroll_handle: ScrollHandle,
     tab_health_cache: HashMap<u64, (u64, TabHealthStatus)>,
+    codes: codes::CodeScanner,
     _theme_task: Option<Task<()>>,
     _toast_task: Option<Task<()>>,
     _update_check_task: Option<Task<()>>,
@@ -431,6 +434,7 @@ impl LovelyPngApp {
             welcome_scroll_handle: ScrollHandle::new(),
             settings_scroll_handle: ScrollHandle::new(),
             tab_health_cache: HashMap::new(),
+            codes: codes::CodeScanner::default(),
             _theme_task: None,
             _toast_task: None,
             _update_check_task: None,
@@ -2594,6 +2598,10 @@ impl LovelyPngApp {
                         return;
                     }
                     if !is_any_text_input_focused(window) {
+                        if self.dismiss_codes(cx) {
+                            cx.stop_propagation();
+                            return;
+                        }
                         let dismissed = self.store.update(cx, |s, cx| {
                             if s.show_welcome_overlay && !s.tabs.is_empty() {
                                 s.show_welcome_overlay = false;
@@ -3125,6 +3133,7 @@ impl Render for LovelyPngApp {
             316.0
         };
 
+        let codes_overlay = self.render_codes(&theme, lang, viewport_h, cx);
         let topbar = render_topbar(self, window, cx);
         let icon_rail = self.render_icon_rail(
             &theme,
@@ -3251,7 +3260,8 @@ impl Render for LovelyPngApp {
                     .track_focus(&self.focus_handle)
                     .child(icon_rail)
                     .when_some(drawer_el, |el, drawer| el.child(drawer))
-                    .child(right_stage),
+                    .child(right_stage)
+                    .when_some(codes_overlay, |el, overlay| el.child(overlay)),
             )
             // Subtle floating OS file-drop banner when dragging external files over the window
             .when(

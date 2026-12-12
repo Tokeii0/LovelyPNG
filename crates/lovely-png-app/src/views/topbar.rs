@@ -828,6 +828,27 @@ pub fn render_topbar(
                 window.focus(&this.focus_handle);
             }),
         )
+        .when(has_tabs && !show_welcome, |bar| {
+            bar.child(
+                crate::components::compact_button_with_icon(
+                    "topbar-scan-codes",
+                    IconName::Scan,
+                    tr(lang, "扫码", "Scan codes"),
+                    crate::components::ButtonVariant::SoftAccent,
+                    false,
+                    &theme,
+                )
+                .tooltip(move |_, cx| {
+                    build_studio_tooltip(
+                        tr(lang, "识别二维码和条形码 · 深度扫描 · 修复二维码", "QR and barcode reader · Deep scan · Repair QR"),
+                        None,
+                        &tip_theme,
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.open_codes(cx))),
+            )
+        })
         .child(open_btn)
         .child(save_btn)
         .child(lang_btn)
