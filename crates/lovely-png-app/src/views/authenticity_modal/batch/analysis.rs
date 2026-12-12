@@ -55,6 +55,8 @@ fn export_model_error<S: serde::Serializer>(
 
 #[derive(Serialize)]
 pub(super) struct Finding {
+    #[serde(skip)]
+    path: PathBuf,
     pub format: ImageSourceFormat,
     pub bytes: usize,
     pub width: u32,
@@ -231,12 +233,12 @@ fn fingerprint(bytes: &[u8], image: &RgbaImageBuffer) -> Digest {
     }
 }
 
-fn read_image(path: &Path, name: &str, cfg: &Settings) -> Result<Finding, String> {
+fn read_bytes(path: &Path, lang: Lang) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
-    let too_large = tr(cfg.lang, "文件超过 128 MiB", "File exceeds 128 MiB");
+    let too_large = tr(lang, "文件超过 128 MiB", "File exceeds 128 MiB");
     if !meta.is_file() {
-        return Err(tr(cfg.lang, "无法读取图片文件", "Not a regular file").into());
+        return Err(tr(lang, "无法读取图片文件", "Not a regular file").into());
     }
     if meta.len() > MAX_FILE_BYTES {
         return Err(too_large.into());
@@ -248,6 +250,81 @@ fn read_image(path: &Path, name: &str, cfg: &Settings) -> Result<Finding, String
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(too_large.into());
     }
+    Ok(bytes)
+}
+
+// Keep the exact screening result, not all decoded frames or the current model settings.
+pub(in crate::views::authenticity_modal) struct WordSource {
+    pub name: String,
+    path: PathBuf,
+    sha256: String,
+    prediction: Option<OnnxInferenceOutput>,
+    preset: Option<AiModelPreset>,
+}
+
+impl WordSource {
+    pub(super) fn new(row: &Record, preset: Option<AiModelPreset>) -> Option<Self> {
+        let finding = row.result.as_ref().ok()?;
+        Some(Self {
+            name: row.name.clone(),
+            path: finding.path.clone(),
+            sha256: finding.digest.file_sha256.clone(),
+            prediction: finding.prediction.clone(),
+            preset,
+        })
+    }
+
+    pub fn load(self, lang: Lang) -> Result<word_export::Exam, String> {
+        let bytes = read_bytes(&self.path, lang)?;
+        if hex_encode(&sha256(&bytes)) != self.sha256 {
+            return Err(tr(
+                lang,
+                "文件已变更，请重新检查",
+                "File changed; rescan the batch",
+            )
+            .into());
+        }
+        let image = AppStore::decode_comparison_image_bytes(&bytes)?;
+        let context = lovely_png_core::FileContextHint {
+            file_name: Some(self.name.clone()),
+            file_size: Some(bytes.len() as u64),
+            ..Default::default()
+        };
+        let mut report = lovely_png_core::analyze_authenticity_generic(
+            &bytes,
+            &image,
+            detect_image_format(&bytes, Some(&self.path)),
+            context,
+            90,
+            15.,
+        );
+        let screening = if let Some(prediction) = self.prediction {
+            let score = format!(
+                "{} · {} {:.2}%",
+                prediction.model_id,
+                score_label(self.preset, lang),
+                prediction.ai_probability * 100.
+            );
+            lovely_png_core::fuse_authenticity_neural(&mut report, prediction.into());
+            score
+        } else if self.preset.is_some() {
+            tr(lang, "模型推理失败", "Model inference failed").into()
+        } else {
+            tr(lang, "未运行模型", "No model run").into()
+        };
+        Ok(word_export::Exam {
+            name: self.name,
+            report,
+            image,
+            reference: None,
+            modified: false,
+            source: screening,
+        })
+    }
+}
+
+fn read_image(path: &Path, name: &str, cfg: &Settings) -> Result<Finding, String> {
+    let bytes = read_bytes(path, cfg.lang)?;
     let format = detect_image_format(&bytes, Some(path));
     let image = AppStore::decode_comparison_image_bytes(&bytes)?;
     let detected = detect_ai_generic_image(format, &bytes, &image);
@@ -277,6 +354,7 @@ fn read_image(path: &Path, name: &str, cfg: &Settings) -> Result<Finding, String
         None => (None, None),
     };
     Ok(Finding {
+        path: path.to_owned(),
         format,
         bytes: byte_len,
         width: image.width,
@@ -434,6 +512,41 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("face swap"));
+    }
+
+    #[test]
+    fn word_uses_scanned_prediction_and_rejects_changed_files() {
+        let dir = std::env::temp_dir().join(format!("lovely-word-batch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("source.png");
+        std::fs::write(
+            &path,
+            lovely_png_core::encode_rgba_to_png_bytes(&sample(0)).unwrap(),
+        )
+        .unwrap();
+        let mut record = analyze(&path, &options());
+        record.result.as_mut().unwrap().prediction = Some(OnnxInferenceOutput {
+            model_id: "fixture".into(),
+            model_name: "Fixture".into(),
+            ai_probability: 0.73,
+            real_probability: 0.27,
+            tta_crops: 1,
+            inference_ms: 10,
+        });
+        let source = || WordSource::new(&record, Some(AiModelPreset::Custom)).unwrap();
+        let exam = source().load(Lang::En).unwrap();
+        assert_eq!(
+            exam.report.ai_report.neural_result.unwrap().ai_probability,
+            0.73
+        );
+        std::fs::write(
+            &path,
+            lovely_png_core::encode_rgba_to_png_bytes(&sample(1)).unwrap(),
+        )
+        .unwrap();
+        assert!(source().load(Lang::En).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

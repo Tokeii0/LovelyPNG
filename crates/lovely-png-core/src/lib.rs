@@ -4,6 +4,7 @@ pub mod authenticity;
 pub mod authenticity_c2pa;
 pub mod authenticity_container;
 pub mod authenticity_tamper;
+pub mod answer_report;
 pub mod carving;
 pub mod color_lab;
 pub mod decoder;
